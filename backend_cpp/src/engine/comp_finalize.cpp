@@ -1,0 +1,573 @@
+// GridTrader route C - M4-B compensation finalization (see comp_finalize.hpp).
+#include "engine/comp_finalize.hpp"
+
+#include "core/civil_time.hpp"
+#include "engine/bot_legs.hpp"
+#include "engine/bot_rules.hpp"
+#include "engine/etf/etf_bot_basket.hpp"
+#include "engine/etf/etf_common.hpp"
+#include "engine/manual_orders.hpp"
+#include "engine/reject_backoff.hpp"
+#include "engine/reservations.hpp"
+#include "market/reject_classifier.hpp"
+#include "storage/codec_comp.hpp"
+
+#include <algorithm>
+#include <array>
+
+namespace gt::engine {
+namespace {
+
+using core::CompStatus;
+using core::OrderStatus;
+using storage::QueuedCompensationOrder;
+
+bool reached_broker(OrderStatus s) {
+    return s == OrderStatus::Filled || s == OrderStatus::Submitted || s == OrderStatus::PartiallyFilled || s == OrderStatus::CancelPending ||
+           s == OrderStatus::Cancelled || s == OrderStatus::Expired;
+}
+
+bool unclear_status(OrderStatus s) {
+    return s == OrderStatus::PendingSubmit || s == OrderStatus::Unknown || s == OrderStatus::NeedsReview;
+}
+
+std::string order_status_zh(OrderStatus s) {
+    switch (s) {
+        case OrderStatus::Filled: return "已成交";
+        case OrderStatus::PartiallyFilled: return "部分成交";
+        case OrderStatus::Submitted: return "已送出";
+        case OrderStatus::CancelPending: return "撤單中";
+        case OrderStatus::Cancelled: return "已撤銷";
+        case OrderStatus::Expired: return "已收盤失效";
+        case OrderStatus::Rejected: return "已拒單";
+        case OrderStatus::PendingSubmit:
+        case OrderStatus::Unknown:
+        case OrderStatus::NeedsReview: return "待核對";
+    }
+    return "待核對";
+}
+
+void save(EngineContext& ctx, QueuedCompensationOrder& c) {
+    c = ctx.db().save_compensation_order(c, ctx.now_iso());
+    ctx.touch();
+}
+
+void fail_row(EngineContext& ctx, QueuedCompensationOrder& item, const std::string& note, bool alert) {
+    comp_transition(item, CompStatus::Failed);
+    if (item.wait_code != "unknown_reconcile") item.planned_exec_qty.reset();
+    item.resolution_note = note;
+    item.resolved_at = ctx.now_iso();
+    save(ctx, item);
+    if (alert) emit_compensation_failed(ctx, item);
+}
+
+void wake_paused_basket_siblings(EngineContext& ctx, const std::optional<std::string>& basket_id,
+                                 bool delay_rebalance_buys = false,
+                                 const std::optional<std::string>& buy_retry_iso = std::nullopt) {
+    if (!basket_id || basket_id->empty()) return;
+    bool woke = false;
+    for (auto c : ctx.db().list_compensation_orders_safe(std::string("queued")).valid) {
+        if (c.etf_basket_id != basket_id || c.wait_code != "basket_reconcile") continue;
+        if (delay_rebalance_buys && c.etf_trade_action == storage::EtfTradeAction::Rebalance &&
+            c.action == core::Action::Buy) {
+            if (buy_retry_iso) c.next_retry_at = buy_retry_iso;
+            ctx.db().update_compensation_order_if_status(c, CompStatus::Queued);
+            continue;
+        }
+        c.wait_code.clear();
+        c.next_retry_at.reset();
+        c.resolution_note = "同籃子前序委託已完成 API 對帳，已自動恢復排隊續送";
+        ctx.db().update_compensation_order_if_status(c, CompStatus::Queued);
+        woke = true;
+    }
+    if (woke) ctx.touch();
+}
+
+std::string extract_broker_rejection_text(const std::vector<storage::OrderRecord>& linked) {
+    static constexpr std::array<std::string_view, 2> kMarkers{"券商回報：", "委託被拒："};
+    for (auto it = linked.rbegin(); it != linked.rend(); ++it) {
+        if (it->status != OrderStatus::Rejected) continue;
+        const std::string& raw = it->note;
+        std::size_t best_pos = std::string::npos;
+        std::size_t best_len = 0;
+        for (const std::string_view m : kMarkers) {
+            if (const auto pos = raw.rfind(m); pos != std::string::npos && (best_pos == std::string::npos || pos > best_pos)) {
+                best_pos = pos;
+                best_len = m.size();
+            }
+        }
+        if (best_pos != std::string::npos) return raw.substr(best_pos + best_len);
+    }
+    return {};
+}
+
+std::string scrub_unknown_phrase(std::string s) {
+    const std::string needle = "狀態不明";
+    const std::string repl = "狀態未明";
+    for (std::size_t pos = 0; (pos = s.find(needle, pos)) != std::string::npos; pos += repl.size()) {
+        s.replace(pos, needle.size(), repl);
+    }
+    return s;
+}
+
+}  // namespace
+
+std::vector<storage::OrderRecord> orders_for_comp(EngineContext& ctx, const std::string& comp_id) {
+    // D04-P2-6: use indexed SQLite lookup WHERE comp_id = ? instead of decoding 1,000 orders on every tick.
+    return ctx.db().find_orders_by_comp_id(comp_id);
+}
+
+std::optional<storage::OrderRecord> find_existing_comp_order(EngineContext& ctx, const std::string& comp_id) {
+    for (auto& o : orders_for_comp(ctx, comp_id)) {
+        if (ctx.unsent_rollbacks().count(o.id) == 0) return o;
+    }
+    return std::nullopt;
+}
+
+EngineEvent emit_compensation_failed(EngineContext& ctx, const QueuedCompensationOrder& item) {
+    Json p = Json::object();
+    p["symbol"] = item.symbol;
+    p["action"] = std::string(core::to_string(item.action));
+    p["quantity"] = item.quantity.count();
+    p["reason"] = item.resolution_note.empty() ? std::string("開盤補償執行失敗") : item.resolution_note;
+    p["item"] = storage::codec::encode_comp(item);
+    EngineEvent ev = make_event("compensation_failed", std::move(p));
+    ctx.emit_and_notify(ev);
+    return ev;
+}
+
+std::optional<EngineEvent> finalize_executed_with_shortfall(EngineContext& ctx, QueuedCompensationOrder& item, Shares planned, Shares sent,
+                                                            const std::string& base_desc, bool is_unknown, const std::string& label_prefix,
+                                                            bool clear_cash_deferred) {
+    // Round 3 P1-2: only a TW split can be partially sent -> at most one deterministic remainder row
+    const Shares rem = (ctx.profile().tw() && !is_unknown && sent.is_positive()) ? max_shares(planned - sent, Shares{}) : Shares{};
+    const std::string rem_id = item.id + "-rem";
+    const std::string act = item.action == core::Action::Buy ? "買進" : "賣出";
+    const std::string prefix = label_prefix.empty() ? "" : label_prefix + " ";
+    std::optional<QueuedCompensationOrder> created;
+    QueuedCompensationOrder fin = item;
+    ctx.db().atomic([&] {
+        std::string note = base_desc;
+        if (rem.is_positive()) {
+            if (!ctx.db().get_compensation_order(rem_id)) {
+                QueuedCompensationOrder r = item;
+                r.id = rem_id;
+                r.quantity = rem;
+                // V-07: ETF bot remainder rows belong to an already-started basket -> mark is_gap_fill = true
+                if (item.custom_etf_id) r.is_gap_fill = true;
+                // V-P1-07: scale budget_cap_usd proportionally to `rem` so partial TW splits never double-reserve cash.
+                if (item.action == core::Action::Buy && item.budget_cap_usd.is_positive()) {
+                    const std::int64_t denom = std::max<std::int64_t>({planned.count(), item.quantity.count(), rem.count(), 1});
+                    if (rem.count() < denom) r.budget_cap_usd = mul_frac_2dp(item.budget_cap_usd, rem.count(), denom);
+                }
+                r.planned_exec_qty.reset();
+                r.status = CompStatus::Queued;  // a new row
+                r.cash_deferred = false;
+                r.resolution_note = "前次" + prefix + "台股" + act + "拆單部分送出（已送 " + fmt_qty(sent) + "/" + fmt_qty(planned) + " 股），補排剩餘 " +
+                                    fmt_qty(rem) + " 股";
+                r.created_at = ctx.now_iso();
+                r.resolved_at.reset();
+                ctx.db().save_compensation_order(r, ctx.now_iso());
+                created = r;
+            }
+            note = base_desc + "｜部分送出 " + fmt_qty(sent) + "/" + fmt_qty(planned) + " 股，剩餘 " + fmt_qty(rem) + " 股已另排補單 (" + rem_id + ")";
+        }
+        comp_transition(fin, CompStatus::Executed);
+        fin.wait_code.clear();
+        fin.resolution_note = note;
+        fin.planned_exec_qty.reset();
+        if (clear_cash_deferred) fin.cash_deferred = false;
+        fin.resolved_at = ctx.now_iso();
+        ctx.db().save_compensation_order(fin, ctx.now_iso());
+    });
+    item = fin;  // commit succeeded: sync the caller's row
+    ctx.touch();
+    if (!created) return std::nullopt;
+    Json p = Json::object();
+    p["symbol"] = item.symbol;
+    p["action"] = std::string(core::to_string(item.action));
+    p["planned_qty"] = planned.count();
+    p["sent_qty"] = sent.count();
+    p["shortfall_qty"] = rem.count();
+    p["remainder_comp_id"] = rem_id;
+    p["reason"] = prefix + item.symbol + " " + act + "補償部分送出（已送 " + fmt_qty(sent) + "/" + fmt_qty(planned) + " 股），剩餘 " + fmt_qty(rem) +
+                  " 股已重排補償佇列";
+    EngineEvent ev = make_event("compensation_partial_shortfall", std::move(p));
+    ctx.emit_and_notify(ev);
+    return ev;
+}
+
+bool finalize_with_existing_order(EngineContext& ctx, QueuedCompensationOrder& item, const storage::OrderRecord& existing) {
+    auto all = orders_for_comp(ctx, item.id);
+    if (all.empty()) all.push_back(existing);
+    const bool unknown = std::any_of(all.begin(), all.end(), [](const auto& o) {
+        return o.status == OrderStatus::PendingSubmit || o.status == OrderStatus::Unknown || o.status == OrderStatus::NeedsReview;
+    });
+    Shares sent;
+    std::size_t reached = 0;
+    for (const auto& o : all) {
+        if (reached_broker(o.status)) {
+            sent = sent + o.quantity;
+            ++reached;
+        }
+    }
+    Shares target = item.quantity;
+    if (item.planned_exec_qty && item.planned_exec_qty->is_positive()) {
+        target = *item.planned_exec_qty;
+    } else if (auto db_item = ctx.db().get_compensation_order(item.id); db_item && db_item->planned_exec_qty && db_item->planned_exec_qty->is_positive()) {
+        item.planned_exec_qty = db_item->planned_exec_qty;
+        target = *db_item->planned_exec_qty;
+    }
+    // M4-Fix-2 P1-22 + V-08: cap manual SELL recovery remainder to actual remaining unreserved held shares (covers
+    // both same-day T+0 locks and next-day restart unlocks, while NEVER spawning a zombie `-rem` when flat!).
+    if (item.source == storage::CompSource::Spot && item.action == core::Action::Sell) {
+        const auto pos = ctx.db().get_manual_position(item.symbol);
+        const Shares held_now = pos ? pos->shares : Shares{};
+        const Shares unres_held = max_shares(held_now - reserved_manual_sell_shares(ctx, item.symbol, item.id), Shares{});
+        target = min_shares(max_shares(target, item.quantity), sent + unres_held);
+    }
+    const std::string ref = existing.broker_order_id.empty() ? existing.id : existing.broker_order_id;
+    if (unknown) {
+        item.wait_code = "unknown_reconcile";
+        fail_row(ctx, item, "已有對應委託 " + ref + " 狀態不明，已停止自動重送，請人工核對" + std::string(ctx.profile().broker_check_hint()), true);
+        return true;
+    }
+    if (reached > 0) {
+        const std::string note = (reached > 1 || sent < target)
+                                     ? "已偵測到對應委託共 " + std::to_string(reached) + " 筆（" + fmt_qty(sent) + "/" + fmt_qty(target) + " 股），免重複送單"
+                                     : "已偵測到對應委託 " + ref + "（狀態：" + std::string(core::to_string(existing.status)) + "），免重複送單";
+        finalize_executed_with_shortfall(ctx, item, target, sent, note, false, "重啟恢復");
+        return false;
+    }
+    fail_row(ctx, item, "已有對應委託 " + ref + "（終態：" + std::string(core::to_string(existing.status)) + "），不再重複送單", true);
+    return false;
+}
+
+RestoreOutcome restore_or_finalize(EngineContext& ctx, QueuedCompensationOrder& item, const std::string& restore_note) {
+    std::optional<storage::OrderRecord> existing;
+    try {
+        existing = find_existing_comp_order(ctx, item.id);
+    } catch (const std::exception&) {
+        return RestoreOutcome::Error;  // left `processing`: the next tick's recovery repairs it
+    }
+    if (existing) return finalize_with_existing_order(ctx, item, *existing) ? RestoreOutcome::FinalizedUnknown : RestoreOutcome::Finalized;
+    try {
+        if (item.status != CompStatus::Queued) comp_transition(item, CompStatus::Queued);
+        item.planned_exec_qty.reset();
+        item.resolution_note = restore_note;
+        item.resolved_at.reset();
+        save(ctx, item);
+        return RestoreOutcome::Restored;
+    } catch (const std::exception&) {
+        return RestoreOutcome::Error;
+    }
+}
+
+RestoreOutcome requeue_waiting(EngineContext& ctx, QueuedCompensationOrder& item, const std::string& note, std::int64_t delay_sec,
+                               const std::optional<std::string>& wait_code) {
+    const RestoreOutcome out = restore_or_finalize(ctx, item, note);
+    if (out != RestoreOutcome::Restored) {
+        ctx.balance().comp_cash_defer_epoch.erase(item.id);
+        return out;
+    }
+    item.next_retry_at = core::format_iso_utc(ctx.now_ms() + delay_sec * core::kMsPerSecond);
+    item.retry_count += 1;
+    // V-P1-07: explicitly overwrite or clear wait_code & sync comp_cash_defer_epoch so non-cash retries never storm!
+    if (wait_code) {
+        item.wait_code = *wait_code;
+    } else {
+        item.wait_code.clear();
+    }
+    if (item.wait_code == "cash_wait" || item.cash_deferred) {
+        ctx.balance().comp_cash_defer_epoch[item.id] = ctx.balance().cash_epoch;
+    } else {
+        ctx.balance().comp_cash_defer_epoch.erase(item.id);
+    }
+    save(ctx, item);
+    return out;
+}
+
+std::optional<EngineEvent> notify_waiting_throttled(EngineContext& ctx, const QueuedCompensationOrder& item, const std::string& why) {
+    const std::string act = item.action == core::Action::Buy ? "買進" : "賣出";
+    Json p = Json::object();
+    p["symbol"] = item.symbol;
+    p["item"] = storage::codec::encode_comp(item);
+    p["reason"] = item.symbol + " 排隊" + act + " " + fmt_qty(item.quantity) + " 股尚未送出（" + py_prefix(why, 160) +
+                  "），意圖保留並持續自動重試；若原因不會自行解除（例如券商端庫存已不足），請至 GridTrader 取消此排隊單";
+    return emit_throttled(ctx, "compwait:" + item.intent_id.value_or(item.id), make_event("compensation_waiting_retry", std::move(p)), 1'800'000);
+}
+
+bool requeue_after_broker_reject(EngineContext& ctx, QueuedCompensationOrder& item, const std::string& message, core::Action side,
+                                 core::RejectCategory category, bool allow_counting_retry) {
+    if (!allow_counting_retry && market::is_counting_rejection(category)) return false;
+    auto linked = orders_for_comp(ctx, item.id);
+    if (linked.empty() || std::any_of(linked.begin(), linked.end(), [](const auto& o) { return o.status != OrderStatus::Rejected; })) {
+        return false;  // something reached the exchange: never re-send, finalize normally
+    }
+    const std::int64_t n = item.retry_count + 1;
+    const std::string label(market::reject_label_zh(category, ctx.market()));
+    const std::int64_t delay = market::is_counting_rejection(category)
+                                   ? std::min<std::int64_t>(60 * (1LL << std::min<std::int64_t>(n - 1, 3)), 300)
+                                   : std::clamp<std::int64_t>(market::non_counting_retry_delay_sec(category, side), 60, 300);
+    // P1-15: detach Rejected child orders and requeue the SAME comp row atomically (never spawns infinite new rows)
+    ctx.db().atomic([&] {
+        for (auto& o : linked) {
+            o.comp_id.reset();
+            if (o.idempotency_key) o.idempotency_key = "rej" + std::to_string(n) + ":" + *o.idempotency_key;
+            o.note += " | 補償意圖保留重試（" + label + "）";
+            ctx.db().save_order(o);
+        }
+        requeue_waiting(ctx, item,
+                        "券商暫時拒單（" + label + "：" + py_prefix(message, 120) + "），意圖保留，" + std::to_string(delay) +
+                            " 秒後自動重試",
+                        delay,
+                        category == core::RejectCategory::OutOfPriceBand ? std::optional<std::string>("band_wait") : std::nullopt);
+    });
+    return true;
+}
+
+std::vector<EngineEvent> recover_stuck_processing(EngineContext& ctx, bool* out_had_errors) {
+    std::vector<EngineEvent> evs;
+    std::vector<QueuedCompensationOrder> stuck;
+    try {
+        const auto safe = ctx.db().list_compensation_orders_safe(std::string("processing"));
+        if (!safe.corrupt.empty() && out_had_errors != nullptr) *out_had_errors = true;
+        for (const auto& c : safe.corrupt) {
+            log_event(core::LogLevel::Error, "corrupt_processing_comp_row",
+                      {{"comp_id", c.id}, {"symbol", c.label}, {"error", c.error}});
+        }
+        stuck = safe.valid;
+    } catch (const std::exception& e) {
+        if (out_had_errors != nullptr) *out_had_errors = true;
+        log_event(core::LogLevel::Error, "comp_recovery_list_failed", {{"error", std::string(e.what())}});
+        return evs;
+    }
+    for (auto& item : stuck) {
+        try {
+            if (auto existing = find_existing_comp_order(ctx, item.id)) {
+                finalize_with_existing_order(ctx, item, *existing);
+            } else {
+                comp_transition(item, CompStatus::Queued);
+                item.cash_deferred = false;  // V-P1-02: recovered row was in flight (Processing), never cash-deferred
+                item.resolution_note = "自動修復：前次執行中斷且未送出委託，已重新排入開盤補償佇列";
+                item.planned_exec_qty.reset();
+                item.resolved_at.reset();
+                save(ctx, item);
+            }
+            Json p = Json::object();
+            p["item"] = storage::codec::encode_comp(item);
+            evs.push_back(make_event("compensation_recovered", std::move(p)));
+        } catch (const std::exception& e) {
+            if (out_had_errors != nullptr) *out_had_errors = true;
+            log_event(core::LogLevel::Error, "comp_recovery_failed", {{"comp_id", item.id}, {"error", std::string(e.what())}});
+        }
+    }
+    return evs;
+}
+
+std::vector<EngineEvent> migrate_legacy_resting(EngineContext& ctx) {
+    std::vector<EngineEvent> evs;
+    for (const auto& c : ctx.db().migrate_legacy_resting_compensations(ctx.profile().paper, ctx.market())) {
+        Json p = Json::object();
+        p["item"] = storage::codec::encode_comp(c);
+        evs.push_back(make_event("compensation_migrated", std::move(p)));
+    }
+    if (!evs.empty()) ctx.touch();
+    return evs;
+}
+
+std::vector<EngineEvent> reconcile_unknown_comps(EngineContext& ctx) {
+    std::vector<EngineEvent> evs;
+    const auto safe = ctx.db().list_compensation_orders_safe(std::string("failed"));
+    for (auto item : safe.valid) {
+        const bool pending_unknown =
+            item.wait_code == "unknown_reconcile" ||
+            (item.wait_code.empty() && item.resolution_note.find("狀態不明") != std::string::npos);
+        if (!pending_unknown) continue;
+        std::vector<storage::OrderRecord> linked;
+        for (auto& o : orders_for_comp(ctx, item.id)) {
+            if (ctx.unsent_rollbacks().count(o.id) == 0) linked.push_back(std::move(o));
+        }
+        if (linked.empty()) continue;
+        if (std::any_of(linked.begin(), linked.end(), [](const auto& o) { return unclear_status(o.status); })) {
+            continue;  // still waiting for broker API reconciliation of the linked order(s)
+        }
+        const bool is_pprot = item.id.rfind("comp-pprot-", 0) == 0;
+        const bool is_etf_bot = item.source == storage::CompSource::Bot && item.custom_etf_id.has_value();
+        const bool any_user_cancel = std::any_of(linked.begin(), linked.end(),
+                                                 [](const auto& o) { return o.user_cancel_requested; });
+        Shares sent, filled;
+        std::size_t reached = 0;
+        const storage::OrderRecord* primary = nullptr;
+        for (const auto& o : linked) {
+            filled = filled + o.filled_quantity;
+            const bool broker_accepted = reached_broker(o.status) && !o.broker_order_id.empty();
+            const bool partial_then_rej = o.filled_quantity.is_positive();
+            if (broker_accepted || partial_then_rej) {
+                sent = sent + (broker_accepted ? o.quantity : o.filled_quantity);
+                ++reached;
+                if (primary == nullptr || o.status == OrderStatus::Filled || o.status == OrderStatus::PartiallyFilled) primary = &o;
+            }
+        }
+        if (reached > 0 && primary != nullptr) {
+            Shares target = (item.planned_exec_qty && item.planned_exec_qty->is_positive()) ? *item.planned_exec_qty : item.quantity;
+            if (item.source == storage::CompSource::Spot && item.action == core::Action::Sell) {
+                const auto pos = ctx.db().get_manual_position(item.symbol);
+                const Shares held_now = pos ? pos->shares : Shares{};
+                const Shares unres_held = max_shares(held_now - reserved_manual_sell_shares(ctx, item.symbol, item.id), Shares{});
+                target = min_shares(max_shares(target, item.quantity), sent + unres_held);
+            }
+            // P0-1: ONLY spawn shortfall `{id}-rem` when not pprot, not ETF-bot, no operator cancel, Kill Switch inactive,
+            // and owner bot/ETF is still active & matching cycle (otherwise finalize Executed with planned = sent!).
+            bool allow_shortfall = !is_pprot && !is_etf_bot && !any_user_cancel &&
+                                   !ctx.kill().latched() && !ctx.kill().is_active();
+            if (allow_shortfall && item.source == storage::CompSource::Bot) {
+                auto bot = ctx.db().get_bot(item.bot_id.value_or(""));
+                allow_shortfall = bot.has_value() && !bot_paused(*bot) &&
+                                  !(item.action == core::Action::Buy && bot->buy_paused) && !bot->custom_etf_id &&
+                                  bot->strategy_type != storage::StrategyType::ClassicGrid &&
+                                  (!item.cycle_count || *item.cycle_count == bot->cycle_count);
+            } else if (allow_shortfall && item.source == storage::CompSource::CustomEtf) {
+                const auto ce = etf::get_etf(ctx, item.bot_id.value_or(""));
+                allow_shortfall = ce.has_value() && etf::find_constituent(*ce, etf::upper_strip(item.symbol)) != nullptr;
+            }
+            const Shares eff_target = allow_shortfall ? target : sent;
+            const std::string ref = primary->broker_order_id.empty() ? primary->id : primary->broker_order_id;
+            const std::string note = "已與券商 API 自動對帳確認委託 " + ref + "（狀態：" + order_status_zh(primary->status) +
+                                     "，成交 " + fmt_qty(filled) + "/" + fmt_qty(sent) + " 股），已自動解除異常警示";
+            if (auto sf = finalize_executed_with_shortfall(ctx, item, eff_target, sent, note, false, "API 自動對帳", true)) {
+                evs.push_back(std::move(*sf));
+            }
+            if (is_etf_bot && item.bot_id) etf::refresh_etf_bot(ctx, *item.bot_id);
+            wake_paused_basket_siblings(ctx, item.etf_basket_id);
+            Json p = Json::object();
+            p["action"] = "confirmed_executed";
+            p["symbol"] = item.symbol;
+            p["order_id"] = primary->id;
+            p["broker_order_id"] = primary->broker_order_id;
+            p["item"] = storage::codec::encode_comp(item);
+            p["reason"] = item.resolution_note;
+            EngineEvent ev = make_event("compensation_reconciled", std::move(p));
+            ctx.emit(ev);
+            evs.push_back(std::move(ev));
+            continue;
+        }
+        // Zero shares reached the exchange (all linked orders are terminal Rejected and/or unlinked Cancelled with 0 fills).
+        const bool any_cancelled_unlinked = std::any_of(linked.begin(), linked.end(), [](const auto& o) {
+            return o.status == OrderStatus::Cancelled && o.broker_order_id.empty() && !o.filled_quantity.is_positive();
+        });
+        if (any_cancelled_unlinked || any_user_cancel) {
+            item.wait_code = "reconciled";
+            item.planned_exec_qty.reset();
+            item.resolution_note = "關聯委託已核對結案（未送達券商／未成交），已解除異常警示";
+            item.resolved_at = ctx.now_iso();
+            save(ctx, item);
+            if (is_etf_bot && item.bot_id) etf::refresh_etf_bot(ctx, *item.bot_id);
+            wake_paused_basket_siblings(ctx, item.etf_basket_id);
+            Json p = Json::object();
+            p["action"] = "confirmed_cancelled";
+            p["symbol"] = item.symbol;
+            p["item"] = storage::codec::encode_comp(item);
+            p["reason"] = item.resolution_note;
+            EngineEvent ev = make_event("compensation_reconciled", std::move(p));
+            ctx.emit(ev);
+            evs.push_back(std::move(ev));
+            continue;
+        }
+        const bool all_rejected = std::all_of(linked.begin(), linked.end(), [](const auto& o) { return o.status == OrderStatus::Rejected; });
+        if (!all_rejected || filled.is_positive()) continue;
+        const std::string broker_rej = scrub_unknown_phrase(extract_broker_rejection_text(linked));
+        const core::RejectCategory cat = broker_rej.empty() ? core::RejectCategory::Other : market::classify_rejection(broker_rej);
+        const std::string label(market::reject_label_zh(cat, ctx.market()));
+        const bool transient_retryable = cat == core::RejectCategory::SystemMaintenance || cat == core::RejectCategory::RateLimited ||
+                                         cat == core::RejectCategory::MarketClosed || cat == core::RejectCategory::OutOfPriceBand;
+        const std::string retry_id = item.id + "-retry";
+        bool can_retry = transient_retryable && !is_pprot && !is_etf_bot && !ctx.kill().latched() && !ctx.kill().is_active() &&
+                         item.retry_count < 3 && !(item.intent_max_days > 0 && item.intent_days_used >= item.intent_max_days) &&
+                         !ctx.db().get_compensation_order(retry_id);
+        if (can_retry && item.source == storage::CompSource::CustomEtf) {
+            const auto ce = etf::get_etf(ctx, item.bot_id.value_or(""));
+            can_retry = ce.has_value() && etf::find_constituent(*ce, etf::upper_strip(item.symbol)) != nullptr;
+        }
+        if (can_retry && item.source == storage::CompSource::Bot) {
+            auto bot = ctx.db().get_bot(item.bot_id.value_or(""));
+            can_retry = bot.has_value() && !bot_paused(*bot) &&
+                        !(item.action == core::Action::Buy && bot->buy_paused) && !bot->custom_etf_id &&
+                        bot->strategy_type != storage::StrategyType::ClassicGrid &&
+                        (!item.cycle_count || *item.cycle_count == bot->cycle_count);
+            if (can_retry && item.leg_type == storage::LegType::Tranche) {
+                const auto* tr = find_tranche(*bot, item.leg_index);
+                can_retry = tr != nullptr && tr->status == core::TrancheStatus::Waiting;
+            } else if (can_retry && item.leg_type == storage::LegType::TpTier) {
+                const auto* tp = find_tier(*bot, item.leg_index);
+                can_retry = tp != nullptr && (tp->status == core::TierStatus::Waiting || tp->status == core::TierStatus::Armed);
+            }
+        }
+        if (can_retry && item.source == storage::CompSource::Spot && item.action == core::Action::Sell) {
+            const auto mp = ctx.db().get_manual_position(item.symbol);
+            can_retry = mp.has_value() && mp->shares.is_positive();
+        }
+        const std::string now = ctx.now_iso();
+        if (can_retry) {
+            const std::int64_t delay = market::comp_requeue_delay_sec(cat, item.action);
+            QueuedCompensationOrder retry = item;
+            retry.id = retry_id;
+            retry.status = CompStatus::Queued;
+            retry.planned_exec_qty.reset();
+            retry.cash_deferred = false;
+            retry.retry_count = item.retry_count + 1;
+            retry.next_retry_at = core::format_iso_utc(ctx.now_ms() + delay * core::kMsPerSecond);
+            retry.wait_code = (cat == core::RejectCategory::OutOfPriceBand) ? "band_wait" : "";
+            retry.resolution_note = "已與券商 API 對帳確認前次委託暫時拒單（" + label + "），" + std::to_string(delay) + " 秒後自動重試";
+            retry.created_at = now;
+            retry.resolved_at.reset();
+            ctx.db().atomic([&] {
+                if (ctx.db().get_compensation_order(retry_id)) return;
+                ctx.db().save_compensation_order(retry, now);
+                item.wait_code = "reconciled";
+                item.planned_exec_qty.reset();
+                item.resolution_note = "已與券商 API 自動對帳確認委託遭暫時拒單（" + label + "），已自動排入重試補償單 (" + retry_id + ")";
+                item.resolved_at = now;
+                ctx.db().save_compensation_order(item, now);
+            });
+            ctx.touch();
+            const bool is_rebal_sell =
+                item.etf_trade_action == storage::EtfTradeAction::Rebalance && item.action == core::Action::Sell;
+            const auto buy_delay_iso =
+                is_rebal_sell ? std::optional<std::string>(core::format_iso_utc(ctx.now_ms() + (delay + 5) * core::kMsPerSecond))
+                              : std::nullopt;
+            wake_paused_basket_siblings(ctx, item.etf_basket_id, is_rebal_sell, buy_delay_iso);
+            Json p = Json::object();
+            p["action"] = "requeued_after_reject";
+            p["symbol"] = item.symbol;
+            p["retry_comp_id"] = retry_id;
+            p["item"] = storage::codec::encode_comp(item);
+            p["reason"] = item.resolution_note;
+            EngineEvent ev = make_event("compensation_reconciled", std::move(p));
+            ctx.emit(ev);
+            evs.push_back(std::move(ev));
+        } else {
+            item.wait_code = "reconciled";
+            item.planned_exec_qty.reset();
+            const std::string detail = broker_rej.empty() ? label : (label + "：" + py_prefix(broker_rej, 120));
+            item.resolution_note = is_etf_bot
+                                       ? ("已與券商 API 自動對帳確認委託遭拒（未成交｜" + detail + "），將由自組 ETF 缺口補單機制接手")
+                                       : ("已與券商 API 自動對帳確認委託遭券商拒單（未成交｜" + detail + "）");
+            item.resolved_at = now;
+            save(ctx, item);
+            if (is_etf_bot && item.bot_id) etf::refresh_etf_bot(ctx, *item.bot_id);
+            wake_paused_basket_siblings(ctx, item.etf_basket_id);
+            Json p = Json::object();
+            p["action"] = "confirmed_rejected";
+            p["symbol"] = item.symbol;
+            p["item"] = storage::codec::encode_comp(item);
+            p["reason"] = item.resolution_note;
+            EngineEvent ev = make_event("compensation_reconciled", std::move(p));
+            ctx.emit(ev);
+            evs.push_back(std::move(ev));
+        }
+    }
+    return evs;
+}
+
+}  // namespace gt::engine

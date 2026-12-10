@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <!-- Strictly pin private Root CA trust ONLY to the dedicated GCP VPS host -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">your-vps.example.com</domain>
+        <trust-anchors>
+            <certificates src="@raw/gridtrader_ca" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

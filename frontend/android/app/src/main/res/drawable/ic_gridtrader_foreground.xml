@@ -1,0 +1,36 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle inner border frame inside adaptive safe zone -->
+    <path
+        android:pathData="M27,20 L81,20 Q88,20 88,27 L88,81 Q88,88 81,88 L27,88 Q20,88 20,81 L20,27 Q20,20 27,20 Z"
+        android:fillColor="#121316"
+        android:strokeColor="#F96A24"
+        android:strokeWidth="1.8"
+        android:strokeAlpha="0.65" />
+    <!-- Crisp GridTrader orange emblem -->
+    <path
+        android:pathData="M37,76 V32 H63 C72,32 77,37.5 77,45 C77,52.5 72,58 63,58 H48 V76"
+        android:fillColor="#00000000"
+        android:strokeColor="#F96A24"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Emerald profit grid accent bar -->
+    <path
+        android:pathData="M48,45 H62"
+        android:fillColor="#00000000"
+        android:strokeColor="#00B578"
+        android:strokeWidth="5.5"
+        android:strokeLineCap="round" />
+    <!-- Bottom-right grid trend ticks -->
+    <path
+        android:pathData="M58,72 L65,65 L70,69 L77,61"
+        android:fillColor="#00000000"
+        android:strokeColor="#00B578"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

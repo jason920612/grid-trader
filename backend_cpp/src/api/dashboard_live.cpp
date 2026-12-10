@@ -1,0 +1,430 @@
+// GridTrader route C - M4-C2 live dashboard inputs (see dashboard_live.hpp).  Float-free: JSON numbers through the
+// codec boundary.
+#include "api/dashboard_live.hpp"
+
+#include "core/civil_time.hpp"
+#include "engine/bot_rules.hpp"
+#include "engine/etf/etf_bot_basket.hpp"
+#include "engine/etf/etf_nav.hpp"
+#include "engine/etf/etf_rebase.hpp"
+#include "engine/reservations.hpp"
+#include "market/feeds/market_data_provider.hpp"
+#include "storage/codec_bot.hpp"
+#include "storage/codec_etf.hpp"
+
+#include <set>
+
+namespace gt::api {
+namespace {
+
+namespace codec = storage::codec;
+using core::Money;
+using core::Px;
+using core::Ratio;
+using core::Shares;
+
+template <class D>
+Json num(D d) {
+    return codec::raw_to_json(d.raw(), D::kDecimals);
+}
+template <class D>
+Json opt_num(const std::optional<D>& d) {
+    return d ? num(*d) : Json();
+}
+
+constexpr std::int64_t kValuationStaleMs = 900'000;
+
+std::optional<feeds::Quote> fetch(broker::IBroker& br, const std::string& sym) {
+    try {
+        return br.get_quote(sym);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+LiveQuote resolve(engine::EngineContext& ctx, const std::string& sym) {
+    LiveQuote lq;
+    broker::IBroker& br = ctx.broker();
+    lq.display = fetch(br, sym);
+    if (ctx.profile().paper) {
+        lq.valuation = lq.display;
+        return lq;
+    }
+    std::pair<std::optional<feeds::Quote>, std::optional<std::int64_t>> cached;
+    try {
+        cached = br.get_cached_quote_with_age(sym);
+    } catch (const std::exception&) {
+        cached = {};
+    }
+    if (cached.first && engine::quote_usable_for_valuation(ctx, *cached.first)) {
+        lq.valuation = cached.first;
+        lq.valuation_stale = cached.first->is_stale || (cached.second && *cached.second > kValuationStaleMs);
+    }
+    if (lq.display && engine::quote_usable_for_valuation(ctx, *lq.display) &&
+        (!lq.valuation ||
+         (!lq.display->is_stale &&
+          (lq.valuation_stale || (lq.display->source != feeds::QuoteSource::TwseMis && lq.display->ts_utc_ms > lq.valuation->ts_utc_ms))))) {
+        lq.valuation = lq.display;
+        lq.valuation_stale = lq.display->is_stale;
+    }
+    return lq;
+}
+
+Money mul2(Shares q, Px p) { return engine::notional_2dp(p, q); }
+
+Ratio pct2(Money part, Money whole) {  // round(part / whole * 100, 2) (whole > 0)
+    const std::int64_t raw = core::mul_div_or_throw(part.raw(), 100 * Ratio::kScale, whole.raw(), core::Round::HalfEven);
+    return core::round_to(Ratio::from_raw(raw), 2, core::Round::HalfEven);
+}
+
+// etf_bot.py _enrich_etf_bot: the ordinary bot keys valued from the bot's own constituent shares, distances from
+// the verified virtual NAV.  (The Python view additionally re-aligns the displayed avg cost / tiers to the NAV.)
+Json enrich_etf_bot(engine::EngineContext& ctx, const storage::BotConfig& bot, const storage::CustomEtf* etf,
+                    std::map<std::string, LiveQuote>& quotes) {
+    const auto inflight = engine::etf::etf_inflight(ctx, bot.id);
+    const bool paper = ctx.profile().paper;
+    std::vector<storage::EtfConstituent> rows_src = bot.etf_constituents;
+    std::set<std::string> known;
+    for (const auto& c : rows_src) known.insert(c.symbol);
+    if (etf != nullptr) {
+        for (const auto& c : etf->constituents) {
+            if (known.count(c.symbol) != 0) continue;
+            storage::EtfConstituent blank;
+            blank.symbol = c.symbol;
+            blank.name_zh = c.name_zh;
+            blank.role = c.role;
+            blank.target_weight_pct = c.target_weight_pct;
+            rows_src.push_back(blank);
+        }
+    }
+    engine::etf::QuoteMap qmap;
+    Json rows = Json::array();
+    Money value;
+    std::vector<Money> mvs;
+    for (const auto& c : rows_src) {
+        if (quotes.count(c.symbol) == 0) quotes[c.symbol] = resolve(ctx, c.symbol);
+        const LiveQuote& lq = quotes[c.symbol];
+        if (lq.display) qmap[c.symbol] = *lq.display;
+        Money mv;
+        if (lq.valuation) mv = mul2(c.shares, lq.valuation->price);
+        else if (c.shares.is_positive()) mv = c.total_cost_basis;
+        const Money pnl = c.shares.is_positive() ? engine::r2(mv - c.total_cost_basis) : Money{};
+        Json r = codec::encode_constituent(c);
+        r["current_price"] = lq.valuation ? num(lq.valuation->price) : Json();
+        r["change_pct"] = lq.valuation ? num(lq.valuation->change_pct) : Json();
+        r["quote_unavailable"] = !lq.valuation.has_value();
+        r["market_value_usd"] = num(mv);
+        r["unrealized_pnl_usd"] = num(pnl);
+        r["unrealized_pnl_pct"] = c.total_cost_basis.is_positive() ? num(pct2(pnl, c.total_cost_basis)) : num(Ratio{});
+        r["free_sell_shares"] = engine::etf::free_etf_bot_shares(ctx, bot, c.symbol).count();
+        std::int64_t oo = 0, qc = 0;
+        for (const auto& o : inflight.orders) oo += o.symbol == c.symbol ? 1 : 0;
+        for (const auto& x : inflight.comps) qc += x.symbol == c.symbol ? 1 : 0;
+        r["open_orders_count"] = oo;
+        r["queued_count"] = qc;
+        rows.push_back(std::move(r));
+        value += mv;
+        mvs.push_back(mv);
+    }
+    value = engine::r2(value);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const Ratio w = value.is_positive() ? pct2(mvs[i], value) : Ratio{};
+        rows[i]["actual_weight_pct"] = num(w);
+        rows[i]["drift_pct"] =
+            value.is_positive() ? num(core::round_to(w - rows_src[i].target_weight_pct, 2, core::Round::HalfEven)) : num(Ratio{});
+    }
+    Px nav;
+    bool nav_ok = false;
+    std::string reason = "對應的自組 ETF 已不存在";
+    std::optional<Ratio> change;
+    if (etf != nullptr) {
+        for (const auto& c : etf->constituents) {
+            if (qmap.count(c.symbol) == 0) {
+                if (auto q = fetch(ctx.broker(), c.symbol)) qmap[c.symbol] = *q;
+            }
+        }
+        const auto ev = engine::etf::evaluate_virtual_nav(ctx, *etf, qmap);
+        nav = ev.nav;
+        nav_ok = !ev.held;
+        std::set<std::string> bad(ev.missing.begin(), ev.missing.end());
+        bad.insert(ev.unverified.begin(), ev.unverified.end());
+        std::string names;
+        for (const auto& b : bad) names += (names.empty() ? "" : "、") + b;
+        reason = nav_ok ? "" : "成分股 " + (names.empty() ? std::string("—") : names) + " 報價或拆合股尚未驗證";
+        Ratio ch;
+        for (const auto& c : etf->constituents) {
+            const auto it = qmap.find(c.symbol);
+            if (it == qmap.end()) continue;
+            ch += Ratio::from_raw(core::mul_div_or_throw(c.target_weight_pct.raw(), it->second.change_pct.raw(), 100 * Ratio::kScale,
+                                                         core::Round::HalfEven));
+        }
+        change = core::round_to(ch, 2, core::Round::HalfEven);
+    }
+    Json d = engine::bot_json(bot);
+    d["etf_constituents"] = std::move(rows);
+    const std::optional<Px> live_px = nav_ok ? std::optional<Px>(engine::r2(nav)) : std::nullopt;
+    const auto dist = [&](Px target, bool below) -> Json {
+        if (!live_px || !target.is_positive()) return Json();
+        const Px diff = below ? nav - target : target - nav;
+        return num(core::round_to(Ratio::from_raw(core::mul_div_or_throw(diff.raw(), 100 * Ratio::kScale, target.raw(), core::Round::HalfEven)),
+                                  2, core::Round::HalfEven));
+    };
+    for (std::size_t i = 0; i < bot.tranches.size() && i < d["tranches"].size(); ++i) {
+        const auto& t = bot.tranches[i];
+        d["tranches"][i]["distance_pct"] = t.status != core::TrancheStatus::Filled ? dist(t.trigger_price, true) : Json();
+    }
+    for (std::size_t i = 0; i < bot.tp_tiers.size() && i < d["tp_tiers"].size(); ++i) {
+        const auto& t = bot.tp_tiers[i];
+        d["tp_tiers"][i]["distance_pct"] = t.status != core::TierStatus::Filled ? dist(t.target_price.value_or(Px{}), false) : Json();
+    }
+    const Money cost = bot.total_cost_basis;
+    const Money pnl = bot.total_shares.is_positive() ? engine::r2(value - cost) : Money{};
+    Px high = bot.reference_high;
+    if (high < bot.trailing_high_price) high = bot.trailing_high_price;
+    if (high < nav) high = nav;
+    bool any_override = false;
+    for (const auto& [s, q] : qmap) any_override = any_override || q.is_override;
+    std::int64_t gaps = 0;
+    for (const auto& c : inflight.comps) gaps += c.is_gap_fill ? 1 : 0;
+    d["custom_etf_name"] = etf != nullptr ? etf->name : std::string();
+    d["nav_verified"] = nav_ok;
+    d["nav_unverified_reason"] = reason;
+    d["etf_gap_count"] = gaps;
+    d["current_price"] = live_px ? num(*live_px) : Json();
+    d["change_pct"] = nav_ok && change ? num(*change) : Json();
+    d["drawdown_from_high_pct"] = live_px && high.is_positive() ? dist(high, true) : Json();
+    d["quote_unavailable"] = !nav_ok;
+    d["is_simulated_override"] = paper ? any_override : false;
+    d["market_value_usd"] = num(value);
+    d["unrealized_pnl_usd"] = num(pnl);
+    d["unrealized_pnl_pct"] = cost.is_positive() ? num(pct2(pnl, cost)) : num(Ratio{});
+    return d;
+}
+
+}  // namespace
+
+DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDataProvider* md) {
+    DashboardLive L;
+    broker::IBroker& br = ctx.broker();
+    L.paper_broker = ctx.profile().paper;
+    L.supports_live_balance_check = br.supports_live_balance_check();
+    try {
+        L.broker = broker_status_json(br.get_status());
+    } catch (const std::exception&) {
+        L.broker = Json::object();
+    }
+    const storage::AppSettings s = ctx.settings();
+    const std::string now = ctx.now_iso();
+    const auto snap = ctx.db().portfolio_snapshot(now);
+    std::map<std::string, const storage::CustomEtf*> etfs;
+    for (const auto& e : snap.custom_etfs.valid) etfs[e.id] = &e;
+    std::vector<std::string> syms;
+    std::set<std::string> seen_prefetch;
+    std::vector<std::string> prefetch_syms;
+    const auto add_prefetch = [&](const std::string& sym) {
+        if (!sym.empty() && seen_prefetch.insert(sym).second) prefetch_syms.push_back(sym);
+    };
+    for (const auto& b : snap.bots.valid) {
+        if (!b.custom_etf_id) {
+            syms.push_back(b.symbol);
+            add_prefetch(b.symbol);
+        } else {
+            for (const auto& c : b.etf_constituents) add_prefetch(c.symbol);
+            if (const auto it = etfs.find(*b.custom_etf_id); it != etfs.end() && it->second != nullptr) {
+                for (const auto& c : it->second->constituents) add_prefetch(c.symbol);
+            }
+        }
+    }
+    for (const auto& m : snap.manual_positions.valid) {
+        syms.push_back(m.symbol);
+        add_prefetch(m.symbol);
+    }
+    std::vector<std::string> etf_syms;
+    std::set<std::string> seen_etf;
+    for (const auto& e : snap.custom_etfs.valid) {
+        for (const auto& c : e.constituents) {
+            add_prefetch(c.symbol);
+            if (!c.symbol.empty() && seen_etf.insert(c.symbol).second) etf_syms.push_back(c.symbol);
+        }
+    }
+    try {
+        if (!prefetch_syms.empty()) br.prefetch_quotes(prefetch_syms);
+    } catch (const std::exception&) {
+    }
+    for (const auto& sym : syms) {
+        if (L.quotes.count(sym) == 0) L.quotes[sym] = resolve(ctx, sym);
+    }
+    for (const auto& b : snap.bots.valid) {
+        if (!b.custom_etf_id) continue;
+        const auto it = etfs.find(*b.custom_etf_id);
+        try {
+            L.etf_bots[b.id] = enrich_etf_bot(ctx, b, it == etfs.end() ? nullptr : it->second, L.quotes);
+        } catch (const std::exception&) {
+            L.etf_bots[b.id] = engine::bot_json(b);
+        }
+    }
+    // Batch-resolve custom ETF constituent quotes once (never N+1 RPCs or unbounded Yahoo fallback on the strand).
+    engine::etf::QuoteMap etf_quotes;
+    const std::int64_t etf_t0 = ctx.mono_ms();
+    constexpr std::int64_t kLiveEtfQuoteBudgetMs = 2'000;
+    int live_uncached_etf_fetches = 0;
+    constexpr int kMaxLiveUncachedEtfFetches = 4;
+    for (const auto& sym : etf_syms) {
+        if (const auto lit = L.quotes.find(sym); lit != L.quotes.end() && lit->second.display) {
+            etf_quotes.emplace(sym, *lit->second.display);
+            continue;
+        }
+        std::optional<feeds::Quote> q;
+        if (ctx.profile().paper) {
+            q = fetch(br, sym);
+        } else {
+            std::pair<std::optional<feeds::Quote>, std::optional<std::int64_t>> cached;
+            try {
+                cached = br.get_cached_quote_with_age(sym);
+            } catch (const std::exception&) {
+                cached = {};
+            }
+            const bool just_checked = cached.first && cached.first->price.is_positive() &&
+                                      (!cached.first->is_stale || (cached.second && *cached.second < 15'000));
+            if (just_checked) {
+                q = std::move(cached.first);
+            } else if ((ctx.mono_ms() - etf_t0) < kLiveEtfQuoteBudgetMs &&
+                       live_uncached_etf_fetches < kMaxLiveUncachedEtfFetches) {
+                ++live_uncached_etf_fetches;
+                q = fetch(br, sym);
+            }
+            if (!q && cached.first) q = std::move(cached.first);
+        }
+        if (q) {
+            etf_quotes.emplace(sym, std::move(*q));
+        } else {
+            feeds::Quote blank;
+            blank.symbol = sym;
+            blank.is_stale = true;
+            blank.source = feeds::QuoteSource::Snapshot;
+            etf_quotes.emplace(sym, std::move(blank));
+        }
+    }
+    for (const auto& e : snap.custom_etfs.valid) {
+        try {
+            L.etf_items[e.id] = engine::etf::enrich_custom_etf(ctx, e, &etf_quotes);
+        } catch (const std::exception&) {
+        }
+    }
+    const auto res = engine::buy_reservations(ctx, s, {}, true);
+    L.staged_buy_reserved = res.all;
+    L.unconfirmed_buy_reserved = res.unconfirmed;
+    L.usd_twd_rate = md != nullptr ? md->cached_usd_twd_rate() : Px{};
+    if (!L.usd_twd_rate.is_positive()) L.usd_twd_rate = Px::from_raw(325'000);  // 32.5
+    L.reconciliation = ctx.runtime().last_reconciliation;
+    L.kill_latched = ctx.kill().latched();
+    const auto& cb = ctx.cash_block();
+    bool fresh = false;
+    for (const auto& [k, v] : cb.blocked) fresh = fresh || (ctx.mono_ms() - v.updated_mono_ms) < 120'000;
+    L.cash_block_active = cb.active && (fresh || cb.blocked.empty());
+    L.cash_block_reason = L.cash_block_active ? cb.last_reason : std::string();
+    if (!ctx.profile().paper && !ctx.profile().simulated_cash) {
+        const Json& cash = ctx.last_cash_report().json;
+        if (cash.is_object() && cash.value("supported", false) && cash.contains("broker_available_cash_usd") &&
+            !cash["broker_available_cash_usd"].is_null()) {
+            L.broker_available = Money::from_raw(codec::number_to_raw(cash["broker_available_cash_usd"], Money::kDecimals, {}, "avail"));
+        } else if (s.strict_live_balance_check && L.supports_live_balance_check) {
+            L.effective_free = Money{};
+        }
+    }
+    if (md != nullptr) {
+        for (const auto& [sym, px] : md->overrides()) L.price_overrides[sym] = num(px);
+    }
+    L.session = ctx.session(&s);
+    L.has_session = true;
+    return L;
+}
+
+Json quote_json(const feeds::Quote& q) {
+    Json j = Json::object();
+    j["symbol"] = q.symbol;
+    j["price"] = num(q.price);
+    j["prev_close"] = num(q.prev_close);
+    j["change_pct"] = num(q.change_pct);
+    j["high_52w"] = num(q.high_52w);
+    j["low_52w"] = num(q.low_52w);
+    j["drawdown_pct"] = num(q.drawdown_pct);
+    j["timestamp"] = q.ts_utc_ms > 0 ? core::format_iso_utc(q.ts_utc_ms) : std::string();
+    j["source"] = std::string(feeds::to_string(q.source));
+    j["is_override"] = q.is_override;
+    j["is_stale"] = q.is_stale;
+    j["high_52w_is_live"] = q.high_52w_is_live;
+    j["extended_price"] = opt_num(q.extended_price);
+    j["extended_change_pct"] = opt_num(q.extended_change_pct);
+    switch (q.extended_session) {
+        case feeds::ExtendedSession::None: j["extended_session"] = nullptr; break;
+        case feeds::ExtendedSession::Pre: j["extended_session"] = "pre"; break;
+        case feeds::ExtendedSession::Post: j["extended_session"] = "post"; break;
+    }
+    j["extended_hours_supported"] = q.extended_hours_supported;
+    j["rth_session_ready"] = q.rth_session_ready;
+    j["is_halted"] = q.is_halted;
+    j["split_adjusted_through_date"] = q.split_adjusted_through_date;
+    return j;
+}
+
+Json broker_status_json(const broker::BrokerConnectionStatus& st) {
+    Json b = Json::object();
+    b["broker_type"] = std::string(core::to_string(st.broker_type));
+    b["connected"] = st.connected;
+    b["account_id"] = st.account_id;
+    b["mode_label"] = st.mode_label;
+    b["shioaji_installed"] = st.shioaji_installed;
+    b["supports_us_subbrokerage"] = st.supports_us_subbrokerage;
+    b["degraded"] = st.degraded;
+    b["quote_fallback_active"] = st.quote_fallback_active;
+    b["message"] = st.message;
+    b["market"] = std::string(core::to_string(st.market));
+    b["currency"] = st.currency;
+    b["subscribed_count"] = st.subscribed_count;
+    b["subscription_limit"] = st.subscription_limit;
+    b["usage_bytes"] = st.usage ? Json(st.usage->bytes) : Json();
+    b["usage_limit_bytes"] = st.usage ? Json(st.usage->limit_bytes) : Json();
+    b["usage_remaining_bytes"] = st.usage ? Json(st.usage->remaining_bytes) : Json();
+    b["usage_connections"] = st.usage ? Json(st.usage->connections) : Json();
+    b["snapshot_requests"] = st.quota.snapshot_requests;
+    b["snapshot_symbols_requested"] = st.quota.snapshot_symbols_requested;
+    b["free_quote_requests"] = st.quota.free_quote_requests;
+    b["browse_cache_hits"] = st.quota.browse_cache_hits;
+    b["quiet_hold_hits"] = st.quota.quiet_hold_hits;
+    b["quote_quiet_mode"] = st.quota.quote_quiet_mode;
+    b["ca_expire_at"] = st.ca_expire_at ? Json(*st.ca_expire_at) : Json();
+    b["ca_days_left"] = st.ca_days_left ? Json(*st.ca_days_left) : Json();
+    b["ca_expiry_warning"] = st.ca_expiry_warning;
+    b["ca_expired"] = st.ca_expired;
+    b["maintenance_window"] = st.maintenance_window;
+    return b;
+}
+
+// --------------------------------------------------------------------------------------------- DashboardCache
+std::optional<Json> DashboardCache::get(core::BrokerType a, std::uint64_t version, std::int64_t mono_now) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = entries_.find(a);
+    if (it == entries_.end() || !it->second.body) return std::nullopt;
+    if (it->second.version != version || mono_now - it->second.at_mono > ttl_ms_ || mono_now < it->second.at_mono) {
+        return std::nullopt;
+    }
+    return *it->second.body;
+}
+
+void DashboardCache::put(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    entries_[a] = Entry{version, mono_now, std::make_shared<const Json>(body)};
+}
+
+void DashboardCache::invalidate(core::BrokerType a) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    entries_.erase(a);
+}
+
+void DashboardCache::invalidate_all() {
+    const std::lock_guard<std::mutex> lock(mu_);
+    entries_.clear();
+}
+
+}  // namespace gt::api

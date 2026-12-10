@@ -1,0 +1,41 @@
+// GridTrader route C - M4-A settlement cash reconciliation & broker cash sync (the cash half of
+// strategy_engine.py reconcile_positions, _apply_verified_broker_balance_sync_locked, apply_broker_cash_sync,
+// sync_broker_balance_to_pools).
+//
+//   report  broker total (+ T+1 / T+2 net pending settlement) vs local broker cash + skimmed pool; the adjusted diff
+//           credits unposted local SELL fills and debits unposted local BUY fills on the exact settlement calendars;
+//           `unverified` settlements never produce a false mismatch (the balance is kept as unverified for the gate).
+//   auto    the local cash is aligned to the broker ONLY with auto_sync_broker_cash (or a brand-new empty live
+//           account) AND zero open / needs_review orders AND verified settlements AND zero pending payables /
+//           receivables AND zero unsettled local fills.
+//   manual  sync refuses while orders are open, settlements are unverified / pending, or local fills are unposted;
+//           an UPWARD sync additionally waits +1 business day + 10 calendar days after the last local BUY fill.
+#pragma once
+
+#include "broker/broker_types.hpp"
+#include "engine/engine_context.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace gt::engine {
+
+// Builds (and stores in ctx.last_cash_report()) the cash report; may auto-sync the pools.
+CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, std::size_t open_orders,
+                             std::size_t needs_review);
+Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                 std::optional<std::uint64_t> expected_gen, bool allow_confirm_if_other_pools_zero,
+                                 bool manual_bank_sync);
+Json apply_broker_cash_sync(EngineContext& ctx);
+Json sync_broker_balance_to_pools(EngineContext& ctx);
+// Read-only safe withdrawable bank cash (deducting payables, open buy reservations, and separately showing bot reserves).
+Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh = false);
+// Strictly downward live cash alignment when broker net cash < local expected (e.g. external bank withdrawal).
+Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, bool reduce_total_capital,
+                              const std::string& idempotency_key, bool deduct_skimmed_first = false,
+                              bool* out_replayed = nullptr, std::vector<EngineEvent>* out_synced_events = nullptr);
+// D01-P2-04: consume up to `downward_alignment` from TW live monthly-rebate absorption budget inside an active DB txn.
+void mark_tw_fee_rebate_absorbed_up_to(EngineContext& ctx, const storage::AppSettings& s, Money downward_alignment);
+
+}  // namespace gt::engine

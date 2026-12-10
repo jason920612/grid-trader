@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    font-family: 'Inter', 'Noto Sans TC', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #08090b;
+    color: #eaecef;
+    overscroll-behavior-y: none;
+    overflow-x: clip;
+    max-width: 100%;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom Pionex-style orange range slider */
+input[type='range'].grid-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: #2b2f36;
+  outline: none;
+}
+
+input[type='range'].grid-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #f96a24;
+  border: 2px solid #121316;
+  box-shadow: 0 0 0 2px rgba(249, 106, 36, 0.35);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+input[type='range'].grid-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+/* Safe area padding for Android / iOS notched screens and gesture navigation bars */
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+.pb-safe {
+  padding-bottom: max(0.55rem, env(safe-area-inset-bottom));
+}
+
+/* Ultra-clean charcoal scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: #08090b;
+}
+::-webkit-scrollbar-thumb {
+  background: #282c34;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3a404c;
+}

@@ -1,0 +1,741 @@
+// GridTrader route C - M4-A anti-default buying-power hard gate (see cash_gate.hpp).
+#include "engine/cash_gate.hpp"
+
+#include "core/civil_time.hpp"
+#include "core/text.hpp"
+#include "market/settlement.hpp"
+
+#include <algorithm>
+
+namespace gt::engine {
+namespace {
+
+constexpr std::int64_t kBalanceTtlMs = 30'000;
+constexpr std::int64_t kBalanceFailTtlMs = 10'000;
+const Money kFiveCents = Money::from_raw(500);
+
+Money mmax(Money a, Money b) { return max_money(a, b); }
+Money mmin(Money a, Money b) { return min_money(a, b); }
+
+std::string buf_text(const AccountProfile& p, Ratio buf, Money eff_required) {
+    if (!buf.is_positive()) return "";
+    return "（含 " + fmt_g(buf) + "% 安全緩衝後需 " + std::string(p.cur()) + fmt2(eff_required) + "）";
+}
+
+std::string sym_key(const std::string& symbol) {
+    const std::string k(core::text::py_strip(core::text::ascii_upper(symbol)));
+    return k.empty() ? "ALL" : k;
+}
+
+CashGateResult base_result(Money req_net, Money eff_required, Ratio buf, Money local_free) {
+    CashGateResult g;
+    g.required_net = req_net;
+    g.effective_required = eff_required;
+    g.buffer_pct = buf;
+    g.local_free = local_free;
+    return g;
+}
+
+void fail_cache(EngineContext& ctx, const std::optional<broker::BrokerAccountBalance>& unverified) {
+    auto& c = ctx.balance();
+    c.unverified = unverified;
+    c.fail_until_mono_ms = ctx.mono_ms() + kBalanceFailTtlMs;
+}
+
+void prune_expired_blocked_requirements(EngineContext& ctx) {
+    auto& st = ctx.cash_block();
+    if (st.blocked.empty()) return;
+    const std::int64_t now_m = ctx.mono_ms();
+    for (auto it = st.blocked.begin(); it != st.blocked.end();) {
+        it = (now_m - it->second.updated_mono_ms) < 120'000 ? std::next(it) : st.blocked.erase(it);
+    }
+    if (!st.blocked.empty() || !st.active) return;
+    st.active = false;
+    st.last_reason.clear();
+    Json p = Json::object();
+    p["reason"] = "先前攔截的買進需求已逾時且未再觸發（尚未重新確認" + std::string(ctx.profile().pool_zh()) +
+                  "餘額；下次買進前仍會執行防違約檢查）。";
+    const EngineEvent ev = make_event("buy_cash_block_expired", std::move(p));
+    const bool push = st.alert_notified;
+    st.alert_notified = false;
+    ctx.emit(ev);
+    if (push) ctx.notify({ev});
+}
+
+void flush_pending_cash_recovery(EngineContext& ctx) {
+    auto& st = ctx.cash_block();
+    if (!st.pending_recovery) return;
+    if (st.active) {
+        st.pending_recovery.reset();
+        return;
+    }
+    const std::int64_t now_m = ctx.mono_ms();
+    if (st.last_recovery_alert_mono && now_m - *st.last_recovery_alert_mono < 60'000) return;
+    const EngineEvent ev = *st.pending_recovery;
+    st.pending_recovery.reset();
+    st.last_recovery_alert_mono = now_m;
+    st.last_alert_mono.clear();
+    st.alert_notified = false;
+    ctx.emit_and_notify(ev);
+}
+
+}  // namespace
+
+bool supports_live_balance_check(EngineContext& ctx) {
+    if (ctx.profile().simulated_cash) return false;
+    try {
+        return ctx.broker().supports_live_balance_check();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+void invalidate_live_balance_cache(EngineContext& ctx, bool clear_post_snap) {
+    auto& c = ctx.balance();
+    ++c.gen;
+    c.verified.reset();
+    c.unverified.reset();
+    c.fail_until_mono_ms = 0;
+    c.cash_backoff_until.clear();  // M5-Fix P1-A: the cash picture changed -> cash-blocked legs may try again at once
+    ++c.cash_epoch;                // V-P1-3: wake cash-deferred compensation rows immediately on cash/balance change
+    if (clear_post_snap) {
+        c.post_snap.clear();
+        c.last_observed_avail.reset();
+        c.last_observed_earmark.reset();
+    }
+}
+
+bool is_cash_block(BlockCode code) noexcept {
+    return code == BlockCode::InsufficientCash || code == BlockCode::BalanceUnavailable || code == BlockCode::CashMismatch;
+}
+
+void note_cash_block_backoff(EngineContext& ctx, const std::string& bot_id, std::int64_t leg_index) {
+    ctx.balance().cash_backoff_until[std::make_pair(bot_id, leg_index)] = ctx.mono_ms() + kCashBlockBackoffMs;
+}
+
+bool cash_block_backoff_active(EngineContext& ctx, const std::string& bot_id, std::int64_t leg_index) {
+    auto& m = ctx.balance().cash_backoff_until;
+    if (m.empty()) return false;  // the normal path: no blocked leg on this account
+    const auto it = m.find(std::make_pair(bot_id, leg_index));
+    if (it == m.end()) return false;
+    if (ctx.mono_ms() < it->second) return true;
+    m.erase(it);  // expired: the leg goes through the gateway (and the cash gate) again
+    return false;
+}
+
+void clear_cash_block_backoff(EngineContext& ctx) noexcept { ctx.balance().cash_backoff_until.clear(); }
+
+std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std::int64_t buy_extra_business_days,
+                                                        std::int64_t buy_extra_calendar_days) {
+    if (ctx.profile().paper) return {Money{}, Money{}};
+    const std::int64_t now = ctx.now_ms();
+    const std::int64_t lookback_days = std::max<std::int64_t>(28, 7 + std::max<std::int64_t>(buy_extra_calendar_days, 0));
+    const auto rows = ctx.db().list_recent_order_fills(core::format_iso_utc(now - lookback_days * core::kMsPerDay));
+    const auto cal = ctx.calendar();
+    Money buy_net, sell_net;
+    for (const auto& r : rows) {
+        core::Action act{};
+        if (r.action == "BUY") {
+            act = core::Action::Buy;
+        } else if (r.action == "SELL") {
+            act = core::Action::Sell;
+        } else {
+            continue;
+        }
+        const bool unsettled =
+            ctx.market() == core::Market::TW
+                ? market::is_tw_equity_fill_unsettled_for_order(r.session_date, r.created_at, act, now, *cal,
+                                                                buy_extra_business_days, buy_extra_calendar_days)
+                : market::is_us_equity_fill_unsettled_for_order(r.session_date, r.created_at, act, now,
+                                                                buy_extra_business_days, buy_extra_calendar_days);
+        if (!unsettled) continue;
+        if (act == core::Action::Buy) {
+            buy_net += r.notional_usd + r.fee_usd;
+        } else {
+            sell_net += mmax(r.notional_usd - r.fee_usd, Money{});
+        }
+    }
+    return {r2(buy_net), r2(sell_net)};
+}
+
+UsSellSettlement us_sell_settlement(EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
+    UsSellSettlement out;
+    const Money pend = r2(bal.pending_settlement);
+    const Money receivable = r2(mmax(bal.pending_receivable, mmax(pend, Money{})));
+    if (ctx.profile().paper || ctx.market() != core::Market::US) {
+        out.total_unsettled_sell = receivable;
+        return out;
+    }
+    const std::int64_t now = ctx.now_ms();
+    const core::CivilDate today = core::to_new_york(now).local.date;
+    const std::string today_iso = core::to_iso(today);
+    const auto rows = ctx.db().list_recent_order_fills(core::format_iso_utc(now - 28 * core::kMsPerDay));
+    std::map<std::string, Money> local_by_date;
+    Money t0_sell, future_sell;
+    for (const auto& r : rows) {
+        if (r.action != "SELL") continue;
+        const auto settle = market::us_equity_fill_settlement_date_for_order(r.session_date, r.created_at, 0, 0);
+        if (!settle || *settle < today) continue;
+        const Money net = mmax(r.notional_usd - r.fee_usd, Money{});
+        if (*settle == today) {
+            t0_sell += net;
+            local_by_date[today_iso] += net;
+        } else {
+            future_sell += net;
+            local_by_date[core::to_iso(*settle)] += net;
+        }
+    }
+    std::map<std::string, Money> broker_by_date;
+    bool any_keyed = false;
+    for (const auto& row : bal.settlement_rows) {
+        if (!row.amount.is_positive() || row.date.empty()) continue;
+        broker_by_date[row.date] += row.amount;
+        any_keyed = true;
+    }
+    if (any_keyed) {
+        std::set<std::string> dates;
+        for (const auto& [d, _] : local_by_date) dates.insert(d);
+        for (const auto& [d, _] : broker_by_date) dates.insert(d);
+        Money unposted, total_u;
+        for (const auto& d : dates) {
+            const Money loc = local_by_date.count(d) ? local_by_date[d] : Money{};
+            const Money brk = broker_by_date.count(d) ? broker_by_date[d] : Money{};
+            // V-P1-01: if d == today_iso is absent from keyed broker rows, today's T-1 sell already settled into total_cash!
+            if (d > today_iso) {
+                unposted += mmax(loc - brk, Money{});
+                total_u += mmax(brk, loc);
+            } else {
+                total_u += brk;
+            }
+        }
+        out.unposted_sell_credit = r2(unposted);
+        out.total_unsettled_sell = r2(mmax(total_u, receivable));
+        return out;
+    }
+    // V-P1-01: unkeyed broker receivable absorbs T-1 sells first; any excess offsets today's T+0 future sells.
+    // Never add missing T-1 (today-settling) sells as unposted because they already settled into total_cash!
+    const Money recv_for_future = mmax(receivable - t0_sell, Money{});
+    const Money unposted_future = mmax(future_sell - recv_for_future, Money{});
+    out.unposted_sell_credit = r2(unposted_future);
+    out.total_unsettled_sell = r2(receivable + unposted_future);
+    out.future_sell = r2(future_sell);
+    out.unkeyed_fallback = true;
+    return out;
+}
+
+PrefundedBalanceNet compute_prefunded_balance_net(Money raw_tot, Money raw_avail, Money all_res, Money payable,
+                                                  Money receivable, Money unposted_sell_credit,
+                                                  Money recent_buy_fills) {
+    PrefundedBalanceNet p;
+    const Money sell_credit = r2(receivable + unposted_sell_credit);
+    // D01-P1-01: buying_power (`raw_avail`) = raw_tot - unapplied_buy - open_res + credited_sell; recover full
+    // unapplied buy payable even when unsettled sells simultaneously lift raw_avail above or toward raw_tot.
+    const Money implied_unapplied = r2(mmax(raw_tot + sell_credit - raw_avail - all_res, Money{}));
+    p.unapplied_broker_payable = r2(mmin(payable, implied_unapplied));
+    const Money rem_implied = r2(mmax(implied_unapplied - p.unapplied_broker_payable, Money{}));
+    p.local_unposted_buy = r2(mmin(mmax(recent_buy_fills - payable, Money{}), rem_implied));
+    p.effective_payable = r2(p.unapplied_broker_payable + p.local_unposted_buy);
+    p.effective_broker_total = r2(raw_tot + receivable - p.unapplied_broker_payable);
+    p.settled_total = r2(p.effective_broker_total + unposted_sell_credit - p.local_unposted_buy);
+    return p;
+}
+
+bool has_unabsorbed_filled_post_snap(EngineContext& ctx) {
+    for (const auto& [oid, meta] : ctx.balance().post_snap) {
+        (void)meta;
+        const auto ord = ctx.db().get_order_by_id(oid);
+        if (!ord || ord->filled_quantity.is_positive()) return true;
+    }
+    return false;
+}
+
+Money buy_cash_reserve_net(EngineContext& ctx, Shares qty, Px unit_price, const std::string& symbol,
+                           const FeeArgs& fa, const storage::AppSettings& s, Money* out_gross) {
+    const FeeQuote f = ctx.calc_fees(core::Action::Buy, qty, unit_price, symbol, fa, &s);
+    if (out_gross != nullptr) *out_gross = f.gross;
+    if (ctx.market() == core::Market::TW && !ctx.profile().paper && !ctx.profile().simulated_cash) {
+        storage::AppSettings s_stat = s;
+        s_stat.tw_fee_discount = Ratio::from_units(1);
+        const FeeQuote stat = ctx.calc_fees(core::Action::Buy, qty, unit_price, symbol, fa, &s_stat);
+        return r2(max_money(f.net_settlement, stat.net_settlement));
+    }
+    return f.net_settlement;
+}
+
+void seed_live_balance_cache(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                             std::optional<std::uint64_t> expected_gen, bool read_only) {
+    if (core::text::ascii_upper(bal.currency) != ctx.profile().currency() || !bal.settlement_verified) return;
+    auto& c = ctx.balance();
+    if (expected_gen && *expected_gen != c.gen) return;
+    const std::int64_t now_m = ctx.mono_ms();
+    if (read_only) {
+        // D01-P1-02: never lock a potentially un-deducted balance into the 30s cache while post_snap is unabsorbed.
+        if (!c.post_snap.empty()) return;
+        c.verified = bal;
+        c.verified_mono_ms = now_m;
+        c.verified_utc_ms = ctx.now_ms();
+        c.unverified.reset();
+        c.fail_until_mono_ms = 0;
+        return;
+    }
+    c.verified = bal;
+    c.verified_mono_ms = now_m;
+    c.verified_utc_ms = ctx.now_ms();
+    c.unverified.reset();
+    c.fail_until_mono_ms = 0;
+    const Money avail = bal.available_cash;
+    const std::optional<Money> new_earmark =
+        bal.total_cash ? std::optional<Money>(mmax(*bal.total_cash - avail, Money{})) : std::nullopt;
+    if (!c.post_snap.empty()) {
+        const Money drop = c.last_observed_avail ? mmax(*c.last_observed_avail - avail, Money{}) : Money{};
+        Money increase;
+        if (new_earmark && c.last_observed_earmark) {
+            increase = mmax(*new_earmark - *c.last_observed_earmark, Money{});
+        } else if (new_earmark && !c.last_observed_earmark) {
+            increase = *new_earmark;
+        }
+        Money credit = mmax(drop, increase);
+        std::vector<std::pair<std::string, PostSnapBuy>> kept;
+        for (auto& [oid, meta] : c.post_snap) {
+            const Money est_net = meta.est_net.is_zero() ? meta.est_gross : meta.est_net;
+            const bool absorbed = credit >= mmax(meta.est_gross - kFiveCents, Money{});
+            if (!meta.recorded_at_avail) {
+                if (new_earmark && absorbed) {
+                    credit = mmax(credit - (credit >= est_net - kFiveCents ? est_net : meta.est_gross), Money{});
+                    continue;
+                }
+                if (meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 60'000) continue;
+                PostSnapBuy upd = meta;
+                upd.recorded_at_avail = avail;
+                kept.emplace_back(oid, upd);
+                continue;
+            }
+            if (absorbed) {
+                credit = mmax(credit - (credit >= est_net - kFiveCents ? est_net : meta.est_gross), Money{});
+                continue;
+            }
+            if (meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 60'000) continue;
+            // D01-P2-02: unidirectional drop check so external deposits / unrelated cancels never clear post_snap early.
+            if (!meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 30'000 &&
+                (bal.total_cash.has_value() || (*meta.recorded_at_avail - avail) > kFiveCents)) {
+                continue;
+            }
+            kept.emplace_back(oid, meta);
+        }
+        c.post_snap = std::move(kept);
+    }
+    c.last_observed_avail = avail;
+    c.last_observed_earmark = new_earmark;
+}
+
+std::pair<std::optional<broker::BrokerAccountBalance>, std::string> live_balance_cached(EngineContext& ctx, bool force_refresh,
+                                                                                         bool read_only,
+                                                                                         bool respect_fail_cache,
+                                                                                         bool throttle_force) {
+    if (ctx.profile().paper) return {std::nullopt, "paper"};
+    if (ctx.profile().simulated_cash) return {std::nullopt, "simulated"};
+    auto& c = ctx.balance();
+    const std::int64_t now_m = ctx.mono_ms();
+    // M5-Fix P1-A: an engine-internal forced refresh within 10 s of the last forced one does not reach the broker: it
+    // answers what the forced call would have answered from memory - a failed refresh keeps failing closed through the
+    // 10 s fail cache - else it is an ordinary cached read (a cache miss: nothing verified / expired / invalidated, still
+    // fetches).  A user-initiated refresh is never throttled.
+    if (force_refresh && throttle_force && c.last_forced_refresh_mono &&
+        now_m - *c.last_forced_refresh_mono < kForcedRefreshThrottleMs) {
+        force_refresh = false;
+        if (respect_fail_cache && now_m < c.fail_until_mono_ms) {
+            if (c.unverified) return {c.unverified, "cached_unverified"};
+            return {std::nullopt, "unavailable"};
+        }
+    }
+    bool tw_10am_crossed = false;
+    if (ctx.market() == core::Market::TW && c.verified && c.verified_utc_ms > 0) {
+        const auto snap_tp = core::to_taipei(c.verified_utc_ms).local;
+        const auto now_tp = core::to_taipei(ctx.now_ms()).local;
+        tw_10am_crossed = (snap_tp.date != now_tp.date) || (snap_tp.time.hour < 10 && now_tp.time.hour >= 10);
+    }
+    if (!force_refresh && c.verified && !tw_10am_crossed && now_m - c.verified_mono_ms < kBalanceTtlMs) {
+        return {c.verified, "cached"};
+    }
+    if ((!force_refresh || respect_fail_cache) && now_m < c.fail_until_mono_ms) {
+        if (c.unverified) return {c.unverified, "cached_unverified"};
+        return {std::nullopt, "unavailable"};
+    }
+    if (force_refresh) c.last_forced_refresh_mono = now_m;  // M5-Fix P1-A: user or internal, the broker answers now
+    const std::uint64_t fetch_gen = c.gen;
+    std::optional<broker::BrokerAccountBalance> bal;
+    try {
+        bal = ctx.broker().get_account_balance();
+    } catch (const std::exception& e) {
+        log_event(core::LogLevel::Warn, "live_balance_failed", {{"error", std::string(e.what())}});
+        bal.reset();
+    }
+    if (!bal || core::text::ascii_upper(bal->currency) != ctx.profile().currency()) {
+        fail_cache(ctx, std::nullopt);
+        return {std::nullopt, "unavailable"};
+    }
+    if (!bal->settlement_verified) {
+        c.verified.reset();
+        fail_cache(ctx, bal);
+        return {bal, "live"};
+    }
+    seed_live_balance_cache(ctx, *bal, fetch_gen, read_only);
+    return {bal, "live"};
+}
+
+LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance& b, Money local_free,
+                                              Money local_expected_total, Money skimmed, Money all_res, Money unconf_res,
+                                              Money recent_buy_fills, Money recent_sell_fills,
+                                              std::optional<TwCombinedPayable> tw_payable,
+                                              std::optional<Money> unposted_sell_override) {
+    LiveBalanceBounds o;
+    const Money raw_avail = b.available_cash;
+    o.broker_available = r2(mmax(raw_avail, Money{}));
+    const Money confirmed_res = mmax(all_res - unconf_res, Money{});
+    o.pending_settlement = r2(b.pending_settlement);
+    const Money payable = r2(mmax(b.pending_payable, mmax(-o.pending_settlement, Money{})));
+    const Money receivable = r2(mmax(b.pending_receivable, mmax(o.pending_settlement, Money{})));
+    const Money unposted_sell_credit =
+        unposted_sell_override ? r2(mmax(*unposted_sell_override, Money{})) : mmax(recent_sell_fills - receivable, Money{});
+    const bool use_tw_union = !b.buy_settlements_prefunded && tw_payable.has_value();
+    Money for_mismatch;
+    if (b.total_cash) {
+        const Money raw_tot = *b.total_cash;
+        o.broker_earmark = r2(mmax(raw_tot - raw_avail, Money{}));
+        const Money unexplained_hold = mmax(raw_tot - raw_avail - confirmed_res, Money{});
+        if (use_tw_union) {
+            // Wave 0 P0-1 + P0-2: TW T+2 post-settlement bank balances still include unposted T+0 buys and
+            // distinct settlement dates (T=0, T=1, T=2). Never cap unposted buys by `adjusted_excess` (which masks
+            // external withdrawals); reserve statutory 0.1425% payable for free buying power while comparing
+            // recorded-fee per-date union against local_expected_total for cash_diff.
+            const Money safe_statutory = r2(mmax(payable, tw_payable->statutory));
+            const Money safe_recorded = r2(mmax(payable, tw_payable->recorded));
+            o.effective_broker_total = r2(raw_tot + receivable - payable);
+            o.effective_payable = safe_statutory;
+            const Money payable_for_avail = r2(mmax(safe_statutory - unexplained_hold, Money{}));
+            const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - payable_for_avail, Money{}));
+            const Money tot_settled = r2(raw_tot - skimmed - o.effective_payable);
+            const Money tot_bound = r2(mmax(tot_settled - all_res, Money{}));
+            o.effective_free = mmin(local_free, mmin(avail_bound, tot_bound));
+            for_mismatch = tw_payable->has_reconcile_net
+                               ? r2(raw_tot + tw_payable->net_for_reconcile)
+                               : r2(raw_tot + receivable + unposted_sell_credit - safe_recorded);
+        } else {
+            // Prefunded accounts (SinoPac US H-account 複委託): use unified PrefundedBalanceNet so simultaneous
+            // buy payables + pre-credited sells recover exact unapplied buy deductions without double-deducting.
+            if (b.buy_settlements_prefunded) {
+                const PrefundedBalanceNet pn = compute_prefunded_balance_net(
+                    raw_tot, raw_avail, all_res, payable, receivable, unposted_sell_credit, recent_buy_fills);
+                o.effective_broker_total = pn.effective_broker_total;
+                o.effective_payable = pn.effective_payable;
+                const Money unposted_for_avail = r2(mmax(pn.local_unposted_buy - unexplained_hold, Money{}));
+                const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - unposted_for_avail, Money{}));
+                const Money tot_settled = r2(raw_tot - skimmed - o.effective_payable);
+                const Money tot_bound = r2(mmax(tot_settled - all_res, Money{}));
+                o.effective_free = mmin(local_free, mmin(avail_bound, tot_bound));
+                for_mismatch = pn.settled_total;
+            } else {
+                // Post-settlement accounts without per-date union keep strict full deduction of `payable`.
+                o.effective_broker_total = r2(raw_tot + receivable - payable);
+                const Money adjusted_excess = mmax(o.effective_broker_total + unposted_sell_credit - local_expected_total, Money{});
+                const Money local_unposted = r2(mmin(mmax(recent_buy_fills - payable, Money{}), adjusted_excess));
+                o.effective_payable = r2(payable + local_unposted);
+                const Money unposted_for_avail = r2(mmax(local_unposted - unexplained_hold, Money{}));
+                const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - unposted_for_avail, Money{}));
+                const Money tot_settled = r2(raw_tot - skimmed - o.effective_payable);
+                const Money tot_bound = r2(mmax(tot_settled - all_res, Money{}));
+                o.effective_free = mmin(local_free, mmin(avail_bound, tot_bound));
+                for_mismatch = r2(o.effective_broker_total + unposted_sell_credit - local_unposted);
+            }
+        }
+    } else if (use_tw_union) {
+        const Money safe_statutory = r2(mmax(payable, tw_payable->statutory));
+        const Money safe_recorded = r2(mmax(payable, tw_payable->recorded));
+        o.effective_payable = safe_statutory;
+        const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - safe_statutory, Money{}));
+        o.effective_free = mmin(local_free, avail_bound);
+        o.effective_broker_total = r2(raw_avail + confirmed_res + receivable - payable);
+        for_mismatch = tw_payable->has_reconcile_net
+                           ? r2(raw_avail + confirmed_res + tw_payable->net_for_reconcile)
+                           : r2(raw_avail + confirmed_res + receivable + unposted_sell_credit - safe_recorded);
+    } else {
+        // V-P1-02 + V-P1-03: on prefunded brokers without total_cash, buying_power (`raw_avail`) ALREADY credits
+        // unsettled sell proceeds (`receivable` AND same-day `unposted_sell_credit`), so NEVER add either again!
+        const Money recv_no_tot = b.buy_settlements_prefunded ? Money{} : receivable;
+        const Money sell_credit_no_tot = b.buy_settlements_prefunded ? Money{} : unposted_sell_credit;
+        const Money avail_excess =
+            mmax(raw_avail + confirmed_res + recv_no_tot + sell_credit_no_tot - local_expected_total, Money{});
+        const Money unapplied = r2(mmin(mmax(payable, recent_buy_fills), avail_excess));
+        o.effective_payable = mmax(payable, unapplied);
+        const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - unapplied, Money{}));
+        o.effective_free = mmin(local_free, avail_bound);
+        o.effective_broker_total = r2(raw_avail + confirmed_res + recv_no_tot - unapplied);
+        for_mismatch = r2(o.effective_broker_total + sell_credit_no_tot);
+    }
+    o.cash_diff = r2(for_mismatch - local_expected_total);
+    if (o.cash_diff.is_negative()) o.effective_free = mmin(o.effective_free, r2(mmax(local_free + o.cash_diff, Money{})));
+    return o;
+}
+
+bool has_active_cash_deficit_mismatch(EngineContext& ctx) {
+    const CashReport& r = ctx.last_cash_report();
+    if (!(r.supported && r.status == "mismatch")) return false;
+    const Money diff = r.adjusted_diff ? *r.adjusted_diff : r.diff;
+    if (!diff.is_negative()) return false;
+    const Money tol = mmax(r.tolerance.is_zero() ? Money::from_units(1) : r.tolerance, kCent);
+    const Money hard = mmax(mmax(tol, Money::from_units(25)), mul_frac_2dp(r.local_expected, 1, 1000));
+    return diff < -hard;
+}
+
+CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, const CashGateOptions& opt) {
+    const storage::AppSettings s = ctx.settings();
+    const AccountProfile& prof = ctx.profile();
+    const auto pools = ctx.pools();
+    const Money req_net = r2(mmax(required_net, Money{}));
+    const Ratio buf = core::max_of(s.buy_cash_buffer_pct, Ratio{});
+    const Money eff_required = with_pct_2dp(req_net, buf);
+    const Money skimmed = r2(mmax(pools.skimmed_cash_pool_usd, Money{}));
+    const std::string cur(prof.cur());
+    const std::string ccy_zh(prof.ccy_zh());
+    const std::string settle(prof.settle_label());
+    const auto local_reason = [&](Money all_res, Money local_free) {
+        return std::string(prof.pool_zh()) + "自由可用" + ccy_zh + "不足（需 " + cur + fmt2(req_net) + buf_text(prof, buf, eff_required) +
+               "，扣除圈存 " + cur + fmt2(all_res) + " 後僅剩 " + cur + fmt2(local_free) + "）";
+    };
+    const auto block = [&](CashGateResult g, BlockCode code, std::string reason) {
+        g.allowed = false;
+        g.block_code = code;
+        g.reason = std::move(reason);
+        if (opt.notify_on_block) emit_buy_cash_blocked_throttled(ctx, opt.symbol, g.reason, code, req_net);
+        return g;
+    };
+    const auto unpriced = [&](const BuyReservations& res, Money local_free) {
+        CashGateResult g = base_result(req_net, eff_required, buf, local_free);
+        g.balance_source = "unavailable";
+        return block(g, BlockCode::BalanceUnavailable,
+                     "防違約安全閘門：有 " + std::to_string(res.unpriced_buys) + " 筆在途市價買單無法確認圈存價格（無參考價），為防止違約交割已暫停買進");
+    };
+    if (prof.paper) {
+        const BuyReservations res =
+            opt.precomputed_reservations ? *opt.precomputed_reservations : buy_reservations(ctx, s, opt.ex, opt.read_only);
+        const Money local_free = r2(mmax(pools.broker_cash_usd - res.all, Money{}));
+        if (res.unpriced_buys > 0) return unpriced(res, local_free);  // M4-Fix-1 P0-1: never a NT$0 reservation
+        CashGateResult g = base_result(req_net, eff_required, buf, local_free);
+        g.effective_free = local_free;
+        g.balance_source = "paper";
+        g.allowed = local_free >= eff_required;
+        if (!g.allowed) return block(g, BlockCode::InsufficientCash, local_reason(res.all, local_free));
+        return g;
+    }
+    const bool need_force = opt.force_refresh_broker || (!opt.read_only && has_active_cash_deficit_mismatch(ctx));
+    // M5-Fix P1-A: only a user-initiated refresh (force_refresh_broker / a user action) bypasses the 10 s throttle
+    const bool throttle_force = !opt.force_refresh_broker && !opt.user_initiated;
+    auto [bal, src] = live_balance_cached(ctx, need_force, opt.read_only, opt.respect_fail_cache, throttle_force);
+    // M5-Fix P2-1: a balance fetched just now ("live") went through seed_live_balance_cache, which may have pruned a
+    // post-snapshot BUY the broker already absorbed - precomputed reservations would still count it as unconfirmed (a
+    // double subtraction: false cash_mismatch / shortfall) -> recompute; a cached hit keeps the precomputed hot path
+    BuyReservations res = opt.precomputed_reservations && src != "live" ? *opt.precomputed_reservations
+                                                                        : buy_reservations(ctx, s, opt.ex, opt.read_only);
+    Money local_free = r2(mmax(pools.broker_cash_usd - res.all, Money{}));
+    if (res.unpriced_buys > 0) return unpriced(res, local_free);  // M4-Fix-1 P0-1: never a NT$0 reservation
+    const bool strict = s.strict_live_balance_check && supports_live_balance_check(ctx);
+    const auto unavailable = [&](const std::string& msg) {
+        CashGateResult g = base_result(req_net, eff_required, buf, local_free);
+        g.balance_source = "unavailable";
+        return block(g, BlockCode::BalanceUnavailable, msg);
+    };
+    if (!bal) {
+        if (strict) {
+            return unavailable("防違約安全閘門：目前無法即時向券商 API 驗證" + ccy_zh +
+                               "可用餘額，為防止違約交割已暫停買進（待餘額查詢恢復後自動解除，賣出與停利不受影響）");
+        }
+        CashGateResult g = base_result(req_net, eff_required, buf, local_free);
+        g.effective_free = local_free;
+        g.balance_source = "local_only";
+        g.allowed = local_free >= eff_required;
+        if (!g.allowed) return block(g, BlockCode::InsufficientCash, local_reason(res.all, local_free));
+        return g;
+    }
+    if (!bal->settlement_verified && strict) {
+        return unavailable("防違約安全閘門：目前無法確認券商 " + settle +
+                           " 未交割應付款明細（settlements 異常或幣別／欄位不明），為防止違約交割已暫停買進（待查詢恢復後自動解除，賣出與停利不受影響）");
+    }
+    const Money local_expected_total = r2(pools.broker_cash_usd + skimmed);
+    const Money tol = mmax(s.cash_reconcile_tolerance_usd.is_zero() ? Money::from_units(1) : s.cash_reconcile_tolerance_usd, kCent);
+    const Money hard_lock_tol = mmax(mmax(tol, Money::from_units(25)), mul_frac_2dp(local_expected_total, 1, 1000));
+    std::pair<Money, Money> recent;
+    std::optional<TwCombinedPayable> tw_p;
+    const auto compute_tw_p = [&](const broker::BrokerAccountBalance& b) -> std::optional<TwCombinedPayable> {
+        if (b.buy_settlements_prefunded || ctx.market() != core::Market::TW || prof.paper || prof.simulated_cash) {
+            return std::nullopt;
+        }
+        const Money pay = r2(mmax(b.pending_payable, mmax(-r2(b.pending_settlement), Money{})));
+        return tw_combined_payable(ctx, b, pay);
+    };
+    const auto compute_us_sell = [&](const broker::BrokerAccountBalance& b) -> std::optional<Money> {
+        if (ctx.market() != core::Market::US || prof.paper || prof.simulated_cash) return std::nullopt;
+        return us_sell_settlement(ctx, b).unposted_sell_credit;
+    };
+    std::optional<Money> us_unposted_sell;
+    try {
+        recent = recent_unsettled_fill_cashflows(ctx);
+        tw_p = compute_tw_p(*bal);
+        us_unposted_sell = compute_us_sell(*bal);
+    } catch (const std::exception&) {
+        return unavailable("防違約安全閘門：無法讀取近期成交明細以驗證 " + settle +
+                           " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
+    }
+    LiveBalanceBounds bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
+                                                        recent.first, recent.second, tw_p, us_unposted_sell);
+    bool deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
+    if (!opt.read_only && src == "cached" &&
+        (deficit || (bnd.effective_free < eff_required && eff_required <= local_free))) {
+        // self-recovery: a new deposit / settlement must unlock buying immediately -> refresh ONCE from the broker
+        // (M5-Fix P1-A: engine-internal -> at most once per 10 s.  Throttled, it answers "cached" = the very same balance:
+        // the decision below stands - fail closed, the deficit / shortfall still blocks; inside a fail window it answers
+        // from the fail cache exactly as the forced call did before)
+        auto [fresh, fresh_src] = live_balance_cached(ctx, true, false, opt.respect_fail_cache, throttle_force);
+        const bool same_cached = fresh_src == "cached";
+        if (!fresh) {
+            if (strict) {
+                return unavailable("防違約安全閘門：即時重查券商" + ccy_zh +
+                                   "餘額失敗，為防止違約交割已暫停買進（待餘額查詢恢復後自動解除，賣出與停利不受影響）");
+            }
+        } else if (!same_cached) {
+            if (!fresh->settlement_verified && strict) {
+                return unavailable("防違約安全閘門：即時重查券商 " + settle +
+                                   " 未交割應付款明細失敗，為防止違約交割已暫停買進（待查詢恢復後自動解除，賣出與停利不受影響）");
+            }
+            bal = fresh;
+            src = fresh_src;
+            res = buy_reservations(ctx, s, opt.ex, false);
+            local_free = r2(mmax(pools.broker_cash_usd - res.all, Money{}));
+            if (res.unpriced_buys > 0) return unpriced(res, local_free);
+            try {
+                tw_p = compute_tw_p(*bal);
+                us_unposted_sell = compute_us_sell(*bal);
+            } catch (const std::exception&) {
+                return unavailable("防違約安全閘門：重查後無法讀取近期成交明細以驗證 " + settle +
+                                   " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
+            }
+            bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
+                                              recent.first, recent.second, tw_p, us_unposted_sell);
+            deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
+        }
+    }
+    CashGateResult g = base_result(req_net, eff_required, buf, local_free);
+    g.broker_available = bnd.broker_available;
+    g.broker_earmark = bnd.broker_earmark;
+    g.effective_free = bnd.effective_free;
+    g.balance_source = src;
+    if (deficit) {
+        return block(g, BlockCode::CashMismatch,
+                     "防違約安全閘門：券商實盤" + ccy_zh + "（" + cur + fmt2(bnd.effective_broker_total) + "，可用 " + cur +
+                         fmt2(bnd.broker_available) + "）低於本機帳本（" + cur + fmt2(local_expected_total) + "，短少 " +
+                         signed2(bnd.cash_diff) + "），已暫停買進以防違約交割（待補足資金或對帳一致後自動恢復）");
+    }
+    g.allowed = bnd.effective_free >= eff_required;
+    if (g.allowed) return g;
+    std::vector<std::string> parts;
+    if (bnd.effective_payable > kCent) {
+        parts.push_back("未交割應付 -" + cur + fmt2(bnd.effective_payable));
+    } else if (abs_money(bnd.pending_settlement) > kCent) {
+        parts.push_back("未交割款 " + cur + signed2(bnd.pending_settlement));
+    }
+    if (skimmed > kCent) parts.push_back("抽水保留 " + cur + fmt2(skimmed));
+    std::string extra;
+    for (std::size_t i = 0; i < parts.size(); ++i) extra += (i == 0 ? "，" : "／") + parts[i];
+    return block(g, BlockCode::InsufficientCash,
+                 "防違約安全閘門攔截買進：自由" + ccy_zh + "不足（需 " + cur + fmt2(req_net) + buf_text(prof, buf, eff_required) +
+                     "，有效可用" + ccy_zh + "僅 " + cur + fmt2(bnd.effective_free) + "；本機扣除圈存 " + cur + fmt2(local_free) +
+                     "／券商即時可用 " + cur + fmt2(bnd.broker_available) + extra + "）");
+}
+
+void emit_buy_cash_blocked_throttled(EngineContext& ctx, const std::string& symbol, const std::string& reason,
+                                     BlockCode code, Money required_net) {
+    auto& st = ctx.cash_block();
+    const std::string key = sym_key(symbol);
+    const std::string code_s(to_string(code));
+    const std::int64_t now_m = ctx.mono_ms();
+    st.blocked[key] = CashBlockState::Requirement{r2(mmax(required_net, Money{})), code_s, now_m};
+    st.active = true;
+    st.last_reason = reason;
+    st.pending_recovery.reset();
+    const std::string alert_key = key + ":" + code_s;
+    const auto it = st.last_alert_mono.find(alert_key);
+    if (it != st.last_alert_mono.end() && now_m - it->second < 600'000) return;
+    st.last_alert_mono[alert_key] = now_m;
+    st.alert_notified = true;
+    Json p = Json::object();
+    p["symbol"] = symbol;
+    p["block_code"] = code_s;
+    p["reason"] = reason;
+    ctx.emit_and_notify(make_event("buy_blocked_insufficient_cash", std::move(p)));
+}
+
+void maybe_emit_buy_cash_recovered(EngineContext& ctx, const CashGateResult& gate, const std::string& symbol) {
+    prune_expired_blocked_requirements(ctx);
+    if (!gate.allowed) {
+        flush_pending_cash_recovery(ctx);
+        return;
+    }
+    auto& st = ctx.cash_block();
+    if (!st.active) {
+        flush_pending_cash_recovery(ctx);
+        return;
+    }
+    const std::string key(core::text::py_strip(core::text::ascii_upper(symbol)));
+    for (auto it = st.blocked.begin(); it != st.blocked.end();) {
+        const bool satisfied = (!key.empty() && it->first == key) ||
+                               with_pct_2dp(it->second.required_net, gate.buffer_pct) <= gate.effective_free;
+        it = satisfied ? st.blocked.erase(it) : std::next(it);
+    }
+    if (!st.blocked.empty()) return;
+    st.active = false;
+    st.last_reason.clear();
+    const AccountProfile& prof = ctx.profile();
+    Json p = Json::object();
+    p["effective_free_cash_usd"] = money_json(gate.effective_free);
+    p["reason"] = prof.tw() ? std::string(prof.pool_zh()) + "有效可用台幣已恢復至 NT$" + fmt0(gate.effective_free) +
+                                  "，防違約安全閘門已自動恢復買進運作。"
+                            : std::string(prof.pool_zh()) + "有效可用美元已恢復至 " + std::string(prof.cur()) +
+                                  fmt2(gate.effective_free) + "，防違約安全閘門已自動恢復買進運作。";
+    EngineEvent ev = make_event("buy_cash_recovered", std::move(p));
+    const std::int64_t now_m = ctx.mono_ms();
+    if (st.last_recovery_alert_mono && now_m - *st.last_recovery_alert_mono < 60'000) {
+        st.pending_recovery = std::move(ev);  // keep the block throttle; flushed once 60 s passed
+        return;
+    }
+    st.pending_recovery.reset();
+    st.last_recovery_alert_mono = now_m;
+    st.last_alert_mono.clear();
+    st.alert_notified = false;
+    ctx.emit_and_notify(ev);
+}
+
+void check_cash_block_recovery_after_pool_change(EngineContext& ctx) {
+    prune_expired_blocked_requirements(ctx);
+    auto& st = ctx.cash_block();
+    if (!st.active) {
+        flush_pending_cash_recovery(ctx);
+        return;
+    }
+    Money max_req;
+    for (const auto& [k, v] : st.blocked) max_req = mmax(max_req, v.required_net);
+    CashGateOptions o;
+    o.read_only = true;
+    const CashGateResult g = evaluate_buy_cash_gate(ctx, max_req, o);
+    if (g.allowed) maybe_emit_buy_cash_recovered(ctx, g, "");
+}
+
+void notify_local_buy_reservation_released(EngineContext& ctx) noexcept {
+    auto& c = ctx.balance();
+    c.cash_backoff_until.clear();
+    ++c.cash_epoch;
+    try {
+        check_cash_block_recovery_after_pool_change(ctx);
+    } catch (...) {
+    }
+}
+
+}  // namespace gt::engine

@@ -1,0 +1,38 @@
+[Unit]
+Description=GridTrader Route C C++20 Workstation Backend (Event-Driven + Dual Shioaji Sidecars)
+After=network-online.target gridtrader.service
+Wants=network-online.target
+Conflicts=gridtrader.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=trader
+Group=trader
+WorkingDirectory=/home/trader/grid-trader
+Environment="PYTHONUNBUFFERED=1"
+EnvironmentFile=-/home/trader/grid-trader/.env
+EnvironmentFile=-/home/trader/grid-trader-cpp/gridtrader-cpp.env
+ExecStart=/home/trader/grid-trader-cpp/gridtrader_cpp \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --data-dir /home/trader/grid-trader/data \
+  --static-dir /home/trader/grid-trader/frontend/dist \
+  --sidecar-dir /home/trader/grid-trader-cpp/broker_sidecar \
+  --python-bin /home/trader/grid-trader-cpp/sidecar_venv/bin/python \
+  --eval-mode event \
+  --poll-interval-ms 10000
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+TimeoutStopSec=60
+KillSignal=SIGTERM
+KillMode=mixed
+MemoryMax=768M
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

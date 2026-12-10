@@ -1,0 +1,298 @@
+// GridTrader route C - Phase 2 curated US stock & ETF seed universe (~220 top S&P 500 + Nasdaq 100 + ETFs).
+#include "market/feeds/screener_catalog.hpp"
+
+#include <array>
+
+namespace gt::feeds {
+namespace {
+
+struct UsSeed {
+    const char* sym;
+    const char* name_zh;
+    const char* name_en;
+    const char* sector;
+    const char* asset_type;
+};
+
+constexpr UsSeed kUsSeed[] = {
+    // 熱門主題、大盤、產業與債券 ETF
+    {"SMH", "VanEck 半導體 ETF", "VanEck Semiconductor ETF", "ETF", "etf"},
+    {"SOXX", "iShares 半導體 ETF", "iShares Semiconductor ETF", "ETF", "etf"},
+    {"QQQ", "Invesco 納斯達克 100 ETF", "Invesco QQQ Trust", "ETF", "etf"},
+    {"QQQM", "Invesco 納斯達克 100 迷你 ETF", "Invesco NASDAQ 100 ETF", "ETF", "etf"},
+    {"SPY", "SPDR 標普 500 ETF", "SPDR S&P 500 ETF Trust", "ETF", "etf"},
+    {"VOO", "Vanguard 標普 500 ETF", "Vanguard S&P 500 ETF", "ETF", "etf"},
+    {"IVV", "iShares 核心標普 500 ETF", "iShares Core S&P 500 ETF", "ETF", "etf"},
+    {"VTI", "Vanguard 全美股市 ETF", "Vanguard Total Stock Market ETF", "ETF", "etf"},
+    {"VT", "Vanguard 全球股市 ETF", "Vanguard Total World Stock ETF", "ETF", "etf"},
+    {"DIA", "SPDR 道瓊工業 ETF", "SPDR Dow Jones Industrial Average ETF", "ETF", "etf"},
+    {"IWM", "iShares 羅素 2000 小型股 ETF", "iShares Russell 2000 ETF", "ETF", "etf"},
+    {"GRID", "First Trust 智慧電網 ETF", "First Trust NASDAQ Clean Edge Smart Grid ETF", "ETF", "etf"},
+    {"ITA", "iShares 美國航太國防 ETF", "iShares U.S. Aerospace & Defense ETF", "ETF", "etf"},
+    {"PAVE", "Global X 美國基礎建設 ETF", "Global X U.S. Infrastructure Development ETF", "ETF", "etf"},
+    {"CIBR", "First Trust 網路安全 ETF", "First Trust NASDAQ Cybersecurity ETF", "ETF", "etf"},
+    {"AIQ", "Global X 人工智慧科技 ETF", "Global X Artificial Intelligence & Technology ETF", "ETF", "etf"},
+    {"BOTZ", "Global X 機器人與 AI ETF", "Global X Robotics & Artificial Intelligence ETF", "ETF", "etf"},
+    {"ARKK", "ARK 創新科技 ETF", "ARK Innovation ETF", "ETF", "etf"},
+    {"SCHD", "Schwab 美國高股息 ETF", "Schwab U.S. Dividend Equity ETF", "ETF", "etf"},
+    {"VIG", "Vanguard 股息成長 ETF", "Vanguard Dividend Appreciation ETF", "ETF", "etf"},
+    {"VYM", "Vanguard 高股息 ETF", "Vanguard High Dividend Yield ETF", "ETF", "etf"},
+    {"JEPI", "JPMorgan 股票溢價收益 ETF", "JPMorgan Equity Premium Income ETF", "ETF", "etf"},
+    {"JEPQ", "JPMorgan 納斯達克溢價收益 ETF", "JPMorgan Nasdaq Equity Premium Income ETF", "ETF", "etf"},
+    {"XLK", "SPDR 科技類股 ETF", "Technology Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLF", "SPDR 金融類股 ETF", "Financial Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLV", "SPDR 醫療保健 ETF", "Health Care Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLE", "SPDR 能源類股 ETF", "Energy Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLI", "SPDR 工業類股 ETF", "Industrial Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLP", "SPDR 必需消費 ETF", "Consumer Staples Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLY", "SPDR 非必需消費 ETF", "Consumer Discretionary Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLU", "SPDR 公用事業 ETF", "Utilities Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLC", "SPDR 通訊服務 ETF", "Communication Services Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLB", "SPDR 原物料 ETF", "Materials Select Sector SPDR Fund", "ETF", "etf"},
+    {"XLRE", "SPDR 房地產 ETF", "Real Estate Select Sector SPDR Fund", "ETF", "etf"},
+    {"SGOV", "iShares 0-3 月美債 ETF", "iShares 0-3 Month Treasury Bond ETF", "ETF", "etf"},
+    {"BIL", "SPDR 1-3 月美國國庫券 ETF", "SPDR Bloomberg 1-3 Month T-Bill ETF", "ETF", "etf"},
+    {"SHY", "iShares 1-3 年美債 ETF", "iShares 1-3 Year Treasury Bond ETF", "ETF", "etf"},
+    {"IEF", "iShares 7-10 年美債 ETF", "iShares 7-10 Year Treasury Bond ETF", "ETF", "etf"},
+    {"TLT", "iShares 20 年以上美債 ETF", "iShares 20+ Year Treasury Bond ETF", "ETF", "etf"},
+    {"BND", "Vanguard 美國整體債市 ETF", "Vanguard Total Bond Market ETF", "ETF", "etf"},
+    {"GLD", "SPDR 黃金 ETF", "SPDR Gold Shares", "ETF", "etf"},
+    {"SLV", "iShares 白銀 ETF", "iShares Silver Trust", "ETF", "etf"},
+    {"IBIT", "iShares 比特幣現貨 ETF", "iShares Bitcoin Trust", "ETF", "etf"},
+    {"VXUS", "Vanguard 國際股市 ETF", "Vanguard Total International Stock ETF", "ETF", "etf"},
+
+    // 半導體
+    {"NVDA", "輝達", "NVIDIA Corp", "半導體", "stock"},
+    {"TSM", "台積電 ADR", "Taiwan Semiconductor Mfg ADR", "半導體", "stock"},
+    {"AVGO", "博通", "Broadcom Inc", "半導體", "stock"},
+    {"AMD", "超微", "Advanced Micro Devices", "半導體", "stock"},
+    {"ASML", "艾司摩爾", "ASML Holding NV", "半導體", "stock"},
+    {"QCOM", "高通", "Qualcomm Inc", "半導體", "stock"},
+    {"TXN", "德州儀器", "Texas Instruments", "半導體", "stock"},
+    {"AMAT", "應用材料", "Applied Materials", "半導體", "stock"},
+    {"LRCX", "科林研發", "Lam Research", "半導體", "stock"},
+    {"KLAC", "科磊", "KLA Corp", "半導體", "stock"},
+    {"MU", "美光科技", "Micron Technology", "半導體", "stock"},
+    {"INTC", "英特爾", "Intel Corp", "半導體", "stock"},
+    {"ADI", "亞德諾半導體", "Analog Devices", "半導體", "stock"},
+    {"ARM", "安謀", "Arm Holdings plc", "半導體", "stock"},
+    {"MRVL", "邁威爾科技", "Marvell Technology", "半導體", "stock"},
+    {"NXPI", "恩智浦", "NXP Semiconductors", "半導體", "stock"},
+    {"ON", "安森美", "ON Semiconductor", "半導體", "stock"},
+    {"MPWR", "芯源系統", "Monolithic Power Systems", "半導體", "stock"},
+    {"MCHP", "微芯科技", "Microchip Technology", "半導體", "stock"},
+    {"GFS", "格羅方德", "GlobalFoundries", "半導體", "stock"},
+    {"TER", "泰瑞達", "Teradyne Inc", "半導體", "stock"},
+    {"SWKS", "思佳訊", "Skyworks Solutions", "半導體", "stock"},
+
+    // 科技與軟體
+    {"AAPL", "蘋果", "Apple Inc", "科技與軟體", "stock"},
+    {"MSFT", "微軟", "Microsoft Corp", "科技與軟體", "stock"},
+    {"ORCL", "甲骨文", "Oracle Corp", "科技與軟體", "stock"},
+    {"CRM", "賽富時", "Salesforce Inc", "科技與軟體", "stock"},
+    {"ADBE", "奧多比", "Adobe Inc", "科技與軟體", "stock"},
+    {"NOW", "ServiceNow", "ServiceNow Inc", "科技與軟體", "stock"},
+    {"PLTR", "Palantir", "Palantir Technologies", "科技與軟體", "stock"},
+    {"INTU", "直覺軟體", "Intuit Inc", "科技與軟體", "stock"},
+    {"IBM", "國際商業機器", "IBM Corp", "科技與軟體", "stock"},
+    {"CSCO", "思科", "Cisco Systems", "科技與軟體", "stock"},
+    {"ACN", "埃森哲", "Accenture plc", "科技與軟體", "stock"},
+    {"PANW", "派拓網路", "Palo Alto Networks", "科技與軟體", "stock"},
+    {"CRWD", "CrowdStrike", "CrowdStrike Holdings", "科技與軟體", "stock"},
+    {"FTNT", "飛塔資訊", "Fortinet Inc", "科技與軟體", "stock"},
+    {"SNPS", "新思科技", "Synopsys Inc", "科技與軟體", "stock"},
+    {"CDNS", "益華電腦", "Cadence Design Systems", "科技與軟體", "stock"},
+    {"ANET", "Arista 網路", "Arista Networks", "科技與軟體", "stock"},
+    {"DELL", "戴爾科技", "Dell Technologies", "科技與軟體", "stock"},
+    {"HPE", "慧與科技", "Hewlett Packard Enterprise", "科技與軟體", "stock"},
+    {"HPQ", "惠普", "HP Inc", "科技與軟體", "stock"},
+    {"WDAY", "Workday", "Workday Inc", "科技與軟體", "stock"},
+    {"ADSK", "歐特克", "Autodesk Inc", "科技與軟體", "stock"},
+    {"DDOG", "Datadog", "Datadog Inc", "科技與軟體", "stock"},
+    {"ZS", "Zscaler", "Zscaler Inc", "科技與軟體", "stock"},
+    {"SNOW", "Snowflake", "Snowflake Inc", "科技與軟體", "stock"},
+    {"NET", "Cloudflare", "Cloudflare Inc", "科技與軟體", "stock"},
+    {"TEAM", "Atlassian", "Atlassian Corp", "科技與軟體", "stock"},
+    {"MDB", "MongoDB", "MongoDB Inc", "科技與軟體", "stock"},
+    {"ROP", "Roper 科技", "Roper Technologies", "科技與軟體", "stock"},
+    {"MSI", "摩托羅拉系統", "Motorola Solutions", "科技與軟體", "stock"},
+    {"APH", "安費諾", "Amphenol Corp", "科技與軟體", "stock"},
+    {"GLW", "康寧", "Corning Inc", "科技與軟體", "stock"},
+    {"SMCI", "美超微", "Super Micro Computer", "科技與軟體", "stock"},
+    {"SHOP", "Shopify", "Shopify Inc", "科技與軟體", "stock"},
+    {"APP", "AppLovin", "AppLovin Corp", "科技與軟體", "stock"},
+
+    // 通訊與網路
+    {"GOOGL", "Alphabet (Google A)", "Alphabet Inc Class A", "通訊與網路", "stock"},
+    {"GOOG", "Alphabet (Google C)", "Alphabet Inc Class C", "通訊與網路", "stock"},
+    {"META", "Meta Platforms", "Meta Platforms Inc", "通訊與網路", "stock"},
+    {"NFLX", "網飛", "Netflix Inc", "通訊與網路", "stock"},
+    {"TMUS", "T-Mobile 美國", "T-Mobile US Inc", "通訊與網路", "stock"},
+    {"VZ", "威瑞森通訊", "Verizon Communications", "通訊與網路", "stock"},
+    {"T", "AT&T 電信", "AT&T Inc", "通訊與網路", "stock"},
+    {"DIS", "迪士尼", "Walt Disney Co", "通訊與網路", "stock"},
+    {"CMCSA", "康卡斯特", "Comcast Corp", "通訊與網路", "stock"},
+    {"SPOT", "Spotify", "Spotify Technology", "通訊與網路", "stock"},
+    {"TTD", "The Trade Desk", "The Trade Desk Inc", "通訊與網路", "stock"},
+    {"EA", "美商藝電", "Electronic Arts", "通訊與網路", "stock"},
+    {"TTWO", "Take-Two 互動", "Take-Two Interactive", "通訊與網路", "stock"},
+
+    // 非必需消費
+    {"AMZN", "亞馬遜", "Amazon.com Inc", "非必需消費", "stock"},
+    {"TSLA", "特斯拉", "Tesla Inc", "非必需消費", "stock"},
+    {"HD", "家得寶", "Home Depot Inc", "非必需消費", "stock"},
+    {"MCD", "麥當勞", "McDonald's Corp", "非必需消費", "stock"},
+    {"BKNG", "Booking 控股", "Booking Holdings", "非必需消費", "stock"},
+    {"LOW", "勞氏", "Lowe's Companies", "非必需消費", "stock"},
+    {"TJX", "TJX 零售", "TJX Companies", "非必需消費", "stock"},
+    {"SBUX", "星巴克", "Starbucks Corp", "非必需消費", "stock"},
+    {"NKE", "耐吉", "NIKE Inc", "非必需消費", "stock"},
+    {"CMG", "墨式燒烤", "Chipotle Mexican Grill", "非必需消費", "stock"},
+    {"MAR", "萬豪國際", "Marriott International", "非必需消費", "stock"},
+    {"ABNB", "Airbnb", "Airbnb Inc", "非必需消費", "stock"},
+    {"ORLY", "O'Reilly 汽車零件", "O'Reilly Automotive", "非必需消費", "stock"},
+    {"AZO", "AutoZone", "AutoZone Inc", "非必需消費", "stock"},
+    {"GM", "通用汽車", "General Motors", "非必需消費", "stock"},
+    {"F", "福特汽車", "Ford Motor Co", "非必需消費", "stock"},
+    {"LULU", "Lululemon", "Lululemon Athletica", "非必需消費", "stock"},
+    {"ROST", "羅斯百貨", "Ross Stores", "非必需消費", "stock"},
+    {"MELI", "美客多", "MercadoLibre Inc", "非必需消費", "stock"},
+    {"DASH", "DoorDash", "DoorDash Inc", "非必需消費", "stock"},
+
+    // 必需消費
+    {"WMT", "沃爾瑪", "Walmart Inc", "必需消費", "stock"},
+    {"COST", "好市多", "Costco Wholesale", "必需消費", "stock"},
+    {"PG", "寶僑", "Procter & Gamble", "必需消費", "stock"},
+    {"KO", "可口可樂", "Coca-Cola Co", "必需消費", "stock"},
+    {"PEP", "百事公司", "PepsiCo Inc", "必需消費", "stock"},
+    {"PM", "菲利普莫里斯", "Philip Morris Intl", "必需消費", "stock"},
+    {"MDLZ", "億滋國際", "Mondelez International", "必需消費", "stock"},
+    {"MO", "奧馳亞", "Altria Group", "必需消費", "stock"},
+    {"CL", "高露潔", "Colgate-Palmolive", "必需消費", "stock"},
+    {"TGT", "目標百貨", "Target Corp", "必需消費", "stock"},
+    {"KR", "克羅格", "Kroger Co", "必需消費", "stock"},
+    {"MNST", "魔爪飲料", "Monster Beverage", "必需消費", "stock"},
+
+    // 金融服務
+    {"BRK.B", "波克夏海瑟威 B", "Berkshire Hathaway Class B", "金融服務", "stock"},
+    {"JPM", "摩根大通", "JPMorgan Chase & Co", "金融服務", "stock"},
+    {"V", "Visa", "Visa Inc", "金融服務", "stock"},
+    {"MA", "萬事達卡", "Mastercard Inc", "金融服務", "stock"},
+    {"BAC", "美國銀行", "Bank of America", "金融服務", "stock"},
+    {"WFC", "富國銀行", "Wells Fargo & Co", "金融服務", "stock"},
+    {"GS", "高盛", "Goldman Sachs Group", "金融服務", "stock"},
+    {"MS", "摩根士丹利", "Morgan Stanley", "金融服務", "stock"},
+    {"BLK", "貝萊德", "BlackRock Inc", "金融服務", "stock"},
+    {"AXP", "美國運通", "American Express", "金融服務", "stock"},
+    {"C", "花旗集團", "Citigroup Inc", "金融服務", "stock"},
+    {"SCHW", "嘉信理財", "Charles Schwab Corp", "金融服務", "stock"},
+    {"SPGI", "標普全球", "S&P Global Inc", "金融服務", "stock"},
+    {"BX", "黑石集團", "Blackstone Inc", "金融服務", "stock"},
+    {"KKR", "KKR 集團", "KKR & Co Inc", "金融服務", "stock"},
+    {"PGR", "前進保險", "Progressive Corp", "金融服務", "stock"},
+    {"CB", "安達保險", "Chubb Limited", "金融服務", "stock"},
+    {"MMC", "威達信", "Marsh & McLennan", "金融服務", "stock"},
+    {"ICE", "洲際交易所", "Intercontinental Exchange", "金融服務", "stock"},
+    {"CME", "芝商所", "CME Group Inc", "金融服務", "stock"},
+    {"MCO", "穆迪", "Moody's Corp", "金融服務", "stock"},
+    {"PYPL", "PayPal", "PayPal Holdings", "金融服務", "stock"},
+    {"COIN", "Coinbase", "Coinbase Global", "金融服務", "stock"},
+    {"HOOD", "Robinhood", "Robinhood Markets", "金融服務", "stock"},
+
+    // 醫療保健
+    {"LLY", "禮來製藥", "Eli Lilly and Co", "醫療保健", "stock"},
+    {"UNH", "聯合健康", "UnitedHealth Group", "醫療保健", "stock"},
+    {"JNJ", "嬌生", "Johnson & Johnson", "醫療保健", "stock"},
+    {"ABBV", "艾伯維", "AbbVie Inc", "醫療保健", "stock"},
+    {"MRK", "默沙東", "Merck & Co Inc", "醫療保健", "stock"},
+    {"TMO", "賽默飛世爾", "Thermo Fisher Scientific", "醫療保健", "stock"},
+    {"ABT", "亞培", "Abbott Laboratories", "醫療保健", "stock"},
+    {"ISRG", "直覺手術", "Intuitive Surgical", "醫療保健", "stock"},
+    {"DHR", "丹納赫", "Danaher Corp", "醫療保健", "stock"},
+    {"AMGN", "安進", "Amgen Inc", "醫療保健", "stock"},
+    {"PFE", "輝瑞", "Pfizer Inc", "醫療保健", "stock"},
+    {"GILD", "吉利德科學", "Gilead Sciences", "醫療保健", "stock"},
+    {"VRTX", "福泰製藥", "Vertex Pharmaceuticals", "醫療保健", "stock"},
+    {"BSX", "波士頓科學", "Boston Scientific", "醫療保健", "stock"},
+    {"SYK", "史賽克", "Stryker Corp", "醫療保健", "stock"},
+    {"BMY", "必治妥施貴寶", "Bristol-Myers Squibb", "醫療保健", "stock"},
+    {"REGN", "再生元製藥", "Regeneron Pharmaceuticals", "醫療保健", "stock"},
+    {"ELV", "Elevance 健康", "Elevance Health", "醫療保健", "stock"},
+    {"MDT", "美敦力", "Medtronic plc", "醫療保健", "stock"},
+    {"NVO", "諾和諾德 ADR", "Novo Nordisk ADR", "醫療保健", "stock"},
+
+    // 工業與航太
+    {"GE", "奇異航太", "GE Aerospace", "工業與航太", "stock"},
+    {"CAT", "開拓重工", "Caterpillar Inc", "工業與航太", "stock"},
+    {"RTX", "雷神科技", "RTX Corp", "工業與航太", "stock"},
+    {"HON", "漢威聯合", "Honeywell International", "工業與航太", "stock"},
+    {"UNP", "聯合太平洋鐵路", "Union Pacific Corp", "工業與航太", "stock"},
+    {"ETN", "伊頓電力", "Eaton Corp plc", "工業與航太", "stock"},
+    {"UBER", "優步", "Uber Technologies", "工業與航太", "stock"},
+    {"LMT", "洛克希德馬丁", "Lockheed Martin", "工業與航太", "stock"},
+    {"DE", "迪爾農機", "Deere & Company", "工業與航太", "stock"},
+    {"BA", "波音", "Boeing Co", "工業與航太", "stock"},
+    {"ADP", "安德普翰", "Automatic Data Processing", "工業與航太", "stock"},
+    {"UPS", "優比速", "United Parcel Service", "工業與航太", "stock"},
+    {"FDX", "聯邦快遞", "FedEx Corp", "工業與航太", "stock"},
+    {"GEV", "GE Vernova 能源", "GE Vernova Inc", "工業與航太", "stock"},
+    {"VRT", "維諦技術", "Vertiv Holdings", "工業與航太", "stock"},
+    {"NOC", "諾斯洛普格魯曼", "Northrop Grumman", "工業與航太", "stock"},
+    {"GD", "通用動力", "General Dynamics", "工業與航太", "stock"},
+    {"WM", "美國廢棄物管理", "Waste Management", "工業與航太", "stock"},
+    {"EMR", "艾默生電氣", "Emerson Electric", "工業與航太", "stock"},
+    {"PH", "派克漢尼汾", "Parker-Hannifin", "工業與航太", "stock"},
+    {"TT", "特靈科技", "Trane Technologies", "工業與航太", "stock"},
+    {"CTAS", "信達思", "Cintas Corp", "工業與航太", "stock"},
+    {"CSX", "CSX 鐵路", "CSX Corp", "工業與航太", "stock"},
+    {"AXON", "Axon Enterprise", "Axon Enterprise Inc", "工業與航太", "stock"},
+
+    // 能源、公用事業、房地產與原物料
+    {"XOM", "艾克森美孚", "Exxon Mobil Corp", "能源", "stock"},
+    {"CVX", "雪佛龍", "Chevron Corp", "能源", "stock"},
+    {"COP", "康菲石油", "ConocoPhillips", "能源", "stock"},
+    {"EOG", "EOG 資源", "EOG Resources", "能源", "stock"},
+    {"SLB", "斯倫貝謝", "SLB (Schlumberger)", "能源", "stock"},
+    {"OXY", "西方石油", "Occidental Petroleum", "能源", "stock"},
+    {"KMI", "金德摩根", "Kinder Morgan", "能源", "stock"},
+    {"WMB", "威廉斯公司", "Williams Companies", "能源", "stock"},
+    {"NEE", "新紀元能源", "NextEra Energy", "公用事業", "stock"},
+    {"CEG", "星座能源", "Constellation Energy", "公用事業", "stock"},
+    {"VST", "Vistra 電力", "Vistra Corp", "公用事業", "stock"},
+    {"SO", "南方電力", "Southern Company", "公用事業", "stock"},
+    {"DUK", "杜克能源", "Duke Energy Corp", "公用事業", "stock"},
+    {"AEP", "美國電力", "American Electric Power", "公用事業", "stock"},
+    {"PLD", "普洛斯物流 REIT", "Prologis Inc", "房地產", "stock"},
+    {"AMT", "美國電塔 REIT", "American Tower Corp", "房地產", "stock"},
+    {"EQIX", "Equinix 資料中心", "Equinix Inc", "房地產", "stock"},
+    {"DLR", "Digital Realty", "Digital Realty Trust", "房地產", "stock"},
+    {"O", "Realty Income", "Realty Income Corp", "房地產", "stock"},
+    {"WELL", "Welltower", "Welltower Inc", "房地產", "stock"},
+    {"LIN", "林德氣體", "Linde plc", "原物料", "stock"},
+    {"SHW", "宣偉塗料", "Sherwin-Williams", "原物料", "stock"},
+    {"FCX", "自由港麥克莫蘭", "Freeport-McMoRan", "原物料", "stock"},
+    {"NEM", "紐蒙特礦業", "Newmont Corp", "原物料", "stock"},
+    {"ECL", "藝康集團", "Ecolab Inc", "原物料", "stock"},
+    {"APD", "空氣產品", "Air Products and Chemicals", "原物料", "stock"},
+};
+
+}  // namespace
+
+std::vector<storage::ScreenerStock> builtin_us_screener_seed() {
+    std::vector<storage::ScreenerStock> out;
+    out.reserve(std::size(kUsSeed));
+    for (const auto& s : kUsSeed) {
+        storage::ScreenerStock r;
+        r.market = core::Market::US;
+        r.symbol = s.sym;
+        r.name = s.name_zh;
+        r.name_en = s.name_en;
+        r.sector = s.sector;
+        r.asset_type = s.asset_type;
+        r.exchange = "US";
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+}  // namespace gt::feeds

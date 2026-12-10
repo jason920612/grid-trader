@@ -1,0 +1,8 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+yfinance>=0.2.50
+httpx>=0.27.0
+pytest>=8.3.0
+# SinoPac live/simulation US stock sub-brokerage (H account):
+shioaji==1.8.0

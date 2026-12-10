@@ -1,0 +1,95 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "win-msvc",
+      "displayName": "Windows MSVC 14.44 + Ninja (Debug, /W4 /WX)",
+      "description": "Run from a vcvars64 environment with ninja on PATH.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "environment": {
+        "VSLANG": "1033"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl"
+      }
+    },
+    {
+      "name": "wsl-clang-san",
+      "displayName": "WSL clang++ + ASan/UBSan (Debug)",
+      "description": "Build dir on the Linux filesystem (/tmp) to avoid the slow /mnt/c 9P mount.",
+      "generator": "Ninja",
+      "binaryDir": "/tmp/gt_cpp_build/${presetName}",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "GT_SANITIZE": "ON"
+      }
+    },
+    {
+      "name": "wsl-clang-tsan",
+      "displayName": "WSL clang++ + ThreadSanitizer (RelWithDebInfo)",
+      "description": "M5 data-race gate (event dispatcher, QuoteBoard listeners, strands). Build dir on the Linux filesystem.",
+      "generator": "Ninja",
+      "binaryDir": "/tmp/gt_cpp_build/${presetName}",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "GT_TSAN": "ON"
+      }
+    },
+    {
+      "name": "linux-release",
+      "displayName": "Zig c++ -target x86_64-linux-gnu.2.36 (Release -O2, static libc++)",
+      "description": "Deployable Linux x86_64 binary: GLIBC symbol versions <= 2.36, no libstdc++/libgcc_s.",
+      "generator": "Ninja",
+      "binaryDir": "/tmp/gt_cpp_build/${presetName}",
+      "toolchainFile": "${sourceDir}/cmake/zig-linux-x86_64-glibc236.cmake",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "GT_GLIBC_MAX": "2.36"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "win-msvc", "configurePreset": "win-msvc" },
+    { "name": "wsl-clang-san", "configurePreset": "wsl-clang-san" },
+    { "name": "wsl-clang-tsan", "configurePreset": "wsl-clang-tsan" },
+    { "name": "linux-release", "configurePreset": "linux-release" }
+  ],
+  "testPresets": [
+    {
+      "name": "win-msvc",
+      "configurePreset": "win-msvc",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "wsl-clang-san",
+      "configurePreset": "wsl-clang-san",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "wsl-clang-tsan",
+      "configurePreset": "wsl-clang-tsan",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+# ==============================================================================
+# GridTrader Git Ignore — STRICT SECRET, CERT, LEDGER & BUILD ARTIFACT HYGIENE
+# ==============================================================================
+
+# Secrets, environment files, private keys & broker certificates (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.ppk
+*.pfx
+*.p12
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+*.jks
+*.keystore
+*.secret
+**/.gridtrader_secret*
+**/secrets.enc
+certs/
+APIKEY/
+sshkey/
+frontend/android/app/src/main/res/raw/*.p12
+frontend/android/app/src/main/res/raw/*.crt
+frontend/android/app/src/main/res/raw/*.pfx
+frontend/android/app/src/main/res/raw/*.pem
+frontend/android/local.properties
+**/local.properties
+**/google-services.json
+
+# Personal VPS deploy scripts & local runtime data / SQLite ledgers
+deploy-to-gcp.bat
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.kill_latch
+*.log
+
+# Compiled binaries, APKs, and build directories
+GridTrader-Android.apk
+*.apk
+*.aab
+*.exe
+*.dll
+*.pdb
+*.so
+*.dylib
+*.obj
+*.o
+*.a
+*.lib
+backend_cpp/build/
+backend_cpp/build*/
+backend_cpp/dist/
+backend_cpp/CMakeUserPresets.json
+
+# Frontend & Capacitor generated outputs
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/android/.gradle/
+frontend/android/build/
+frontend/android/app/build/
+frontend/android/app/src/main/assets/public/
+frontend/android/capacitor-cordova-android-plugins/build/
+
+# Python virtualenvs & caches
+.venv/
+venv/
+backend/.venv/
+broker_sidecar/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

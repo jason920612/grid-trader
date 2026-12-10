@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">GridTrader</string>
+    <string name="title_activity_main">GridTrader</string>
+    <string name="package_name">io.gridtrader.app</string>
+    <string name="custom_url_scheme">io.gridtrader.app</string>
+</resources>

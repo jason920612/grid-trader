@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>GridTrader · 連線重試</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: #08090b;
+        color: #eaecef;
+        font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif;
+      }
+      .card {
+        width: 100%;
+        max-width: 380px;
+        background: #121316;
+        border: 1px solid #22252c;
+        border-radius: 18px;
+        padding: 24px;
+        text-align: center;
+      }
+      .logo {
+        width: 48px;
+        height: 48px;
+        border-radius: 12px;
+        margin-bottom: 12px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 18px;
+        color: #fff;
+      }
+      p {
+        margin: 0 0 14px;
+        font-size: 13px;
+        line-height: 1.6;
+        color: #848e9c;
+      }
+      .host {
+        display: inline-block;
+        padding: 4px 10px;
+        border-radius: 8px;
+        background: #1b1d22;
+        color: #f96a24;
+        font-family: monospace;
+        font-size: 12px;
+        margin-bottom: 16px;
+      }
+      button {
+        width: 100%;
+        border: 0;
+        border-radius: 12px;
+        padding: 13px 16px;
+        background: #f96a24;
+        color: #fff;
+        font-size: 14px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      button:active { opacity: 0.85; }
+      .hint {
+        margin-top: 14px;
+        font-size: 11px;
+        color: #6b7280;
+        text-align: left;
+        line-height: 1.5;
+        background: #0e1013;
+        border: 1px solid #1e2128;
+        border-radius: 10px;
+        padding: 10px 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <img class="logo" src="./icon-192.png" alt="GridTrader" />
+      <h1>暫時無法連線至 GCP 主機</h1>
+      <div class="host">your-vps.example.com</div>
+      <p>正在透過私有 CA 雙向憑證（mTLS）加密連線，請確認網路正常且 GCP 防火牆已開啟 HTTPS (TCP 443)。</p>
+      <button type="button" onclick="window.location.href='/'">
+        重新連線 GridTrader
+      </button>
+      <div class="hint">
+        檢查清單：<br />
+        1. GCP Compute Engine → VM 防火牆已勾選「允許 HTTPS 流量 (443)」<br />
+        2. 手機 4G/5G 或 Wi-Fi 網路連線正常
+      </div>
+    </div>
+  </body>
+</html>

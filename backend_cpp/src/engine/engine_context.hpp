@@ -165,6 +165,8 @@ public:
 
 private:
     [[nodiscard]] storage::AppSettings load_settings() const;
+    void log_notable_event(const EngineEvent& ev) const noexcept;
+    void notify_impl(const std::vector<EngineEvent>& evs, bool log_alerts) const;
 
     EngineDeps deps_;
     AccountProfile profile_;

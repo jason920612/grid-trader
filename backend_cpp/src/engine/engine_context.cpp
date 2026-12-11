@@ -4,6 +4,7 @@
 #include "engine/broker_health.hpp"
 
 #include "core/civil_time.hpp"
+#include "core/text.hpp"
 #include "market/fees_tw.hpp"
 #include "market/fees_us.hpp"
 #include "market/session_tw.hpp"
@@ -113,33 +114,125 @@ storage::AccountPools EngineContext::save_pools(const storage::AccountPools& p, 
     return saved;
 }
 
+namespace {
+
+bool ends_with(std::string_view s, std::string_view suf) noexcept {
+    return s.size() >= suf.size() && s.substr(s.size() - suf.size()) == suf;
+}
+
+bool starts_with(std::string_view s, std::string_view pre) noexcept {
+    return s.size() >= pre.size() && s.substr(0, pre.size()) == pre;
+}
+
+std::optional<core::LogLevel> alert_log_level(std::string_view kind) noexcept {
+    if (kind == "broker_recovered_alert" || kind == "reconcile_recovered_alert" || kind == "bot_eval_recovered" ||
+        kind == "buy_cash_recovered") {
+        return core::LogLevel::Info;
+    }
+    if (kind == "cash_overdraft_alert" || kind == "ca_expired_alert" || kind == "order_unknown" ||
+        kind == "order_needs_review" || kind == "bot_eval_error" || kind == "trailing_stop_unfilled_alert" ||
+        kind == "position_protection_failed" || kind == "kill_switch_triggered" || kind == "kill_switch_engaged" ||
+        starts_with(kind, "corrupt_")) {
+        return core::LogLevel::Error;
+    }
+    if (is_telegram_critical_kind(kind) || kind == "account_mismatch" || kind == "reconcile_mismatch_alert" ||
+        kind == "buy_blocked_insufficient_cash" || kind == "compensation_failed" || kind == "etf_basket_aborted" ||
+        kind == "corporate_action_detected" || kind == "typhoon_closure_alert") {
+        return core::LogLevel::Warn;
+    }
+    if (kind.find("recovered") == std::string_view::npos &&
+        (ends_with(kind, "_alert") || ends_with(kind, "_error") || ends_with(kind, "_failed") ||
+         ends_with(kind, "_warning") || ends_with(kind, "_blocked") || ends_with(kind, "_mismatch") ||
+         ends_with(kind, "_unknown") || ends_with(kind, "_needs_review"))) {
+        return core::LogLevel::Warn;
+    }
+    return std::nullopt;
+}
+
+std::string safe_json_str(const Json& obj, const char* key, std::size_t max_cp = 120) {
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_string()) return {};
+    const std::string clean = core::text::sanitize_sensitive_text(obj[key].get_ref<const std::string&>());
+    return std::string(core::text::truncate_utf8_code_points(clean, max_cp));
+}
+
+}  // namespace
+
+void EngineContext::log_notable_event(const EngineEvent& ev) const noexcept {
+    const auto lvl = alert_log_level(ev.type);
+    if (!lvl) return;
+    try {
+        std::vector<core::LogField> fields;
+        fields.emplace_back("account", std::string(core::to_string(deps_.account)));
+        fields.emplace_back("alert_kind", ev.type);
+        if (ev.payload.is_object()) {
+            for (const char* k : {"symbol", "order_id", "bot_id", "comp_id"}) {
+                if (const std::string v = safe_json_str(ev.payload, k, 64); !v.empty()) fields.emplace_back(k, v);
+            }
+            for (const char* mk : {"message", "reason", "error", "detail"}) {
+                if (const std::string m = safe_json_str(ev.payload, mk, 200); !m.empty()) {
+                    fields.emplace_back("message", m);
+                    break;
+                }
+            }
+            if (ev.payload.contains("mismatches") && ev.payload["mismatches"].is_array()) {
+                fields.emplace_back("mismatch_count", static_cast<std::int64_t>(ev.payload["mismatches"].size()));
+            }
+            if (ev.payload.contains("cash") && ev.payload["cash"].is_object()) {
+                const Json& c = ev.payload["cash"];
+                if (const std::string cs = safe_json_str(c, "status", 32); !cs.empty()) fields.emplace_back("cash_status", cs);
+                const auto push_num = [&](const char* k) {
+                    if (!c.contains(k) || c[k].is_null()) return;
+                    if (c[k].is_number()) fields.emplace_back(k, c[k].dump());
+                    else if (c[k].is_string()) {
+                        if (const std::string v = safe_json_str(c, k, 32); !v.empty()) fields.emplace_back(k, v);
+                    }
+                };
+                push_num("adjusted_diff_usd");
+                push_num("diff_usd");
+            }
+        }
+        log_event(*lvl, "engine_alert", fields);
+    } catch (...) {
+        // Telemetry must never disrupt trading execution
+    }
+}
+
 void EngineContext::emit_ws(const EngineEvent& ev) const {
     if (!deps_.on_event) return;
     try {
         deps_.on_event(ev);
     } catch (const std::exception& e) {
-        log_event(core::LogLevel::Warn, "event_sink_failed", {{"event", ev.type}, {"error", std::string(e.what())}});
+        log_event(core::LogLevel::Warn, "event_sink_failed",
+                  {{"event", ev.type}, {"error", core::text::sanitize_sensitive_text(e.what())}});
     }
 }
 
 void EngineContext::emit(const EngineEvent& ev) const {
+    log_notable_event(ev);
     emit_ws(ev);
     // M4 P1-6: the critical alerts Python pushes at their emitter reach Telegram whoever emits them
-    if (is_telegram_critical_kind(ev.type)) notify({ev});
+    if (is_telegram_critical_kind(ev.type)) notify_impl({ev}, false);
 }
 
-void EngineContext::notify(const std::vector<EngineEvent>& evs) const {
-    if (!deps_.on_notify || evs.empty()) return;
+void EngineContext::notify_impl(const std::vector<EngineEvent>& evs, bool log_alerts) const {
+    if (evs.empty()) return;
+    if (log_alerts) {
+        for (const auto& ev : evs) log_notable_event(ev);
+    }
+    if (!deps_.on_notify) return;
     try {
         deps_.on_notify(evs);
     } catch (const std::exception& e) {
-        log_event(core::LogLevel::Warn, "notify_failed", {{"error", std::string(e.what())}});
+        log_event(core::LogLevel::Warn, "notify_failed", {{"error", core::text::sanitize_sensitive_text(e.what())}});
     }
 }
 
+void EngineContext::notify(const std::vector<EngineEvent>& evs) const { notify_impl(evs, true); }
+
 void EngineContext::emit_and_notify(const EngineEvent& ev) const {
+    log_notable_event(ev);
     emit_ws(ev);  // exactly one Telegram push, critical kind or not
-    notify({ev});
+    notify_impl({ev}, false);
 }
 
 }  // namespace gt::engine

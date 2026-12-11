@@ -363,4 +363,54 @@ TEST_SUITE("settlement.recovery") {
         CHECK(e.ctx->balance().cash_epoch > epoch_before);
         CHECK_FALSE(engine::cash_block_backoff_active(*e.ctx, "bot-test", 0));
     }
+
+    TEST_CASE("engine_alert structured telemetry logs warnings/errors once with secret scrubbing and skips routine events") {
+        auto sink = std::make_shared<core::MemoryLogSink>();
+        engine::set_engine_logger(std::make_shared<core::Logger>(sink, core::LogLevel::Debug));
+        struct LoggerReset {
+            ~LoggerReset() { engine::set_engine_logger(nullptr); }
+        } reset_logger;
+
+        m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-11", 10, 0), false);
+        // Critical alert via emit_and_notify -> logged EXACTLY once as error, sensitive account scrubbed
+        e.ctx->emit_and_notify(engine::make_event(
+            "cash_overdraft_alert",
+            engine::Json{{"symbol", "SPCX"}, {"message", "H-9876543210 overdraft detected"}}));
+        // Routine event -> NOT logged as engine_alert
+        e.ctx->emit(engine::make_event("pools_updated", engine::Json{{"message", "routine"}}));
+        // Direct notify warning -> logged once as warn
+        e.ctx->notify({engine::make_event(
+            "reconcile_mismatch_alert",
+            engine::Json{{"message", "deficit"},
+                         {"mismatches", engine::Json::array()},
+                         {"cash", engine::Json{{"status", "mismatch"}, {"adjusted_diff_usd", -150.25}}}})});
+        // Recovery event -> logged as info
+        e.ctx->emit_and_notify(engine::make_event("broker_recovered_alert", engine::Json{{"message", "back online"}}));
+
+        int alert_lines = 0;
+        bool saw_error_overdraft = false;
+        bool saw_warn_mismatch = false;
+        bool saw_info_recovery = false;
+        for (const auto& ln : sink->lines()) {
+            if (ln.find("\"event\":\"engine_alert\"") == std::string::npos) continue;
+            ++alert_lines;
+            CHECK(ln.find("H-9876543210") == std::string::npos);  // scrubbed!
+            if (ln.find("\"alert_kind\":\"cash_overdraft_alert\"") != std::string::npos &&
+                ln.find("\"level\":\"error\"") != std::string::npos) {
+                saw_error_overdraft = true;
+            }
+            if (ln.find("\"alert_kind\":\"reconcile_mismatch_alert\"") != std::string::npos &&
+                ln.find("\"level\":\"warn\"") != std::string::npos && ln.find("-150.25") != std::string::npos) {
+                saw_warn_mismatch = true;
+            }
+            if (ln.find("\"alert_kind\":\"broker_recovered_alert\"") != std::string::npos &&
+                ln.find("\"level\":\"info\"") != std::string::npos) {
+                saw_info_recovery = true;
+            }
+        }
+        CHECK(alert_lines == 3);
+        CHECK(saw_error_overdraft);
+        CHECK(saw_warn_mismatch);
+        CHECK(saw_info_recovery);
+    }
 }

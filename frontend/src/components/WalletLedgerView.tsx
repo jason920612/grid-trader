@@ -160,7 +160,19 @@ export function WalletLedgerView({
   const withdrawableReqSeqRef = useRef(0)
   const activeAcctRef = useRef<BrokerType>(acctId)
   const prevWithdrawableAcctRef = useRef<BrokerType>(acctId)
+  const loadingWithdrawableRef = useRef(loadingWithdrawable)
+  const onRefreshRef = useRef(onRefresh)
+  const mountedRef = useRef(true)
   activeAcctRef.current = acctId
+  onRefreshRef.current = onRefresh
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      withdrawableCtrlRef.current?.abort()
+    }
+  }, [])
 
   useEffect(() => {
     setDeficitAckOpen(false)
@@ -177,6 +189,7 @@ export function WalletLedgerView({
       prevWithdrawableAcctRef.current = reqAcct
       setWithdrawable(null)
     }
+    loadingWithdrawableRef.current = true
     setLoadingWithdrawable(true)
     Promise.all([api.getLedger(reqAcct), api.getOrders(reqAcct)])
       .then(([l, o]) => {
@@ -198,6 +211,7 @@ export function WalletLedgerView({
       })
       .finally(() => {
         if (alive && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+          loadingWithdrawableRef.current = false
           setLoadingWithdrawable(false)
         }
       })
@@ -207,24 +221,76 @@ export function WalletLedgerView({
     }
   }, [refreshKey, acctId])
 
+  const needsWithdrawableReprobe = isLiveAccount && (withdrawable === null || !withdrawable.broker_verified)
+  useEffect(() => {
+    if (!needsWithdrawableReprobe) return
+    let alive = true
+    const reqAcct = acctId
+    let probeCtrl: AbortController | null = null
+    let inFlight = false
+    const timer = window.setInterval(() => {
+      if (!alive || inFlight || document.hidden || loadingWithdrawableRef.current || activeAcctRef.current !== reqAcct) {
+        return
+      }
+      inFlight = true
+      withdrawableCtrlRef.current?.abort()
+      const ctrl = new AbortController()
+      probeCtrl = ctrl
+      withdrawableCtrlRef.current = ctrl
+      const seq = ++withdrawableReqSeqRef.current
+      api
+        .getSafeWithdrawable(reqAcct, false, ctrl.signal)
+        .then((w) => {
+          if (!alive || ctrl.signal.aborted || seq !== withdrawableReqSeqRef.current || activeAcctRef.current !== reqAcct) {
+            return
+          }
+          setWithdrawable(w)
+          if (w.broker_verified) {
+            void onRefreshRef.current()
+          }
+        })
+        .catch(() => {
+          // Transient poll errors retry on the next 15s tick without clobbering UI state
+        })
+        .finally(() => {
+          inFlight = false
+          if (alive && mountedRef.current && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+            loadingWithdrawableRef.current = false
+            setLoadingWithdrawable(false)
+          }
+        })
+    }, 15_000)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+      probeCtrl?.abort()
+    }
+  }, [needsWithdrawableReprobe, acctId])
+
   const handleRefreshWithdrawable = async () => {
     const reqAcct = acctId
+    const wasUnverified = isLiveAccount && (!withdrawable || !withdrawable.broker_verified)
     withdrawableCtrlRef.current?.abort()
     const ctrl = new AbortController()
     withdrawableCtrlRef.current = ctrl
     const seq = ++withdrawableReqSeqRef.current
+    loadingWithdrawableRef.current = true
     setLoadingWithdrawable(true)
     try {
       const w = await api.getSafeWithdrawable(reqAcct, true, ctrl.signal)
-      if (!ctrl.signal.aborted && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+      if (mountedRef.current && !ctrl.signal.aborted && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
         setWithdrawable(w)
+        if (wasUnverified && w.broker_verified) {
+          void onRefreshRef.current()
+        }
       }
     } catch (e) {
-      if (!ctrl.signal.aborted && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+      if (mountedRef.current && !ctrl.signal.aborted && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
         onNotify?.(`更新可安全轉出金額失敗：${(e as Error).message}`)
       }
     } finally {
-      if (seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+      if (mountedRef.current && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+        loadingWithdrawableRef.current = false
         setLoadingWithdrawable(false)
       }
     }
@@ -766,6 +832,8 @@ export function WalletLedgerView({
             {withdrawable.note}
             {withdrawable.broker_verified && withdrawable.is_live
               ? '。若實際轉出後出現資金短少警示，可點「填寫原因並解除警示」將帳本向下對齊。'
+              : !withdrawable.broker_verified && withdrawable.is_live
+              ? '（背景每 15 秒自動與券商 API 重新對齊，恢復後將自動清除警示）'
               : ''}
           </div>
         )}

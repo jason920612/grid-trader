@@ -105,6 +105,8 @@ std::optional<core::Ratio> wire_ratio(const FeedJson& v);  // decimal string / i
 std::optional<std::int64_t> wire_int(const FeedJson& v);
 const FeedJson& field(const FeedJson& obj, const char* key);  // null JSON when absent
 std::string wire_str(const FeedJson& v);
+// Scrubbed key-name / JSON-type summary (keys only, never values) for settlement diagnostics.
+std::string wire_keys_summary(const FeedJson& v);
 // P1-03: extract order_type, tif, custom_field and order_datetime_ms from slim sidecar trade wire.
 void populate_trade_meta(const FeedJson& order, const FeedJson& status, BrokerTradeStatus& st, bool is_tw);
 // Parse optional L1 bid/ask from a Shioaji snapshot into a pure LiveBookEvent (caller writes snap_book_ under mutex_).
@@ -162,6 +164,15 @@ protected:
     virtual void on_resync_completed() {}  // V-P1-17: called after sidecar-restart finish_reconnect() refreshes trades
 
     RpcResult rpc(const std::string& method, FeedJson params, int timeout_ms = 0);
+    struct SettlementFetch {
+        std::optional<FeedJson> settlements;
+        std::string error_detail;
+        bool retried{false};
+    };
+    static constexpr int kBalanceTotalBudgetMs = 13'000;  // strictly < kReadTimeoutMs (15s) and kMutationTimeoutMs (25s)
+    static constexpr int kBalanceSdkTimeoutMs = 6'000;
+    static constexpr int kBalanceRpcTimeoutMs = 7'000;
+    SettlementFetch fetch_settlements(FeedJson base_params, int remaining_budget_ms = kBalanceTotalBudgetMs);
     FeedJson session_params() const;
     std::pair<bool, std::vector<FeedJson>> refresh_trades();
     void mark_healthy();

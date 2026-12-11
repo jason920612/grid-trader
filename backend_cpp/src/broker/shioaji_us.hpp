@@ -29,7 +29,8 @@
 
 namespace gt::broker {
 
-std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, const std::optional<FeedJson>& settlements);
+std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, const std::optional<FeedJson>& settlements,
+                                                     std::string_view settlement_rpc_error = {});
 
 // M4-Fix-2 P1-14: a US snapshot is fresh for at most 60 s (a stale / extended snapshot never triggers a US bot).
 inline constexpr std::int64_t kUsSnapshotFreshMs = 60'000;

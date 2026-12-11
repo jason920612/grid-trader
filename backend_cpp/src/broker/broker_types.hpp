@@ -130,6 +130,8 @@ struct BrokerAccountBalance {
     core::Money pending_receivable;
     std::vector<BrokerSettlement> settlement_rows;  // active per-date settlement rows (e.g. TW T=0/1/2)
     bool settlement_verified{true};
+    // Scrubbed, human-readable diagnostic reason whenever settlement_verified == false (empty when verified).
+    std::string settlement_error;
     // True for prefunded sub-brokerage accounts (e.g. SinoPac US H-account IntlAccountBalance) where `total_cash`
     // (`balance` / upstream TSHK3052 BuyingPower) already deducts executed buys before next-day settlements() lists them.
     bool buy_settlements_prefunded{false};

@@ -28,6 +28,27 @@ std::string wire_str(const FeedJson& v) {
     return {};
 }
 
+std::string wire_keys_summary(const FeedJson& v) {
+    if (v.is_null()) return "type=null";
+    if (v.is_array()) return "type=array(len=" + std::to_string(v.size()) + ")";
+    if (v.is_string()) return "type=string";
+    if (v.is_boolean()) return "type=bool";
+    if (v.is_number()) return "type=number";
+    if (!v.is_object()) return "type=unknown";
+    std::string out = "keys=[";
+    std::size_t n = 0;
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        if (n >= 8) {
+            out += ",...";
+            break;
+        }
+        if (n++ > 0) out.push_back(',');
+        out += std::string(core::text::truncate_utf8_code_points(it.key(), 24));
+    }
+    out.push_back(']');
+    return out;
+}
+
 std::optional<core::Px> wire_px(const FeedJson& v) {
     const auto t = feeds::number_text(v);
     return t ? feeds::exact_px(*t) : std::nullopt;
@@ -96,7 +117,8 @@ std::optional<core::Money> first_us_money(const FeedJson& obj, std::initializer_
 
 }  // namespace
 
-std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, const std::optional<FeedJson>& settlements) {
+std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, const std::optional<FeedJson>& settlements,
+                                                     std::string_view settlement_rpc_error) {
     const FeedJson* bal = &balance;
     if (balance.is_array()) {  // a list: the USD entry
         bal = nullptr;
@@ -133,13 +155,25 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
     const std::string msg = wire_str(field(*bal, "message"));
     b.message = msg.empty() ? std::string("已取得永豐複委託美元餘額") : msg;
     core::Money pay, recv;
-    if (!settlements || !settlements->is_array()) {
+    if (!settlements) {
         b.settlement_verified = false;
+        b.settlement_error = !settlement_rpc_error.empty() ? std::string(settlement_rpc_error) : "settlements RPC 未回傳結果";
+    } else if (settlements->is_null()) {
+        b.settlement_verified = false;
+        b.settlement_error = "券商 API 回傳 null（可能正值系統維護或尚未產生交割資料）";
+    } else if (!settlements->is_array()) {
+        b.settlement_verified = false;
+        b.settlement_error = "券商回傳非陣列格式（" + wire_keys_summary(*settlements) + "）";
     } else {
+        std::size_t row_idx = 0;
         for (const FeedJson& row : *settlements) {
+            ++row_idx;
             const auto amt = first_us_money(row, {"net_amount", "amount", "t1_money"});
             if (!amt) {
                 b.settlement_verified = false;
+                if (b.settlement_error.empty()) {
+                    b.settlement_error = "第 " + std::to_string(row_idx) + " 筆交割列缺少有效金額欄位（" + wire_keys_summary(row) + "）";
+                }
                 continue;
             }
             if (amt->is_zero()) continue;
@@ -147,6 +181,9 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
             if (ccy.empty()) ccy = core::text::ascii_upper(wire_str(field(row, "ccy")));
             if (ccy.empty()) {
                 b.settlement_verified = false;
+                if (b.settlement_error.empty()) {
+                    b.settlement_error = "第 " + std::to_string(row_idx) + " 筆交割列缺少幣別欄位（" + wire_keys_summary(row) + "）";
+                }
                 continue;
             }
             if (ccy != "USD") continue;
@@ -363,6 +400,105 @@ BrokerOrderResult ShioajiBrokerBase::classify_place_failure(const RpcError& e, c
     }
     if (r.status == OrderOutcome::Unknown) trades_dirty_ = true;
     return r;
+}
+
+namespace {
+
+bool is_non_retryable_settlement_error(const RpcError& e) {
+    switch (e.code) {
+        case -32602: case -32011: case -32020: case -32021: case -32022: case -32004: case -32003:
+            return true;
+        default:  // gt-allow-default: JSON-RPC error codes are open-ended integers
+            break;
+    }
+    if (const FeedJson& s = field(e.data, "status_code"); s.is_number_integer()) {
+        const std::int64_t sc = s.get<std::int64_t>();
+        if (sc >= 400 && sc < 500 && sc != 429) return true;
+    }
+    const auto is_perm_name = [](std::string_view n) {
+        return n == "SystemMaintenance" || n == "AccountNotSignError" || n == "AccountNotProvideError" ||
+               n == "AuthError" || n == "TokenError" || n == "CaError" || n == "CaExpiredError" ||
+               n == "UnsupportedAccountOperation" || n == "ValidationError" || n == "BadRequestError" ||
+               n == "ShioajiValueError" || n == "ValueError" || n == "TypeError" || n == "KeyError";
+    };
+    if (is_perm_name(e.exc_type())) return true;
+    if (const FeedJson& m = field(e.data, "exc_mro"); m.is_array()) {
+        for (const auto& n : m) {
+            if (n.is_string() && is_perm_name(n.get_ref<const std::string&>())) return true;
+        }
+    }
+    return false;
+}
+
+bool should_retry_settlement_rpc(const RpcError& e) {
+    if (is_non_retryable_settlement_error(e)) return false;
+    if (const FeedJson& s = field(e.data, "status_code"); s.is_number_integer()) {
+        const std::int64_t sc = s.get<std::int64_t>();
+        if (sc == 429) return false;  // P3-3: defer rate limits to monitor's 30 s re-probe instead of 0 ms inline retry
+        if (sc >= 500) return true;
+    }
+    if (e.timeout || e.transport) return true;
+    if (const FeedJson& r = field(e.data, "retryable"); r.is_boolean() && r.get<bool>()) return true;
+    return e.code == -32005;  // P2-1: sidecar.py SDK_TIMEOUT = -32005
+}
+
+std::string format_settlement_rpc_error(const RpcError& e, const std::function<std::string(std::string_view)>& scrub) {
+    const std::string cls = e.exc_type();
+    if (e.timeout) {
+        return cls.empty() ? std::string("查詢逾時") : ("查詢逾時（" + cls + "）");
+    }
+    std::string prefix;
+    if (!cls.empty()) prefix = cls;
+    if (const FeedJson& s = field(e.data, "status_code"); s.is_number_integer()) {
+        prefix += (prefix.empty() ? "HTTP " : " HTTP ") + std::to_string(s.get<std::int64_t>());
+    }
+    const std::string msg = scrub(core::text::py_strip(e.message));
+    std::string out = prefix.empty() ? msg : (msg.empty() ? prefix : (prefix + ": " + msg));
+    if (out.empty()) out = "RPC error code=" + std::to_string(e.code);
+    return std::string(core::text::truncate_utf8_code_points(out, 140));
+}
+
+}  // namespace
+
+ShioajiBrokerBase::SettlementFetch ShioajiBrokerBase::fetch_settlements(FeedJson base_params, int remaining_budget_ms) {
+    // P1-2: Share one strict 13 s total budget across account.balance + account.settlements (strictly < 15 s read
+    // and 25 s mutation deadlines). Attempt 2 runs ONLY when attempt 1 failed quickly (<= 3.5 s) AND at least 4 s of
+    // shared budget remains; otherwise fail fast and let monitor's 30 s fast re-probe recover.
+    constexpr std::int64_t kFastRetryCutoffMs = 3'500;
+    constexpr int kRpcHeadroomMs = 1'500;
+    constexpr int kMinRetryBudgetMs = 4'000;
+
+    const int budget_ms = std::clamp(remaining_budget_ms, 3'500, kBalanceTotalBudgetMs);
+    const int rpc1_ms = std::clamp(budget_ms, 3'500, 11'500);
+    const int sdk1_ms = std::clamp(rpc1_ms - kRpcHeadroomMs, 2'000, 10'000);
+
+    const std::int64_t t0 = deps_.clock.now_mono_ms();
+    FeedJson p1 = base_params;
+    p1["timeout_ms"] = sdk1_ms;
+    RpcResult st = rpc("account.settlements", std::move(p1), rpc1_ms);
+    const std::int64_t elapsed = std::max<std::int64_t>(0, deps_.clock.now_mono_ms() - t0);
+    const std::int64_t rem_after_1 = static_cast<std::int64_t>(budget_ms) - elapsed;
+
+    bool retried = false;
+    const bool null_answer = st.has_value() && field(*st, "settlements").is_null();
+    const bool retryable_err = !st.has_value() && should_retry_settlement_rpc(st.error());
+    if ((null_answer || retryable_err) && elapsed <= kFastRetryCutoffMs && rem_after_1 >= kMinRetryBudgetMs) {
+        retried = true;
+        const int rpc2_ms = static_cast<int>(std::clamp<std::int64_t>(rem_after_1, 3'500, 8'500));
+        const int sdk2_ms = std::clamp(rpc2_ms - kRpcHeadroomMs, 2'000, 7'000);
+        FeedJson p2 = std::move(base_params);
+        p2["timeout_ms"] = sdk2_ms;
+        st = rpc("account.settlements", std::move(p2), rpc2_ms);
+    }
+
+    SettlementFetch out;
+    out.retried = retried;
+    if (st) {
+        out.settlements = field(*st, "settlements");
+    } else {
+        out.error_detail = format_settlement_rpc_error(st.error(), [this](std::string_view m) { return scrub_error(m); });
+    }
+    return out;
 }
 
 }  // namespace gt::broker

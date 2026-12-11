@@ -170,6 +170,7 @@ class FakeBroker:
                        "reject_msg": "Fake reject: price out of band", "reserve_mode": "ok",
                        "balance_status": "Fetched", "positions_share_bug": False, "disposition": {},
                        "foreign_trade": False, "settlements_none": False, "us_snapshot_ts_ns": 0,
+                       "settlements_failures": [], "settlements_calls": 0, "balance_delay_ms": 0,
                        "us_account_absent": False, "fractional_us_trade": False, "order_sync_delay_ms": 0}
         self.place_calls = 0  # every order.place that reached the fake (proves "never re-sent")
         self.login_seq = 0
@@ -621,6 +622,11 @@ class FakeBroker:
 
     def account_balance(self, params):
         self._session(params)
+        p_int(params, "timeout_ms", required=False, minimum=100, maximum=60000, default=12000)
+        with self.lock:
+            dly = int(self.config.get("balance_delay_ms", 0))
+        if dly > 0:
+            time.sleep(dly / 1000.0)
         if p_account(params) == "us":
             return {"balance": {"currency": "USD", "status": "Fetched", "available_balance": "25000.5",
                                 "balance": "26000", "errmsg": ""}}
@@ -629,9 +635,31 @@ class FakeBroker:
 
     def account_settlements(self, params):
         self._session(params)
+        p_int(params, "timeout_ms", required=False, minimum=100, maximum=60000, default=12000)
+        mode = None
         with self.lock:
-            if self.config["settlements_none"]:  # SDK answered None: unknown -> JSON null (P1-5), never []
+            self.config["settlements_calls"] = int(self.config.get("settlements_calls", 0)) + 1
+            q = self.config.get("settlements_failures")
+            if isinstance(q, list) and q:
+                mode = q.pop(0)
+            elif self.config["settlements_none"]:  # SDK answered None: unknown -> JSON null (P1-5), never []
                 return {"settlements": None}
+        if mode == "none":
+            return {"settlements": None}
+        if mode == "timeout":
+            raise sidecar.sdk_error(ShioajiTimeoutError("fake settlements timeout"), False)
+        if mode == "connection":
+            raise sidecar.sdk_error(ShioajiConnectionError("fake settlements connection reset"), False)
+        if mode == "maintenance":
+            raise sidecar.sdk_error(SystemMaintenance("Fake HTTP 503: system maintenance"), False)
+        if mode == "sdk_timeout_no_flag":
+            raise RpcError(sidecar.SDK_TIMEOUT, "fake sdk timeout without retryable flag", {"exc_type": "ShioajiTimeoutError"})
+        if mode == "http_429":
+            raise RpcError(sidecar.SDK_ERROR, "Too many requests", {"exc_type": "ShioajiError", "status_code": 429})
+        if mode == "bad_row":
+            return {"settlements": [{"trade_date": time.strftime("%Y-%m-%d"), "currency": "USD"}]}
+        if mode == "no_currency":
+            return {"settlements": [{"settlement_date": time.strftime("%Y-%m-%d"), "net_amount": "-120.5"}]}
         if p_account(params) == "us":
             return {"settlements": [{"date": time.strftime("%Y-%m-%d"), "net_amount": "-120.5", "currency": "USD"}]}
         return {"settlements": [{"date": time.strftime("%Y-%m-%d"), "amount": "0", "T": 0},
@@ -679,6 +707,16 @@ class FakeBroker:
                 if not isinstance(disp, dict) or not all(isinstance(v, dict) for v in disp.values()):
                     raise RpcError(INVALID_PARAMS, "disposition must map codes to StockInfo field objects")
                 self.config["disposition"] = disp
+            sf = params.get("settlements_failures")
+            if sf is not None:
+                if not isinstance(sf, list) or not all(isinstance(x, str) for x in sf):
+                    raise RpcError(INVALID_PARAMS, "settlements_failures must be a list of strings")
+                self.config["settlements_failures"] = list(sf)
+            if p_bool(params, "reset_settlements_calls", False):
+                self.config["settlements_calls"] = 0
+            bd = p_int(params, "balance_delay_ms", required=False, minimum=0, maximum=10000)
+            if bd is not None:
+                self.config["balance_delay_ms"] = bd
             return {"config": dict(self.config)}
 
     def fake_inject(self, params):

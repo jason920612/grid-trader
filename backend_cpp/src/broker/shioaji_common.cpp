@@ -220,6 +220,7 @@ void ShioajiBrokerBase::mark_query_ok() {
 }
 
 std::string ShioajiBrokerBase::scrub_error(std::string_view msg) const {
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);  // P1-1: broker_account_id_ is mutated under mutex_ in on_connected()
     return core::text::sanitize_sensitive_text(
         msg, {creds_.api_key, creds_.secret_key, creds_.ca_path, creds_.ca_password, creds_.person_id, broker_account_id_});
 }

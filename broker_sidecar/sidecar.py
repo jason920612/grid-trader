@@ -1998,7 +1998,8 @@ class ShioajiBroker:
 
     def account_balance(self, params):
         sess = self._session(params)
-        t_kw = {"timeout": 12000} if accepts_kwarg(sess.api.account_balance, "timeout") else {}
+        sdk_to = p_int(params, "timeout_ms", required=False, minimum=2000, maximum=15000, default=12000)
+        t_kw = {"timeout": sdk_to} if accepts_kwarg(sess.api.account_balance, "timeout") else {}
         if p_account(params) == "us":
             acc = self._account(sess, "us")
             try:
@@ -2015,7 +2016,8 @@ class ShioajiBroker:
         settlement_verified = false) - never `[]`, which would read as "verified: nothing pending"."""
         sess = self._session(params)
         acc = self._account(sess, p_account(params))
-        t_kw = {"timeout": 12000} if accepts_kwarg(sess.api.settlements, "timeout") else {}
+        sdk_to = p_int(params, "timeout_ms", required=False, minimum=2000, maximum=20000, default=12000)
+        t_kw = {"timeout": sdk_to} if accepts_kwarg(sess.api.settlements, "timeout") else {}
         rows = self._call(sess.api.settlements, acc, **t_kw)
         return {"settlements": None if rows is None else to_wire(list(rows))}
 

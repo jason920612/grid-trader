@@ -51,7 +51,7 @@ std::optional<std::set<std::string>> untrusted_yd_symbols(const std::vector<YdRo
                                                           const std::optional<std::vector<YdRow>>& common_rows);
 // get_account_balance core (pure; the caller handles simulation / connection).
 std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& balance, const std::optional<FeedJson>& settlements,
-                                                     std::int64_t now_utc_ms);
+                                                     std::int64_t now_utc_ms, std::string_view settlement_rpc_error = {});
 // ReserveStockResponse -> (ok, message).
 std::pair<bool, std::string> parse_reserve_response(const FeedJson& response);
 DispositionInfo disposition_from(const FeedJson& stock_info);

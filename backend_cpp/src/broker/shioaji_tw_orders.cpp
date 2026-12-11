@@ -140,7 +140,7 @@ std::optional<std::set<std::string>> untrusted_yd_symbols(const std::vector<YdRo
 }
 
 std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const std::optional<FeedJson>& settlements,
-                                                     std::int64_t now_utc_ms) {
+                                                     std::int64_t now_utc_ms, std::string_view settlement_rpc_error) {
     if (!bal.is_object()) return std::nullopt;
     const FeedJson& st = field(bal, "status");
     const std::string raw = wire_str(st);
@@ -170,14 +170,26 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const 
         }
         return d;
     };
-    if (!settlements || !settlements->is_array()) {
+    if (!settlements) {
         b.settlement_verified = false;
+        b.settlement_error = !settlement_rpc_error.empty() ? std::string(settlement_rpc_error) : "settlements RPC 未回傳結果";
+    } else if (settlements->is_null()) {
+        b.settlement_verified = false;
+        b.settlement_error = "券商 API 回傳 null（可能正值系統維護或尚未產生交割資料）";
+    } else if (!settlements->is_array()) {
+        b.settlement_verified = false;
+        b.settlement_error = "券商回傳非陣列格式（" + wire_keys_summary(*settlements) + "）";
     } else {
         const bool past = core::to_taipei(now_utc_ms).local.time.hour >= 10;  // T+0 nominal debit cutoff 10:00
+        std::size_t row_idx = 0;
         for (const FeedJson& row : *settlements) {
+            ++row_idx;
             const auto amt = wire_money(field(row, "amount"));
             if (!amt) {
                 b.settlement_verified = false;
+                if (b.settlement_error.empty()) {
+                    b.settlement_error = "第 " + std::to_string(row_idx) + " 筆交割列缺少有效金額欄位（" + wire_keys_summary(row) + "）";
+                }
                 continue;
             }
             const auto t = wire_int(field(row, "T"));
@@ -558,12 +570,16 @@ std::optional<BrokerAccountBalance> ShioajiTWBroker::get_account_balance() {
         if (!connected_ || session_id_.empty() || creds_.simulation) return std::nullopt;  // simulation: unknown
         p = session_params();
     }
-    auto bal = rpc("account.balance", p);
+    const std::int64_t t0 = deps_.clock.now_mono_ms();
+    FeedJson bp = p;
+    bp["timeout_ms"] = kBalanceSdkTimeoutMs;
+    auto bal = rpc("account.balance", std::move(bp), kBalanceRpcTimeoutMs);
     if (!bal) return std::nullopt;  // isolated: never degrades the broker (exits stay possible)
-    auto st = rpc("account.settlements", p);
-    std::optional<FeedJson> settlements;
-    if (st) settlements = field(*st, "settlements");
-    return parse_tw_balance(field(*bal, "balance"), settlements, deps_.clock.now_utc_ms());
+    const int rem_ms = static_cast<int>(std::max<std::int64_t>(0, kBalanceTotalBudgetMs - (deps_.clock.now_mono_ms() - t0)));
+    const SettlementFetch sf = fetch_settlements(p, rem_ms);
+    auto out = parse_tw_balance(field(*bal, "balance"), sf.settlements, deps_.clock.now_utc_ms(), sf.error_detail);
+    if (out && !out->settlement_error.empty()) out->settlement_error = scrub_error(out->settlement_error);
+    return out;
 }
 
 // ------------------------------------------------------------------------------------------- subscriptions

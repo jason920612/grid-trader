@@ -262,12 +262,38 @@ Money buy_cash_reserve_net(EngineContext& ctx, Shares qty, Px unit_price, const 
     return f.net_settlement;
 }
 
+void note_settlement_verification(EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
+    auto& c = ctx.balance();
+    const std::int64_t now_m = ctx.mono_ms();
+    const std::string acct(core::to_string(ctx.account()));
+    if (!bal.settlement_verified) {
+        const std::string reason = bal.settlement_error.empty() ? std::string("unknown") : bal.settlement_error;
+        if (!c.last_settle_warn_mono_ms || c.last_settle_warn_reason != reason ||
+            (now_m - *c.last_settle_warn_mono_ms) >= 60'000) {
+            c.last_settle_warn_mono_ms = now_m;
+            c.last_settle_warn_reason = reason;
+            log_event(core::LogLevel::Warn, "settlement_unverified",
+                      {{"account", acct}, {"currency", bal.currency}, {"reason", reason}});
+        }
+        return;
+    }
+    if (!c.last_settle_warn_reason.empty() || c.unverified.has_value()) {
+        c.last_settle_warn_mono_ms.reset();
+        c.last_settle_warn_reason.clear();
+        log_event(core::LogLevel::Info, "settlement_verified_recovered",
+                  {{"account", acct},
+                   {"currency", bal.currency},
+                   {"rows", static_cast<std::int64_t>(bal.settlement_rows.size())}});
+    }
+}
+
 void seed_live_balance_cache(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                              std::optional<std::uint64_t> expected_gen, bool read_only) {
     if (core::text::ascii_upper(bal.currency) != ctx.profile().currency() || !bal.settlement_verified) return;
     auto& c = ctx.balance();
     if (expected_gen && *expected_gen != c.gen) return;
     const std::int64_t now_m = ctx.mono_ms();
+    const bool recovered_from_unverified = c.unverified.has_value() || c.fail_until_mono_ms > 0;
     if (read_only) {
         // D01-P1-02: never lock a potentially un-deducted balance into the 30s cache while post_snap is unabsorbed.
         if (!c.post_snap.empty()) return;
@@ -276,6 +302,10 @@ void seed_live_balance_cache(EngineContext& ctx, const broker::BrokerAccountBala
         c.verified_utc_ms = ctx.now_ms();
         c.unverified.reset();
         c.fail_until_mono_ms = 0;
+        if (recovered_from_unverified) {
+            c.cash_backoff_until.clear();
+            ++c.cash_epoch;
+        }
         return;
     }
     c.verified = bal;
@@ -283,6 +313,10 @@ void seed_live_balance_cache(EngineContext& ctx, const broker::BrokerAccountBala
     c.verified_utc_ms = ctx.now_ms();
     c.unverified.reset();
     c.fail_until_mono_ms = 0;
+    if (recovered_from_unverified) {
+        c.cash_backoff_until.clear();
+        ++c.cash_epoch;
+    }
     const Money avail = bal.available_cash;
     const std::optional<Money> new_earmark =
         bal.total_cash ? std::optional<Money>(mmax(*bal.total_cash - avail, Money{})) : std::nullopt;
@@ -374,6 +408,7 @@ std::pair<std::optional<broker::BrokerAccountBalance>, std::string> live_balance
         fail_cache(ctx, std::nullopt);
         return {std::nullopt, "unavailable"};
     }
+    note_settlement_verification(ctx, *bal);
     if (!bal->settlement_verified) {
         c.verified.reset();
         fail_cache(ctx, bal);
@@ -557,8 +592,9 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
         return g;
     }
     if (!bal->settlement_verified && strict) {
-        return unavailable("防違約安全閘門：目前無法確認券商 " + settle +
-                           " 未交割應付款明細（settlements 異常或幣別／欄位不明），為防止違約交割已暫停買進（待查詢恢復後自動解除，賣出與停利不受影響）");
+        const std::string why = bal->settlement_error.empty() ? std::string("settlements 異常或幣別／欄位不明") : bal->settlement_error;
+        return unavailable("防違約安全閘門：目前無法確認券商 " + settle + " 未交割應付款明細（" + why +
+                           "），為防止違約交割已暫停買進（待查詢恢復後自動解除，賣出與停利不受影響）");
     }
     const Money local_expected_total = r2(pools.broker_cash_usd + skimmed);
     const Money tol = mmax(s.cash_reconcile_tolerance_usd.is_zero() ? Money::from_units(1) : s.cash_reconcile_tolerance_usd, kCent);
@@ -603,8 +639,9 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             }
         } else if (!same_cached) {
             if (!fresh->settlement_verified && strict) {
-                return unavailable("防違約安全閘門：即時重查券商 " + settle +
-                                   " 未交割應付款明細失敗，為防止違約交割已暫停買進（待查詢恢復後自動解除，賣出與停利不受影響）");
+                const std::string why = fresh->settlement_error.empty() ? std::string("settlements 查詢失敗") : fresh->settlement_error;
+                return unavailable("防違約安全閘門：即時重查券商 " + settle + " 未交割應付款明細失敗（" + why +
+                                   "），為防止違約交割已暫停買進（待查詢恢復後自動解除，賣出與停利不受影響）");
             }
             bal = fresh;
             src = fresh_src;

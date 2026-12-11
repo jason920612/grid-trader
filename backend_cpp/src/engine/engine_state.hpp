@@ -38,6 +38,8 @@ struct BalanceCache {
     std::int64_t verified_utc_ms{0};
     std::optional<broker::BrokerAccountBalance> unverified;
     std::int64_t fail_until_mono_ms{0};
+    std::optional<std::int64_t> last_settle_warn_mono_ms;
+    std::string last_settle_warn_reason;
     std::optional<Money> last_observed_avail;
     std::optional<Money> last_observed_earmark;
     std::vector<std::pair<std::string, PostSnapBuy>> post_snap;  // insertion order (Python dict)

@@ -726,7 +726,7 @@ if(GT_BUILD_TESTS)
   #   test_m5fix_orders  P1-C P2-11 (ETF queue guard)  broker-app cancel roll guard, kill-sweep isolation
   #   test_m5fix_broker  P1-E P2-7 P2-10 P2-12         US trigger grade source, adapter caches, UTF-8, subscriptions
   #   test_m5fix_ops     P1-F P2-3 P2-6 P2-9 P2-17     cross-engine lock, dispatcher, CLI, startup / shutdown order
-  foreach(_gt_fix test_m5_audit_fix test_m5fix_cash test_m5fix_exits test_m5fix_orders test_m5fix_broker test_m5fix_ops test_live_quote_push test_position_protections test_screener_watchlist test_wave0_p0_fixes test_wave0_p1_fixes test_wave0_p2_fixes test_wave0_p3_fixes test_wave0_p4_fixes test_wave0_p5_fixes test_wave0_p5_ops_api test_wave0_p6_fixes test_wave0_p7_fixes test_wave0_p8_fixes test_wave0_p9_fixes test_wave0_p10_fixes test_wave0_p11_fixes test_stage2_classic_grid test_classic_grid_ai test_orderbook_audit_fixes test_self_healing_reconcile)
+  foreach(_gt_fix test_m5_audit_fix test_m5fix_cash test_m5fix_exits test_m5fix_orders test_m5fix_broker test_m5fix_ops test_live_quote_push test_position_protections test_screener_watchlist test_wave0_p0_fixes test_wave0_p1_fixes test_wave0_p2_fixes test_wave0_p3_fixes test_wave0_p4_fixes test_wave0_p5_fixes test_wave0_p5_ops_api test_wave0_p6_fixes test_wave0_p7_fixes test_wave0_p8_fixes test_wave0_p9_fixes test_wave0_p10_fixes test_wave0_p11_fixes test_stage2_classic_grid test_classic_grid_ai test_orderbook_audit_fixes test_self_healing_reconcile test_settlement_recovery)
     add_executable(${_gt_fix} tests/unit/${_gt_fix}.cpp tests/unit/m5_support.hpp tests/unit/m4a_support.hpp
       tests/unit/m4b_support.hpp tests/unit/m4c_api_support.hpp tests/unit/m2_http_client.hpp tests/unit/m2_http_client.cpp
       tests/unit/m3_mock_http.hpp tests/unit/m3_env.hpp)
@@ -761,8 +761,9 @@ if(GT_BUILD_TESTS)
   add_test(NAME classic_grid_ai COMMAND test_classic_grid_ai)
   add_test(NAME orderbook_audit_fixes COMMAND test_orderbook_audit_fixes)
   add_test(NAME self_healing_reconcile COMMAND test_self_healing_reconcile)
-  set_tests_properties(m5_audit_fix m5fix_cash m5fix_exits m5fix_orders m5fix_broker m5fix_ops live_quote_push position_protections screener_watchlist wave0_p0_fixes wave0_p1_fixes wave0_p2_fixes wave0_p3_fixes wave0_p4_fixes wave0_p5_fixes wave0_p5_ops_api wave0_p6_fixes wave0_p7_fixes wave0_p8_fixes wave0_p9_fixes wave0_p10_fixes wave0_p11_fixes stage2_classic_grid classic_grid_ai orderbook_audit_fixes self_healing_reconcile PROPERTIES TIMEOUT 900)
-  list(APPEND _gt_cpp_tests m5_audit_fix m5fix_cash m5fix_exits m5fix_orders m5fix_broker m5fix_ops live_quote_push position_protections screener_watchlist wave0_p0_fixes wave0_p1_fixes wave0_p2_fixes wave0_p3_fixes wave0_p4_fixes wave0_p5_fixes wave0_p5_ops_api wave0_p6_fixes wave0_p7_fixes wave0_p8_fixes wave0_p9_fixes wave0_p10_fixes wave0_p11_fixes stage2_classic_grid classic_grid_ai orderbook_audit_fixes self_healing_reconcile)
+  add_test(NAME settlement_recovery COMMAND test_settlement_recovery)
+  set_tests_properties(m5_audit_fix m5fix_cash m5fix_exits m5fix_orders m5fix_broker m5fix_ops live_quote_push position_protections screener_watchlist wave0_p0_fixes wave0_p1_fixes wave0_p2_fixes wave0_p3_fixes wave0_p4_fixes wave0_p5_fixes wave0_p5_ops_api wave0_p6_fixes wave0_p7_fixes wave0_p8_fixes wave0_p9_fixes wave0_p10_fixes wave0_p11_fixes stage2_classic_grid classic_grid_ai orderbook_audit_fixes self_healing_reconcile settlement_recovery PROPERTIES TIMEOUT 900)
+  list(APPEND _gt_cpp_tests m5_audit_fix m5fix_cash m5fix_exits m5fix_orders m5fix_broker m5fix_ops live_quote_push position_protections screener_watchlist wave0_p0_fixes wave0_p1_fixes wave0_p2_fixes wave0_p3_fixes wave0_p4_fixes wave0_p5_fixes wave0_p5_ops_api wave0_p6_fixes wave0_p7_fixes wave0_p8_fixes wave0_p9_fixes wave0_p10_fixes wave0_p11_fixes stage2_classic_grid classic_grid_ai orderbook_audit_fixes self_healing_reconcile settlement_recovery)
 
   add_test(NAME policy_no_float COMMAND "${Python3_EXECUTABLE}" -I -B "${_gt_float_script}" ${_gt_float_args})
   add_test(NAME policy_no_float_self_test COMMAND "${Python3_EXECUTABLE}" -I -B "${_gt_float_script}" --self-test)
@@ -826,7 +827,7 @@ if(GT_GLIBC_MAX AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             test_m4b_protections test_m4b_manager test_m4c_etf test_m4c_etf_bot test_m4c_notify test_m4c_api
             test_m4c_ops_settings test_m4c_ops_orders test_m4c_synth test_m5_event bench_m5_event_latency
             test_m5_audit_fix test_m5fix_cash test_m5fix_exits test_m5fix_orders test_m5fix_broker test_m5fix_ops
-            test_live_quote_push test_position_protections test_screener_watchlist test_wave0_p0_fixes test_wave0_p1_fixes test_wave0_p2_fixes test_wave0_p3_fixes test_wave0_p4_fixes test_wave0_p5_fixes test_wave0_p5_ops_api test_wave0_p6_fixes test_wave0_p7_fixes test_wave0_p8_fixes test_wave0_p9_fixes test_wave0_p10_fixes test_wave0_p11_fixes test_stage2_classic_grid test_classic_grid_ai test_orderbook_audit_fixes test_self_healing_reconcile
+            test_live_quote_push test_position_protections test_screener_watchlist test_wave0_p0_fixes test_wave0_p1_fixes test_wave0_p2_fixes test_wave0_p3_fixes test_wave0_p4_fixes test_wave0_p5_fixes test_wave0_p5_ops_api test_wave0_p6_fixes test_wave0_p7_fixes test_wave0_p8_fixes test_wave0_p9_fixes test_wave0_p10_fixes test_wave0_p11_fixes test_stage2_classic_grid test_classic_grid_ai test_orderbook_audit_fixes test_self_healing_reconcile test_settlement_recovery
     COMMENT "gt_dist: gate tests -> check_glibc (build tree) -> publish to ${GT_DIST_DIR}"
     USES_TERMINAL
     VERBATIM)

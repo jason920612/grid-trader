@@ -761,12 +761,16 @@ std::optional<BrokerAccountBalance> ShioajiUSBroker::get_account_balance() {
         p = session_params();
         p["account"] = "us";
     }
-    auto bal = rpc("account.balance", p);
+    const std::int64_t t0 = deps_.clock.now_mono_ms();
+    FeedJson bp = p;
+    bp["timeout_ms"] = kBalanceSdkTimeoutMs;
+    auto bal = rpc("account.balance", std::move(bp), kBalanceRpcTimeoutMs);
     if (!bal) return std::nullopt;
-    auto st = rpc("account.settlements", p);
-    std::optional<FeedJson> settlements;
-    if (st) settlements = field(*st, "settlements");
-    return parse_us_balance(field(*bal, "balance"), settlements);
+    const int rem_ms = static_cast<int>(std::max<std::int64_t>(0, kBalanceTotalBudgetMs - (deps_.clock.now_mono_ms() - t0)));
+    const SettlementFetch sf = fetch_settlements(p, rem_ms);
+    auto out = parse_us_balance(field(*bal, "balance"), sf.settlements, sf.error_detail);
+    if (out && !out->settlement_error.empty()) out->settlement_error = scrub_error(out->settlement_error);
+    return out;
 }
 
 }  // namespace gt::broker

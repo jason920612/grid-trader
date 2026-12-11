@@ -477,7 +477,8 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     if (bal->total_cash) out["broker_total_cash_usd"] = money_json(r2(*bal->total_cash));
     out["buy_settlements_prefunded"] = bal->buy_settlements_prefunded;
     if (!bal->settlement_verified) {
-        return fail_closed("券商 " + std::string(prof.settle_label()) + " 未交割應付款明細暫無法確認，暫不顯示可安全轉出金額以防違約交割");
+        const std::string why = bal->settlement_error.empty() ? std::string() : ("（" + bal->settlement_error + "）");
+        return fail_closed("券商 " + std::string(prof.settle_label()) + " 未交割應付款明細暫無法確認" + why + "，暫不顯示可安全轉出金額以防違約交割");
     }
     res = buy_reservations(ctx, s, {}, true);
     out["buy_reservations_usd"] = money_json(res.all);
@@ -546,6 +547,9 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
 
     const Money safe_w = r2(max_money(bank_safe, Money{}));
     const Money safe_after_bots = r2(max_money(safe_w - bot_reserve, Money{}));
+    const std::string& lst = ctx.last_cash_report().status;
+    if (lst == "unverified" || lst == "unavailable" || lst == "unsupported") ctx.runtime().last_reconcile_mono.reset();
+    if (ctx.cash_block().active) check_cash_block_recovery_after_pool_change(ctx);
     out["broker_verified"] = true;
     out["safe_withdrawable_usd"] = money_json(safe_w);
     out["safe_after_bots_usd"] = money_json(safe_after_bots);
@@ -612,7 +616,8 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
         throw EngineError("券商回傳之交割戶餘額數值無效，已拒絕操作");
     }
     if (!bal->settlement_verified) {
-        throw EngineError("券商 " + settle + " 未交割款明細暫無法確認，禁止對齊資金短少以免誤判金額");
+        const std::string why = bal->settlement_error.empty() ? std::string() : ("（" + bal->settlement_error + "）");
+        throw EngineError("券商 " + settle + " 未交割款明細暫無法確認" + why + "，禁止對齊資金短少以免誤判金額");
     }
 
     const storage::AppSettings s = ctx.settings();

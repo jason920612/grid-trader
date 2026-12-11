@@ -251,6 +251,7 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     rep.local_expected = local_expected;
     rep.json["broker_available_cash_usd"] = money_json(avail);
     rep.json["broker_total_cash_usd"] = money_json(total);
+    note_settlement_verification(ctx, *bal);
     if (!bal->settlement_verified) {
         // never a false mismatch while settlements() is unknown; keep the balance as unverified for the gate
         auto& c = ctx.balance();
@@ -261,7 +262,8 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
         rep.json["status"] = rep.status;
         rep.json["diff_usd"] = money_json(Money{});
         rep.json["adjusted_diff_usd"] = money_json(Money{});
-        rep.json["message"] = "券商 " + settle + " 未交割款明細暫無法確認（settlements 查詢異常），暫停資金差額判定與自動對齊，待恢復後自動重對帳";
+        const std::string why = bal->settlement_error.empty() ? std::string("settlements 查詢異常") : bal->settlement_error;
+        rep.json["message"] = "券商 " + settle + " 未交割款明細暫無法確認（" + why + "），暫停資金差額判定與自動對齊，待恢復後自動重對帳";
         ctx.last_cash_report() = rep;
         return rep;
     }
@@ -453,7 +455,8 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
     if (bal.available_cash.is_negative()) throw EngineError("券商回傳之交割戶可用餘額數值無效，已拒絕同步");
     if (bal.total_cash && bal.total_cash->is_negative()) throw EngineError("券商回傳之交割戶總餘額數值無效，已拒絕同步");
     if (!bal.settlement_verified) {
-        throw EngineError("券商 " + settle + " 未交割款明細暫無法確認（settlements 查詢異常或幣別不明），禁止覆寫本機交割戶餘額以免產生假購買力");
+        const std::string why = bal.settlement_error.empty() ? std::string("settlements 查詢異常或幣別不明") : bal.settlement_error;
+        throw EngineError("券商 " + settle + " 未交割款明細暫無法確認（" + why + "），禁止覆寫本機交割戶餘額以免產生假購買力");
     }
     const Money pend = r2(bal.pending_settlement);
     const Money payable = r2(max_money(bal.pending_payable, max_money(-pend, Money{})));

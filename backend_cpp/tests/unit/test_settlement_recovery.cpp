@@ -11,6 +11,7 @@
 
 #include <doctest/doctest.h>
 
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -72,6 +73,45 @@ protected:
         account_id_ = "H-****0000";
     }
     std::optional<broker::BrokerTradeStatus> parse_trade(const broker::FeedJson&) override { return std::nullopt; }
+};
+
+class QueuedBalanceBroker final : public broker::IBroker {
+public:
+    explicit QueuedBalanceBroker(core::BrokerType t) : inner_(t) { inner_.live_balance_check = true; }
+    [[nodiscard]] core::BrokerType broker_type() const noexcept override { return inner_.broker_type(); }
+    broker::BrokerConnectionStatus connect() override { return inner_.connect(); }
+    void disconnect() override { inner_.disconnect(); }
+    broker::BrokerConnectionStatus get_status() override { return inner_.get_status(); }
+    bool is_healthy() override { return inner_.is_healthy(); }
+    bool session_connected_for_recovery() override { return inner_.session_connected_for_recovery(); }
+    [[nodiscard]] bool supports_live_balance_check() const override { return true; }
+    feeds::Quote get_quote(const std::string& s) override { return inner_.get_quote(s); }
+    feeds::KbarsResult get_kbars_with_source(const std::string& s, int d, bool a, bool b, const std::string& c) override {
+        return inner_.get_kbars_with_source(s, d, a, b, c);
+    }
+    broker::BrokerOrderResult place_order(const broker::BrokerOrderRequest& r) override { return inner_.place_order(r); }
+    std::pair<bool, std::string> cancel_order(const std::string& id) override { return inner_.cancel_order(id); }
+    std::optional<broker::BrokerTradeStatus> get_order_status(const std::string& id) override {
+        return inner_.get_order_status(id);
+    }
+    std::map<std::string, broker::BrokerTradeStatus> sync_open_orders(const std::vector<std::string>& ids, bool t) override {
+        return inner_.sync_open_orders(ids, t);
+    }
+    std::vector<broker::BrokerTradeStatus> list_all_trades() override { return inner_.list_all_trades(); }
+    std::optional<std::vector<broker::BrokerPosition>> list_positions() override { return inner_.list_positions(); }
+    std::optional<broker::BrokerAccountBalance> get_account_balance() override {
+        ++balance_calls;
+        if (!queue.empty()) {
+            auto v = std::move(queue.front());
+            queue.pop_front();
+            return v;
+        }
+        return inner_.balance;
+    }
+
+    m4a::MockBroker inner_;
+    std::deque<std::optional<broker::BrokerAccountBalance>> queue;
+    std::int64_t balance_calls{0};
 };
 
 }  // namespace
@@ -412,5 +452,91 @@ TEST_SUITE("settlement.recovery") {
         CHECK(saw_error_overdraft);
         CHECK(saw_warn_mismatch);
         CHECK(saw_info_recovery);
+    }
+
+    TEST_CASE("auto_sync_broker_cash requires two-probe confirmation on large jumps and logs forensic telemetry") {
+        auto sink = std::make_shared<core::MemoryLogSink>();
+        engine::set_engine_logger(std::make_shared<core::Logger>(sink, core::LogLevel::Debug));
+        struct LoggerReset {
+            ~LoggerReset() { engine::set_engine_logger(nullptr); }
+        } reset_logger;
+
+        m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-11", 1, 51), false);
+        auto qb = std::make_shared<QueuedBalanceBroker>(BrokerType::ShioajiLive);
+        e.broker = qb;
+        e.mock = nullptr;
+        e.rebuild();
+        e.settings.auto_sync_broker_cash = true;
+        e.set_cash(money("5802.48"));
+
+        const auto us_bal = [](const char* amt) {
+            broker::BrokerAccountBalance b;
+            b.currency = "USD";
+            b.available_cash = money(amt);
+            b.total_cash = money(amt);
+            b.settlement_verified = true;
+            b.buy_settlements_prefunded = true;
+            return b;
+        };
+
+        // 1) Transient 1-tick glitch (+21,973.96 on probe 1, reverts to 5,802.48 on probe 2) -> MUST reject overwrite & invalidate cache
+        qb->queue.push_back(us_bal("27776.44"));
+        qb->queue.push_back(us_bal("5802.48"));
+        const auto rep_glitch = engine::build_cash_report(*e.ctx, e.ctx->settings(), 0, 0);
+        CHECK(qb->balance_calls == 2);
+        CHECK(rep_glitch.status == "mismatch");
+        CHECK(e.ctx->pools().broker_cash_usd == money("5802.48"));  // NOT poisoned!
+        CHECK_FALSE(e.ctx->balance().verified.has_value());          // poisoned cache cleared!
+
+        // 1b) Probe 1 positive total_cash + negative available_cash -> MUST refuse auto-sync cleanly
+        broker::BrokerAccountBalance neg_av = us_bal("27776.44");
+        neg_av.available_cash = money("-100.00");
+        qb->queue.push_back(neg_av);
+        const auto rep_neg_av = engine::build_cash_report(*e.ctx, e.ctx->settings(), 0, 0);
+        CHECK(rep_neg_av.status == "mismatch");
+        CHECK(e.ctx->pools().broker_cash_usd == money("5802.48"));
+
+        // 2) Sustained deposit (27,776.44 on both probes) -> confirms & aligns cleanly + logs cash_auto_synced & large delta engine_alert
+        qb->inner_.balance = us_bal("27776.44");
+        const std::int64_t calls_before_conf = qb->balance_calls;
+        const auto rep_conf = engine::build_cash_report(*e.ctx, e.ctx->settings(), 0, 0);
+        CHECK(qb->balance_calls == calls_before_conf + 2);
+        CHECK(rep_conf.status == "synced");
+        CHECK(e.ctx->pools().broker_cash_usd == money("27776.44"));
+
+        // 3) Small normal delta (+$12.50 < max($50, 10%)) -> single probe ONLY, auto-syncs without large-delta alert
+        qb->inner_.balance = us_bal("27788.94");
+        const std::int64_t calls_before_small = qb->balance_calls;
+        const auto rep_small = engine::build_cash_report(*e.ctx, e.ctx->settings(), 0, 0);
+        CHECK(qb->balance_calls == calls_before_small + 1);
+        CHECK(rep_small.status == "synced");
+        CHECK(e.ctx->pools().broker_cash_usd == money("27788.94"));
+
+        bool saw_rejected = false;
+        bool saw_unconf_alert = false;
+        bool saw_confirmed_sync = false;
+        bool saw_large_alert = false;
+        for (const auto& ln : sink->lines()) {
+            if (ln.find("\"event\":\"cash_auto_sync_rejected_unconfirmed\"") != std::string::npos &&
+                ln.find("27,776.44") != std::string::npos) {
+                saw_rejected = true;
+            }
+            if (ln.find("\"alert_kind\":\"cash_auto_sync_unconfirmed_alert\"") != std::string::npos) {
+                saw_unconf_alert = true;
+            }
+            if (ln.find("\"event\":\"cash_auto_synced\"") != std::string::npos &&
+                ln.find("\"confirmed_two_probes\":true") != std::string::npos &&
+                ln.find("\"broker_total\":\"27,776.44\"") != std::string::npos) {
+                saw_confirmed_sync = true;
+            }
+            if (ln.find("\"alert_kind\":\"cash_auto_sync_large_delta_alert\"") != std::string::npos &&
+                ln.find("\"level\":\"warn\"") != std::string::npos) {
+                saw_large_alert = true;
+            }
+        }
+        CHECK(saw_rejected);
+        CHECK(saw_unconf_alert);
+        CHECK(saw_confirmed_sync);
+        CHECK(saw_large_alert);
     }
 }

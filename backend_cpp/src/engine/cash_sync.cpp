@@ -194,6 +194,120 @@ bool consume_tw_fee_rebate_budget(EngineContext& ctx, Money shortfall, const TwF
     return true;
 }
 
+struct SettledTotalEval {
+    Money avail;
+    Money total;
+    Money pend;
+    Money payable;
+    Money receivable;
+    Money eff_total;
+    Money sync_eff_total;
+    Money diff;
+    Money adjusted;
+    std::optional<TwCombinedPayable> tw_p;
+    std::optional<UsSellSettlement> us_s;
+    Money gate_buy;
+    Money gate_sell;
+    bool fills_failed{false};
+};
+
+SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfile& prof,
+                                         const storage::AccountPools& pools, const BuyReservations& res, Money confirmed_res,
+                                         Money skimmed, Money local_expected, const broker::BrokerAccountBalance& bal) {
+    SettledTotalEval ev;
+    ev.avail = r2(bal.available_cash);
+    ev.total = r2(bal.total_cash ? *bal.total_cash : ev.avail + confirmed_res);
+    ev.pend = r2(bal.pending_settlement);
+    ev.payable = r2(max_money(bal.pending_payable, max_money(-ev.pend, Money{})));
+    ev.receivable = r2(max_money(bal.pending_receivable, max_money(ev.pend, Money{})));
+    ev.eff_total = r2(ev.total + ev.pend);
+    ev.diff = r2(ev.eff_total - local_expected);
+    ev.adjusted = ev.diff;
+    try {
+        const auto gate = recent_unsettled_fill_cashflows(ctx, 0, 0);
+        ev.gate_buy = gate.first;
+        ev.gate_sell = gate.second;
+        if (!bal.buy_settlements_prefunded && ctx.market() == core::Market::TW && !prof.paper && !prof.simulated_cash) {
+            ev.tw_p = tw_combined_payable(ctx, bal, ev.payable);
+        }
+        std::optional<Money> us_unposted;
+        if (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash) {
+            ev.us_s = us_sell_settlement(ctx, bal);
+            us_unposted = ev.us_s->unposted_sell_credit;
+        }
+        const Money local_free = r2(max_money(pools.broker_cash_usd - res.all, Money{}));
+        const LiveBalanceBounds bnd = compute_live_balance_bounds(bal, local_free, local_expected, skimmed, res.all,
+                                                                  res.unconfirmed, ev.gate_buy, ev.gate_sell, ev.tw_p, us_unposted);
+        ev.adjusted = bnd.cash_diff;
+        ev.eff_total = r2(local_expected + ev.adjusted);
+        ev.diff = ev.adjusted;
+    } catch (const std::exception&) {
+        ev.fills_failed = true;
+        ev.adjusted = ev.diff;
+    }
+    // D01-P2-01: on unkeyed US settlement fallback, avoid auto-syncing upward with possibly double-counted T-1/T+0 sells.
+    ev.sync_eff_total = ev.eff_total;
+    if (!ev.fills_failed && bal.buy_settlements_prefunded && bal.total_cash && ev.us_s && ev.us_s->unkeyed_fallback &&
+        ev.receivable.is_positive()) {
+        const Money cons_unposted = r2(max_money(ev.us_s->future_sell - ev.receivable, Money{}));
+        ev.sync_eff_total = compute_prefunded_balance_net(ev.total, ev.avail, res.all, ev.payable, ev.receivable, cons_unposted,
+                                                          ev.gate_buy)
+                                .settled_total;
+    }
+    return ev;
+}
+
+bool confirm_large_auto_sync_probe(EngineContext& ctx, const AccountProfile& prof,
+                                   const storage::AccountPools& pools, const BuyReservations& res, Money confirmed_res,
+                                   Money skimmed, Money local_expected, Money tol, Money first_sync_eff_total,
+                                   broker::BrokerAccountBalance& in_out_bal, SettledTotalEval& in_out_ev,
+                                   std::string* out_reject_reason) {
+    std::optional<broker::BrokerAccountBalance> bal2;
+    std::string err_msg;
+    try {
+        bal2 = ctx.broker().get_account_balance();
+    } catch (const std::exception& ex) {
+        err_msg = core::text::sanitize_sensitive_text(ex.what());
+    }
+    if (!bal2) {
+        if (out_reject_reason) *out_reject_reason = err_msg.empty() ? std::string("二次驗證餘額失敗") : err_msg;
+        return false;
+    }
+    if (core::text::ascii_upper(bal2->currency) != prof.currency()) {
+        if (out_reject_reason) {
+            *out_reject_reason = "二次驗證幣別不一致（" + core::text::sanitize_sensitive_text(bal2->currency) + "）";
+        }
+        return false;
+    }
+    if (!bal2->settlement_verified) {
+        if (out_reject_reason) {
+            *out_reject_reason = !bal2->settlement_error.empty() ? bal2->settlement_error : std::string("二次驗證未交割明細無法確認");
+        }
+        return false;
+    }
+    if (bal2->available_cash.is_negative()) {
+        if (out_reject_reason) *out_reject_reason = "二次驗證可用餘額為負數（數值異常）";
+        return false;
+    }
+    const SettledTotalEval ev2 = evaluate_settled_totals(ctx, prof, pools, res, confirmed_res, skimmed, local_expected, *bal2);
+    const bool tw_clear2 = !ev2.tw_p || !ev2.tw_p->t0_debit_unconfirmed;
+    if (ev2.fills_failed || !tw_clear2 || !ev2.total.is_positive()) {
+        if (out_reject_reason) *out_reject_reason = "二次驗證交割或餘額狀態不完整";
+        return false;
+    }
+    const Money probe_tol = min_money(tol, Money::from_units(ctx.market() == core::Market::TW ? 100 : 5));
+    if (abs_money(ev2.sync_eff_total - first_sync_eff_total) > probe_tol || abs_money(ev2.adjusted) <= tol) {
+        if (out_reject_reason) {
+            *out_reject_reason = "二次驗證有效餘額不一致或已回復（" + std::string(prof.cur()) + fmt2(first_sync_eff_total) +
+                                 " vs " + std::string(prof.cur()) + fmt2(ev2.sync_eff_total) + "）";
+        }
+        return false;
+    }
+    in_out_bal = *bal2;
+    in_out_ev = ev2;
+    return true;
+}
+
 }  // namespace
 
 void mark_tw_fee_rebate_absorbed_up_to(EngineContext& ctx, const storage::AppSettings& s, Money downward_alignment) {
@@ -274,95 +388,129 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     total = r2(bal->total_cash ? *bal->total_cash : avail + confirmed_res);
     rep.json["broker_total_cash_usd"] = money_json(total);
     rep.json["local_reserved_buy_usd"] = money_json(res.all);
-    const Money pend = r2(bal->pending_settlement);
-    const Money payable = r2(max_money(bal->pending_payable, max_money(-pend, Money{})));
-    const Money receivable = r2(max_money(bal->pending_receivable, max_money(pend, Money{})));
-    Money eff_total = r2(total + pend);
-    Money diff = r2(eff_total - local_expected);
-    Money adjusted = diff;
-    bool fills_failed = false;
-    Money gate_buy, gate_sell;
-    std::optional<TwCombinedPayable> tw_p;
-    std::optional<UsSellSettlement> us_s;
-    try {
-        const auto gate = recent_unsettled_fill_cashflows(ctx, 0, 0);
-        gate_buy = gate.first;
-        gate_sell = gate.second;
-        if (!bal->buy_settlements_prefunded && ctx.market() == core::Market::TW && !prof.paper && !prof.simulated_cash) {
-            tw_p = tw_combined_payable(ctx, *bal, payable);
-        }
-        std::optional<Money> us_unposted;
-        if (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash) {
-            us_s = us_sell_settlement(ctx, *bal);
-            us_unposted = us_s->unposted_sell_credit;
-        }
-        const Money local_free = r2(max_money(pools.broker_cash_usd - res.all, Money{}));
-        const LiveBalanceBounds bnd = compute_live_balance_bounds(*bal, local_free, local_expected, skimmed, res.all,
-                                                                  res.unconfirmed, gate_buy, gate_sell, tw_p, us_unposted);
-        adjusted = bnd.cash_diff;
-        eff_total = r2(local_expected + adjusted);
-        diff = adjusted;
-    } catch (const std::exception&) {
-        fills_failed = true;
-        adjusted = diff;
-    }
-    // D01-P2-01: on unkeyed US settlement fallback, avoid auto-syncing upward with possibly double-counted T-1/T+0 sells.
-    Money sync_eff_total = eff_total;
-    if (!fills_failed && bal->buy_settlements_prefunded && bal->total_cash && us_s && us_s->unkeyed_fallback &&
-        receivable.is_positive()) {
-        const Money cons_unposted = r2(max_money(us_s->future_sell - receivable, Money{}));
-        sync_eff_total =
-            compute_prefunded_balance_net(total, avail, res.all, payable, receivable, cons_unposted, gate_buy).settled_total;
-    }
-    bool mismatch = abs_money(adjusted) > tol;
+    SettledTotalEval ev = evaluate_settled_totals(ctx, prof, pools, res, confirmed_res, skimmed, local_expected, *bal);
+    bool mismatch = abs_money(ev.adjusted) > tol;
     bool auto_synced = false;
     bool fee_rebate_adjusted = false;
     const bool new_live = brand_new_empty_live(ctx, pools);
     // Automatically align using the exact settlement-adjusted net cash (sync_eff_total) whenever no in-flight order/race
     // exists and TW T=0 bank debit is not unconfirmed (never hard-block normal T+1 / T+2 settlements).
-    const bool tw_t0_clear = !tw_p || !tw_p->t0_debit_unconfirmed;
+    const bool tw_t0_clear = !ev.tw_p || !ev.tw_p->t0_debit_unconfirmed;
     const bool auto_sync_ready = !check_sync_blockers(ctx, prof.paper, nullptr);
+    const Money candidate_cash = r2(ev.sync_eff_total - skimmed);
+    const Money sync_delta = r2(candidate_cash - pools.broker_cash_usd);
+    const Money min_large_jump = Money::from_units(ctx.market() == core::Market::TW ? 1500 : 50);
+    const Money pct_jump = mul_frac_2dp(max_money(local_expected, Money{}), 1, 10);
+    const bool large_jump = !new_live && abs_money(sync_delta) >= max_money(min_large_jump, pct_jump);
     if ((s.auto_sync_broker_cash || new_live) && auto_sync_ready && mismatch && open_orders == 0 && needs_review == 0 &&
-        !fills_failed && tw_t0_clear && total.is_positive() &&
-        abs_money(r2(sync_eff_total - skimmed) - pools.broker_cash_usd) > kCent) {
-        const Money prev = pools.broker_cash_usd;
-        pools.broker_cash_usd = r2(sync_eff_total - skimmed);  // P2-01: preserve negative overdraft when broker_total < skimmed
-        ctx.db().atomic([&] {
-            if (new_live) {
-                pools.total_capital_usd = max_money(r2(pools.total_capital_usd), pools.broker_cash_usd);
-                pools = ctx.save_pools(pools, true);
-            } else {
-                pools = ctx.save_pools(pools);
+        !ev.fills_failed && tw_t0_clear && !bal->available_cash.is_negative() && ev.total.is_positive() &&
+        abs_money(sync_delta) > kCent) {
+        bool confirmed = true;
+        bool confirmed_two_probes = false;
+        std::string reject_reason;
+        if (large_jump && !prof.paper && !prof.simulated_cash) {
+            confirmed = confirm_large_auto_sync_probe(ctx, prof, pools, res, confirmed_res, skimmed, local_expected, tol,
+                                                      ev.sync_eff_total, *bal, ev, &reject_reason);
+            confirmed_two_probes = confirmed;
+        }
+        if (!confirmed) {
+            invalidate_live_balance_cache(ctx, true);
+            const std::string clean_reason = core::text::sanitize_sensitive_text(reject_reason);
+            const std::string alert_msg = "⚠️ 券商自動對帳偵測到大額資金跳動（" + cur + fmt2(pools.broker_cash_usd) + " → " + cur +
+                                          fmt2(candidate_cash) + "，差額 " + signed2(sync_delta) +
+                                          "），但二次即時查核未通過（" + clean_reason + "）；已拒絕覆寫本機餘額，下輪自動重查";
+            log_event(core::LogLevel::Info, "cash_auto_sync_rejected_unconfirmed",
+                      {{"account", std::string(core::to_string(ctx.account()))},
+                       {"currency", std::string(prof.currency())},
+                       {"previous_broker_cash_usd", fmt2(pools.broker_cash_usd)},
+                       {"candidate_broker_cash_usd", fmt2(candidate_cash)},
+                       {"delta_usd", signed2(sync_delta)},
+                       {"broker_avail", fmt2(ev.avail)},
+                       {"broker_total", fmt2(ev.total)},
+                       {"pending_payable", fmt2(ev.payable)},
+                       {"pending_receivable", fmt2(ev.receivable)},
+                       {"settlements_count", static_cast<std::int64_t>(bal->settlement_rows.size())},
+                       {"reason", clean_reason}});
+            ctx.emit(make_event("cash_auto_sync_unconfirmed_alert",
+                                Json{{"account", std::string(core::to_string(ctx.account()))},
+                                     {"currency", std::string(prof.currency())},
+                                     {"previous_broker_cash_usd", money_json(pools.broker_cash_usd)},
+                                     {"candidate_broker_cash_usd", money_json(candidate_cash)},
+                                     {"delta_usd", money_json(sync_delta)},
+                                     {"message", alert_msg}}));
+        } else {
+            if (confirmed_two_probes) seed_live_balance_cache(ctx, *bal, std::nullopt, false);
+            const Money prev = pools.broker_cash_usd;
+            pools.broker_cash_usd = r2(ev.sync_eff_total - skimmed);  // P2-01: preserve negative overdraft when broker_total < skimmed
+            const Money actual_delta = r2(pools.broker_cash_usd - prev);
+            ctx.db().atomic([&] {
+                if (new_live) {
+                    pools.total_capital_usd = max_money(r2(pools.total_capital_usd), pools.broker_cash_usd);
+                    pools = ctx.save_pools(pools, true);
+                } else {
+                    pools = ctx.save_pools(pools);
+                }
+                if (prev > pools.broker_cash_usd) {
+                    mark_tw_fee_rebate_absorbed_up_to(ctx, s, r2(prev - pools.broker_cash_usd));
+                }
+            });
+            auto_synced = true;
+            ev.eff_total = ev.sync_eff_total;
+            local_expected = r2(pools.broker_cash_usd + skimmed);
+            ev.diff = r2(ev.eff_total - local_expected);
+            ev.adjusted = ev.diff;
+            mismatch = abs_money(ev.adjusted) > tol;
+            log_event(core::LogLevel::Info, "cash_auto_synced",
+                      {{"account", std::string(core::to_string(ctx.account()))},
+                       {"currency", std::string(prof.currency())},
+                       {"previous_broker_cash_usd", fmt2(prev)},
+                       {"new_broker_cash_usd", fmt2(pools.broker_cash_usd)},
+                       {"delta_usd", signed2(actual_delta)},
+                       {"broker_avail", fmt2(ev.avail)},
+                       {"broker_total", fmt2(ev.total)},
+                       {"pending_payable", fmt2(ev.payable)},
+                       {"pending_receivable", fmt2(ev.receivable)},
+                       {"eff_total", fmt2(ev.eff_total)},
+                       {"settlements_count", static_cast<std::int64_t>(bal->settlement_rows.size())},
+                       {"large_jump", large_jump},
+                       {"confirmed_two_probes", confirmed_two_probes},
+                       {"new_live", new_live}});
+            Json e = Json::object();
+            e["previous_broker_cash_usd"] = money_json(prev);
+            e["new_broker_cash_usd"] = money_json(pools.broker_cash_usd);
+            e["delta_usd"] = money_json(actual_delta);
+            e["auto_synced"] = true;
+            ctx.emit(make_event("cash_reconciled", std::move(e)));
+            if (large_jump) {
+                const std::string jump_msg =
+                    "⚠️ 自動對齊大額資金變動（二次查核一致）：" + cur + fmt2(prev) + " → " + cur +
+                    fmt2(pools.broker_cash_usd) + "（差額 " + signed2(actual_delta) + "｜券商可用 " + cur + fmt2(ev.avail) +
+                    "／總餘額 " + cur + fmt2(ev.total) + "）";
+                ctx.emit(make_event("cash_auto_sync_large_delta_alert",
+                                    Json{{"account", std::string(core::to_string(ctx.account()))},
+                                         {"currency", std::string(prof.currency())},
+                                         {"previous_broker_cash_usd", money_json(prev)},
+                                         {"new_broker_cash_usd", money_json(pools.broker_cash_usd)},
+                                         {"delta_usd", money_json(actual_delta)},
+                                         {"broker_avail", money_json(ev.avail)},
+                                         {"broker_total", money_json(ev.total)},
+                                         {"eff_total", money_json(ev.eff_total)},
+                                         {"message", jump_msg}}));
             }
-            if (prev > pools.broker_cash_usd) {
-                mark_tw_fee_rebate_absorbed_up_to(ctx, s, r2(prev - pools.broker_cash_usd));
-            }
-        });
-        auto_synced = true;
-        eff_total = sync_eff_total;
-        local_expected = r2(pools.broker_cash_usd + skimmed);
-        diff = r2(eff_total - local_expected);
-        adjusted = diff;
-        mismatch = abs_money(adjusted) > tol;
-        Json e = Json::object();
-        e["previous_broker_cash_usd"] = money_json(prev);
-        e["new_broker_cash_usd"] = money_json(pools.broker_cash_usd);
-        e["delta_usd"] = money_json(r2(pools.broker_cash_usd - prev));
-        e["auto_synced"] = true;
-        ctx.emit(make_event("cash_reconciled", std::move(e)));
-        check_cash_block_recovery_after_pool_change(ctx);
+            check_cash_block_recovery_after_pool_change(ctx);
+        }
     } else if (ctx.market() == core::Market::TW && !prof.simulated_cash && !prof.paper && auto_sync_ready &&
-               (!tw_p || !tw_p->t0_debit_unconfirmed) && mismatch && open_orders == 0 && needs_review == 0 &&
-               !fills_failed && total.is_positive() && payable > kCent && gate_buy <= payable + kCent &&
-               gate_sell <= receivable + kCent && diff < -tol && abs_money(adjusted - diff) <= kCent &&
-               eff_total >= skimmed - kCent) {
+               (!ev.tw_p || !ev.tw_p->t0_debit_unconfirmed) && mismatch && open_orders == 0 && needs_review == 0 &&
+               !ev.fills_failed && ev.total.is_positive() && ev.payable > kCent && ev.gate_buy <= ev.payable + kCent &&
+               ev.gate_sell <= ev.receivable + kCent && ev.diff < -tol && abs_money(ev.adjusted - ev.diff) <= kCent &&
+               ev.eff_total >= skimmed - kCent) {
         try {
             const TwFeeRebateState tw_st = load_tw_fee_rebate_state(ctx, s);
-            const Money shortfall = r2(local_expected - eff_total);
+            const Money shortfall = r2(local_expected - ev.eff_total);
             if (!tw_st.kv_corrupt) {
                 const Money prev = pools.broker_cash_usd;
                 storage::AccountPools next_pools = pools;
-                next_pools.broker_cash_usd = r2(max_money(eff_total - skimmed, Money{}));
+                next_pools.broker_cash_usd = r2(max_money(ev.eff_total - skimmed, Money{}));
                 bool aligned = false;
                 ctx.db().atomic([&] {
                     if (consume_tw_fee_rebate_budget(ctx, shortfall, tw_st)) {
@@ -375,9 +523,9 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
                     auto_synced = true;
                     fee_rebate_adjusted = true;
                     local_expected = r2(pools.broker_cash_usd + skimmed);
-                    diff = r2(eff_total - local_expected);
-                    adjusted = diff;
-                    mismatch = abs_money(adjusted) > tol;
+                    ev.diff = r2(ev.eff_total - local_expected);
+                    ev.adjusted = ev.diff;
+                    mismatch = abs_money(ev.adjusted) > tol;
                     log_event(core::LogLevel::Info, "tw_fee_rebate_cash_aligned",
                               {{"previous_broker_cash_usd", fmt2(prev)},
                                {"new_broker_cash_usd", fmt2(pools.broker_cash_usd)},
@@ -398,41 +546,41 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     }
     std::string msg;
     if (auto_synced) {
-        msg = "已自動對齊券商" + ccy_zh + "餘額 " + cur + fmt2(eff_total);
+        msg = "已自動對齊券商" + ccy_zh + "餘額 " + cur + fmt2(ev.eff_total);
     } else if (mismatch) {
-        msg = "交割戶" + ccy_zh + "資金不符：券商 " + cur + fmt2(eff_total) + " vs 本機預期 " + cur + fmt2(local_expected) +
-              "（差額 " + signed2(adjusted) + "）";
+        msg = "交割戶" + ccy_zh + "資金不符：券商 " + cur + fmt2(ev.eff_total) + " vs 本機預期 " + cur + fmt2(local_expected) +
+              "（差額 " + signed2(ev.adjusted) + "）";
     } else {
-        msg = "交割戶" + ccy_zh + "資金一致（券商 " + cur + fmt2(eff_total) + "，可用 " + cur + fmt2(avail) + "）";
+        msg = "交割戶" + ccy_zh + "資金一致（券商 " + cur + fmt2(ev.eff_total) + "，可用 " + cur + fmt2(ev.avail) + "）";
     }
     const CashReport& prev_rep = ctx.last_cash_report();
-    if (mismatch && (prev_rep.status != "mismatch" || abs_money(prev_rep.diff - diff) > kCent)) {
+    if (mismatch && (prev_rep.status != "mismatch" || abs_money(prev_rep.diff - ev.diff) > kCent)) {
         log_event(core::LogLevel::Info, "cash_reconcile_mismatch",
                   {{"account", std::string(core::to_string(ctx.account()))},
                    {"currency", std::string(prof.currency())},
-                   {"broker_avail", fmt2(avail)},
-                   {"broker_total", fmt2(total)},
-                   {"pending_payable", fmt2(payable)},
-                   {"pending_receivable", fmt2(receivable)},
-                   {"eff_total", fmt2(eff_total)},
+                   {"broker_avail", fmt2(ev.avail)},
+                   {"broker_total", fmt2(ev.total)},
+                   {"pending_payable", fmt2(ev.payable)},
+                   {"pending_receivable", fmt2(ev.receivable)},
+                   {"eff_total", fmt2(ev.eff_total)},
                    {"local_expected", fmt2(local_expected)},
-                   {"adjusted_diff", signed2(adjusted)}});
+                   {"adjusted_diff", signed2(ev.adjusted)}});
     }
     rep.status = auto_synced ? "synced" : (mismatch ? "mismatch" : "matched");
-    rep.diff = diff;
-    rep.adjusted_diff = adjusted;
+    rep.diff = ev.diff;
+    rep.adjusted_diff = ev.adjusted;
     rep.local_expected = local_expected;
     rep.json = base_report(ctx, pools, res.all, tol);
     rep.json["supported"] = true;
     rep.json["status"] = rep.status;
-    rep.json["broker_available_cash_usd"] = money_json(avail);
-    rep.json["broker_total_cash_usd"] = money_json(total);
-    rep.json["effective_broker_cash_usd"] = money_json(eff_total);
-    rep.json["pending_settlement_usd"] = money_json(pend);
-    rep.json["pending_payable_usd"] = money_json(payable);
-    rep.json["pending_receivable_usd"] = money_json(receivable);
-    rep.json["diff_usd"] = money_json(diff);
-    rep.json["adjusted_diff_usd"] = money_json(adjusted);
+    rep.json["broker_available_cash_usd"] = money_json(ev.avail);
+    rep.json["broker_total_cash_usd"] = money_json(ev.total);
+    rep.json["effective_broker_cash_usd"] = money_json(ev.eff_total);
+    rep.json["pending_settlement_usd"] = money_json(ev.pend);
+    rep.json["pending_payable_usd"] = money_json(ev.payable);
+    rep.json["pending_receivable_usd"] = money_json(ev.receivable);
+    rep.json["diff_usd"] = money_json(ev.diff);
+    rep.json["adjusted_diff_usd"] = money_json(ev.adjusted);
     rep.json["auto_synced"] = auto_synced;
     if (fee_rebate_adjusted) rep.json["fee_rebate_adjusted"] = true;
     rep.json["message"] = msg;
@@ -537,6 +685,13 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
     p["reconciliation"] = recon;
     p["manual_bank_sync"] = manual_bank_sync;
     p["message"] = "已同步永豐帳戶資金餘額：" + cur + fmt2(new_cash) + (others_unconfirmed ? "（其餘預備金欄位尚待您於錢包確認或調整）" : "");
+    log_event(core::LogLevel::Info, "cash_manual_synced",
+              {{"account", std::string(core::to_string(ctx.account()))},
+               {"currency", ccy},
+               {"previous_broker_cash_usd", fmt2(prev)},
+               {"new_broker_cash_usd", fmt2(new_cash)},
+               {"delta_usd", signed2(r2(new_cash - prev))},
+               {"manual_bank_sync", manual_bank_sync}});
     ctx.emit(make_event("cash_reconciled", p));
     return p;
 }

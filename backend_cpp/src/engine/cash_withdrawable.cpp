@@ -506,14 +506,13 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     }
 
     const Money local_free = r2(max_money(local_broker - res.all, Money{}));
-    const std::optional<UsSellSettlement> us_sell =
-        (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash)
-            ? std::optional<UsSellSettlement>(us_sell_settlement(ctx, *bal))
-            : std::nullopt;
+    const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, *bal);
+    const auto& us_sell = pf.us_sell;
+    const Money pf_buy = bal->buy_settlements_prefunded ? pf.recent_buy_fills : recent.first;
+    const std::optional<Money> pf_pay = bal->buy_settlements_prefunded ? std::optional<Money>(pf.payable) : std::nullopt;
     const LiveBalanceBounds bnd = compute_live_balance_bounds(
-        *bal, local_free, local_expected, Money{}, res.all, res.unconfirmed, recent.first, recent.second, tw_p,
-        us_sell ? std::optional<Money>(us_sell->unposted_sell_credit) : std::nullopt,
-        us_prefunded_bp_earmark_headroom(ctx, s));
+        *bal, local_free, local_expected, Money{}, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
+        pf.unposted_sell, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay);
 
     Money safe_payable = bnd.effective_payable;
     Money bank_safe;
@@ -640,14 +639,12 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
             throw EngineError("台股今日 10:00 T+2 交割扣款尚未確認完成，為防重複扣帳或誤解違約鎖定，請待扣款確認或次一交易日後再登記短少原因");
         }
     }
-    const std::optional<UsSellSettlement> us_sell =
-        (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash)
-            ? std::optional<UsSellSettlement>(us_sell_settlement(ctx, *bal))
-            : std::nullopt;
+    const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, *bal);
+    const Money pf_buy = bal->buy_settlements_prefunded ? pf.recent_buy_fills : recent.first;
+    const std::optional<Money> pf_pay = bal->buy_settlements_prefunded ? std::optional<Money>(pf.payable) : std::nullopt;
     const LiveBalanceBounds bnd = compute_live_balance_bounds(
-        *bal, local_free, prev_total, prev_skimmed, res.all, res.unconfirmed, recent.first, recent.second, tw_p,
-        us_sell ? std::optional<Money>(us_sell->unposted_sell_credit) : std::nullopt,
-        us_prefunded_bp_earmark_headroom(ctx, s));
+        *bal, local_free, prev_total, prev_skimmed, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
+        pf.unposted_sell, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay);
     const Money tol = tolerance_of(s);
 
     // D01-P1-1: never clamp target_total up to 0 (negative T+2 settlement overdrafts must stay visible & allow

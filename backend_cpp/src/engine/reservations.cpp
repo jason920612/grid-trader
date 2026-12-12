@@ -224,6 +224,10 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
         const Money net = reserve_for(rem, *unit, o.symbol, &gross);
         running += gross;
         r.all += net;
+        if (in(o.status, {OrderStatus::Submitted, OrderStatus::PartiallyFilled, OrderStatus::CancelPending}) ||
+            (o.status == OrderStatus::PendingSubmit && post_snap_ids.count(o.id) != 0)) {
+            r.broker_open += net;
+        }
         if (in(o.status, {OrderStatus::PendingSubmit, OrderStatus::Unknown, OrderStatus::NeedsReview}) ||
             post_snap_ids.count(o.id) != 0) {
             r.unconfirmed += net;
@@ -287,6 +291,7 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
     }
     r.all = r2(r.all);
     r.unconfirmed = r2(r.unconfirmed);
+    r.broker_open = r2(r.broker_open);
     r.open_buy_gross = r2(running);
     return r;
 }

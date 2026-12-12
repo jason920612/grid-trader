@@ -6,6 +6,7 @@
 #include "engine/cash_sync.hpp"
 #include "engine/monitor.hpp"
 #include "engine/reconcile.hpp"
+#include "engine/us_settlement.hpp"
 #include "m3_env.hpp"
 #include "m4a_support.hpp"
 
@@ -534,9 +535,257 @@ TEST_SUITE("settlement.recovery") {
                 saw_large_alert = true;
             }
         }
+        // 4) Sub-10% yet material delta (>= $500, e.g. -$600 on $22,937.67 -> would be < $2,293 10% old cap)
+        //    MUST be treated as large_jump and rejected on a 1-tick transient drop without corrupting pools!
+        e.set_cash(money("22937.67"));
+        qb->inner_.balance = us_bal("22937.67");
+        qb->queue.push_back(us_bal("22337.67"));
+        qb->queue.push_back(us_bal("22937.67"));
+        const auto rep_600 = engine::build_cash_report(*e.ctx, e.ctx->settings(), 0, 0);
+        CHECK(rep_600.status == "mismatch");
+        CHECK(e.ctx->pools().broker_cash_usd == money("22937.67"));
+
         CHECK(saw_rejected);
         CHECK(saw_unconf_alert);
         CHECK(saw_confirmed_sync);
         CHECK(saw_large_alert);
+    }
+
+    TEST_CASE("US prefunded EOD closeout does not double-deduct settled T-1 fill when DAY orders expire before SinoPac releases BP") {
+        auto make_us_ord = [](const std::string& id, const char* sym, int q, const char* lim, const char* ts,
+                              core::OrderStatus st) {
+            storage::OrderRecord o;
+            o.id = id;
+            o.broker_order_id = "BRK-" + id;
+            o.symbol = sym;
+            o.action = core::Action::Buy;
+            o.order_type = storage::OrderKind::Lmt;
+            o.tif = storage::TifType::Day;
+            o.quantity = core::Shares::of(q);
+            o.limit_price = px(lim);
+            o.notional_usd = engine::notional_2dp(px(lim), core::Shares::of(q));
+            o.status = st;
+            o.created_at = ts;
+            return o;
+        };
+
+        storage::OrderFill f_prev;
+        f_prev.id = "fill-dec10-close";
+        f_prev.order_id = "ord-dec10-close";
+        f_prev.broker_order_id = "brk-dec10-close";
+        f_prev.symbol = "SPCX";
+        f_prev.action = "BUY";
+        f_prev.delta_qty = core::Shares::of(10);
+        f_prev.cum_filled_qty = core::Shares::of(10);
+        f_prev.fill_price = px("137.50");
+        f_prev.notional_usd = money("1375.00");
+        f_prev.fee_usd = money("1.10");
+        f_prev.created_at = "2026-12-10T18:30:58Z";
+
+        auto ord_fill = make_us_ord("ord-dec11-fill", "SPCX", 35, "138.23", "2026-12-11T14:32:00Z", core::OrderStatus::Filled);
+        ord_fill.filled_quantity = core::Shares::of(35);
+        ord_fill.fill_price = px("138.1399");
+        ord_fill.booked_fee_usd = money("3.87");
+        ord_fill.fee_usd = money("3.87");
+
+        storage::OrderFill f_today;
+        f_today.id = "fill-dec11-close";
+        f_today.order_id = ord_fill.id;
+        f_today.broker_order_id = ord_fill.broker_order_id;
+        f_today.symbol = "SPCX";
+        f_today.action = "BUY";
+        f_today.delta_qty = core::Shares::of(35);
+        f_today.cum_filled_qty = core::Shares::of(35);
+        f_today.fill_price = px("138.1399");
+        f_today.notional_usd = money("4834.90");
+        f_today.fee_usd = money("3.87");
+        f_today.created_at = "2026-12-11T14:32:10Z";
+
+        // 1) Exact 2026-12-12 05:02 CST (2026-12-11 16:02 EST) closeout regression:
+        //    Expired DAY bot buys ($2,589.51) + 6 Queued spot comps ($8,669.93 -> local ONLY, broker_open=$0),
+        //    SinoPac buying_power ($11,661.73) still freezes expired DAY earmarks, settlements() cleared Dec 10 (pending_payable=0).
+        //    MUST keep broker_cash_usd=$22,937.67 and NEVER double-deduct Dec 10 ($1,376.10 -> $21,561.57)!
+        m4a::Env e2(BrokerType::ShioajiLive, ny("2026-12-11", 16, 2), false);
+        e2.mock->live_balance_check = true;
+        e2.settings.fee_rate_pct = core::Ratio::from_raw(8'000'000);
+        e2.settings.auto_sync_broker_cash = true;
+        e2.set_cash(money("22937.67"));
+        REQUIRE(e2.ledger->record_order_fill(f_prev));
+        e2.ledger->save_order(ord_fill);
+        REQUIRE(e2.ledger->record_order_fill(f_today));
+        int eidx = 0;
+        for (const char* p : {"131.95", "123.11", "114.87"}) {
+            e2.ledger->save_order(
+                make_us_ord("ord-exp-bot-" + std::to_string(++eidx), "SPCX", 7, p, "2026-12-11T14:32:14Z",
+                            core::OrderStatus::Expired));
+        }
+        const std::pair<int, const char*> queued_spots[] = {
+            {10, "126.00"}, {10, "124.00"}, {10, "122.00"}, {10, "120.00"}, {7, "113.00"}, {24, "123.00"},
+        };
+        int cidx = 0;
+        for (const auto& [q, p] : queued_spots) {
+            storage::QueuedCompensationOrder qc;
+            qc.id = "comp-spot-" + std::to_string(++cidx);
+            qc.source = storage::CompSource::Spot;
+            qc.symbol = "SPCX";
+            qc.action = core::Action::Buy;
+            qc.order_type = storage::OrderKind::Lmt;
+            qc.quantity = core::Shares::of(q);
+            qc.original_trigger_price = px(p);
+            qc.max_buy_limit_price = px(p);
+            qc.budget_cap_usd =
+                engine::with_pct_2dp(engine::notional_2dp(px(p), core::Shares::of(q)), m4a::ratio("0.08"));
+            qc.status = core::CompStatus::Queued;
+            qc.created_at = e2.ctx->now_iso();
+            e2.ledger->save_compensation_order(qc, e2.ctx->now_iso());
+        }
+        broker::BrokerAccountBalance bal2;
+        bal2.currency = "USD";
+        bal2.total_cash = money("27776.44");
+        bal2.available_cash = money("11661.73");
+        bal2.settlement_verified = true;
+        bal2.buy_settlements_prefunded = true;
+        e2.mock->balance = bal2;
+        CHECK(engine::build_cash_report(*e2.ctx, e2.settings, 0, 0).status == "matched");
+        CHECK(e2.ctx->pools().broker_cash_usd == money("22937.67"));
+
+        // Even if settlements() STILL kept Dec 10 ($1,376.10) at 16:02 EST while expired DAY earmarks hold raw_avail, NEVER double-deduct!
+        bal2.pending_payable = money("1376.10");
+        bal2.pending_settlement = money("-1376.10");
+        bal2.settlement_rows = {{"2026-12-11", money("-1376.10"), std::int64_t{0}, "USD"}};
+        e2.mock->balance = bal2;
+        engine::invalidate_live_balance_cache(*e2.ctx);
+        CHECK(engine::build_cash_report(*e2.ctx, e2.settings, 0, 0).status == "matched");
+        CHECK(e2.ctx->pools().broker_cash_usd == money("22937.67"));
+
+        // 2) Stage 2 overnight: SinoPac releases expired DAY earmarks ($22,931.17) while 6 Queued comps ($8,669.93) remain local ONLY -> stays $22,937.67!
+        bal2.available_cash = money("22931.17");
+        bal2.pending_payable = money("0");
+        bal2.pending_settlement = money("0");
+        bal2.settlement_rows.clear();
+        e2.mock->balance = bal2;
+        engine::invalidate_live_balance_cache(*e2.ctx);
+        CHECK(engine::build_cash_report(*e2.ctx, e2.settings, 0, 0).status == "matched");
+        CHECK(e2.ctx->pools().broker_cash_usd == money("22937.67"));
+
+        // 3) Real external withdrawal of -$1,376.10 at 16:02 EST (auto_sync off) MUST still detect exact CashMismatch!
+        e2.settings.auto_sync_broker_cash = false;
+        bal2.total_cash = money("26400.34");
+        bal2.available_cash = money("10285.63");
+        e2.mock->balance = bal2;
+        engine::invalidate_live_balance_cache(*e2.ctx);
+        const auto rep_real_wd = engine::build_cash_report(*e2.ctx, e2.settings, 0, 0);
+        CHECK(rep_real_wd.status == "mismatch");
+        CHECK(rep_real_wd.adjusted_diff.value_or(core::Money{}) == money("-1376.10"));
+        const auto gate_real_wd = engine::evaluate_buy_cash_gate(*e2.ctx, money("100"));
+        CHECK_FALSE(gate_real_wd.allowed);
+        CHECK(gate_real_wd.block_code == engine::BlockCode::CashMismatch);
+
+        // 4) Next trading day (Mon 2026-12-14 16:02 EST): SinoPac total_cash already debited Dec 11 $4,838.77 -> $22,937.67.
+        m4a::Env e3(BrokerType::ShioajiLive, ny("2026-12-14", 16, 2), false);
+        e3.mock->live_balance_check = true;
+        e3.settings.auto_sync_broker_cash = true;
+        e3.set_cash(money("22937.67"));
+        e3.ledger->save_order(ord_fill);
+        REQUIRE(e3.ledger->record_order_fill(f_today));
+        broker::BrokerAccountBalance bal3;
+        bal3.currency = "USD";
+        bal3.total_cash = money("22937.67");
+        bal3.available_cash = money("14267.74");
+        bal3.pending_payable = money("4838.77");
+        bal3.pending_settlement = money("-4838.77");
+        bal3.settlement_rows = {{"2026-12-14", money("-4838.77"), std::int64_t{0}, "USD"}};
+        bal3.settlement_verified = true;
+        bal3.buy_settlements_prefunded = true;
+        e3.mock->balance = bal3;
+        CHECK(engine::build_cash_report(*e3.ctx, e3.settings, 0, 0).status == "matched");
+        CHECK(e3.ctx->pools().broker_cash_usd == money("22937.67"));
+    }
+
+    TEST_CASE("D01-P1-01 & D01-P2-01: acknowledge_cash_deficit and pre-open unkeyed US settlement do not double-count t0_buy or Queued comps") {
+        auto mk_fill = [](const char* id, const char* ts, int q, const char* p, const char* tot, const char* fee) {
+            storage::OrderFill f;
+            f.id = id;
+            f.order_id = std::string("ord-") + id;
+            f.broker_order_id = std::string("brk-") + id;
+            f.symbol = "SPCX";
+            f.action = "BUY";
+            f.delta_qty = core::Shares::of(q);
+            f.cum_filled_qty = core::Shares::of(q);
+            f.fill_price = px(p);
+            f.notional_usd = money(tot);
+            f.fee_usd = money(fee);
+            f.created_at = ts;
+            return f;
+        };
+
+        // (a) Post-RTH closeout with settled t0_buy ($1,376.10) still in settlement_rows + real -$50 deficit: aligns -$50 ONLY!
+        m4a::Env ea(BrokerType::ShioajiLive, ny("2026-12-11", 16, 2), false);
+        ea.mock->live_balance_check = true;
+        ea.set_cash(money("22937.67"));
+        REQUIRE(ea.ledger->record_order_fill(mk_fill("d10", "2026-12-10T18:30:58Z", 10, "137.50", "1375.00", "1.10")));
+        broker::BrokerAccountBalance bala;
+        bala.currency = "USD";
+        bala.total_cash = money("22887.67");
+        bala.available_cash = money("20298.16");
+        bala.pending_payable = money("1376.10");
+        bala.pending_settlement = money("-1376.10");
+        bala.settlement_rows = {{"2026-12-11", money("-1376.10"), std::int64_t{0}, "USD"}};
+        bala.settlement_verified = true;
+        bala.buy_settlements_prefunded = true;
+        ea.mock->balance = bala;
+        const auto acka = engine::acknowledge_cash_deficit(*ea.ctx, "轉出銀行生活費", true, "idem-d01-p1-a");
+        CHECK(acka["ok"].get<bool>());
+        CHECK(ea.ctx->pools().broker_cash_usd == money("22887.67"));
+
+        // (b) Queued Spot comp ($8,669.93, broker_open=$0) + today fill ($4,838.77) + real -$1,000 withdrawal -> detects -$1,000!
+        m4a::Env eb(BrokerType::ShioajiLive, ny("2026-12-11", 16, 2), false);
+        eb.mock->live_balance_check = true;
+        eb.set_cash(money("22937.67"));
+        REQUIRE(eb.ledger->record_order_fill(mk_fill("d11", "2026-12-11T14:32:10Z", 35, "138.1399", "4834.90", "3.87")));
+        storage::QueuedCompensationOrder qc;
+        qc.id = "comp-spot-1";
+        qc.source = storage::CompSource::Spot;
+        qc.symbol = "SPCX";
+        qc.action = core::Action::Buy;
+        qc.order_type = storage::OrderKind::Lmt;
+        qc.quantity = core::Shares::of(71);
+        qc.original_trigger_price = px("122.11");
+        qc.max_buy_limit_price = px("122.11");
+        qc.budget_cap_usd = money("8669.93");
+        qc.status = core::CompStatus::Queued;
+        qc.created_at = eb.ctx->now_iso();
+        eb.ledger->save_compensation_order(qc, eb.ctx->now_iso());
+        broker::BrokerAccountBalance balb;
+        balb.currency = "USD";
+        balb.total_cash = money("26776.44");
+        balb.available_cash = money("21931.13");
+        balb.settlement_verified = true;
+        balb.buy_settlements_prefunded = true;
+        eb.mock->balance = balb;
+        const auto ackb = engine::acknowledge_cash_deficit(*eb.ctx, "轉出生活費", true, "idem-d01-p1-b");
+        CHECK(ackb["ok"].get<bool>());
+        CHECK(eb.ctx->pools().broker_cash_usd == money("21937.67"));
+
+        // (c) Pre-RTH unkeyed settlements() with t0_buy ($1,376.10) + future_buy ($500.00): NEVER double-counts t0_buy!
+        m4a::Env ec(BrokerType::ShioajiLive, ny("2026-12-11", 8, 30), false);
+        ec.mock->live_balance_check = true;
+        ec.set_cash(money("22937.67"));
+        REQUIRE(ec.ledger->record_order_fill(mk_fill("d10c", "2026-12-10T18:30:58Z", 10, "137.50", "1375.00", "1.10")));
+        REQUIRE(ec.ledger->record_order_fill(mk_fill("d11c", "2026-12-11T09:00:00Z", 5, "99.90", "499.50", "0.50")));
+        broker::BrokerAccountBalance balc;
+        balc.currency = "USD";
+        balc.total_cash = money("24813.77");
+        balc.available_cash = money("21000.00");
+        balc.pending_payable = money("1876.10");
+        balc.pending_settlement = money("-1876.10");
+        balc.settlement_verified = true;
+        balc.buy_settlements_prefunded = true;
+        ec.mock->balance = balc;
+        const auto s_c = engine::us_buy_settlement(*ec.ctx, balc);
+        CHECK(s_c.effective_payable == money("1876.10"));
+        CHECK(s_c.unposted_future_buy == money("0.00"));
+        CHECK(engine::build_cash_report(*ec.ctx, ec.ctx->settings(), 0, 0).status == "matched");
+        CHECK(ec.ctx->pools().broker_cash_usd == money("22937.67"));
     }
 }

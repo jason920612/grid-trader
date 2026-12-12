@@ -88,7 +88,7 @@ void SidecarSupervisor::notify_sidecar_exit() {
     }
 }
 
-void SidecarSupervisor::teardown() {
+void SidecarSupervisor::teardown(const std::string& reason) {
     std::unique_ptr<SidecarProcess> proc;
     std::shared_ptr<SidecarRpc> rpc;
     bool emit_exit = false;
@@ -108,6 +108,7 @@ void SidecarSupervisor::teardown() {
     if (emit_exit) {
         FeedJson p = FeedJson::object();
         p["kind"] = "sidecar_exit";
+        if (!reason.empty()) p["reason"] = reason;
         fanout()("evt.session", p);
     }
 }
@@ -138,6 +139,7 @@ void SidecarSupervisor::loop() {
         return;
     }
     int attempt = 0;
+    int ping_misses = 0;
     std::int64_t healthy_since = clock_.now_mono_ms();
     std::deque<std::int64_t> spawns;  // mono ms of every restart spawn inside the rolling window
     for (;;) {
@@ -150,34 +152,57 @@ void SidecarSupervisor::loop() {
             alive = proc_ && proc_->running() && !disconnected_;
         }
         bool healthy = alive && rpc && rpc->connected();
+        std::string down_reason;
+        if (!alive) down_reason = "process_exited";
+        else if (!rpc || !rpc->connected()) down_reason = "rpc_disconnected";
         if (healthy) {
             FeedJson nonce = FeedJson::object();
             nonce["nonce"] = generation();
             auto pong = rpc->call("sys.ping", std::move(nonce), opt_.ping_timeout_ms);
-            healthy = pong.has_value();
+            if (!pong) {
+                ++ping_misses;
+                if (ping_misses < 2) continue;  // tolerate a single transient ping stall before killing live sidecar
+                down_reason = "sys_ping_timeout";
+                healthy = false;
+            } else {
+                ping_misses = 0;
+            }
             // V-P1-3: detect deadlocked order/query lanes even when main read loop still replies to sys.ping.
             if (healthy && pong->is_object() && pong->contains("lanes") && (*pong)["lanes"].is_object()) {
                 const FeedJson& lanes = (*pong)["lanes"];
-                auto lane_stalled = [&](const char* lname, int max_ms) {
-                    if (max_ms <= 0 || !lanes.contains(lname) || !lanes[lname].is_object()) return false;
+                auto lane_stalled = [&](const char* lname, int max_ms) -> std::string {
+                    if (max_ms <= 0 || !lanes.contains(lname) || !lanes[lname].is_object()) return {};
                     const FeedJson& st = lanes[lname];
-                    return st.contains("inflight_age_ms") && st["inflight_age_ms"].is_number_integer() &&
-                           st["inflight_age_ms"].get<std::int64_t>() > max_ms;
+                    if (st.contains("inflight_age_ms") && st["inflight_age_ms"].is_number_integer()) {
+                        const std::int64_t age = st["inflight_age_ms"].get<std::int64_t>();
+                        if (age > max_ms) {
+                            const std::string m = st.value("inflight_method", std::string("unknown"));
+                            return std::string(lname) + "_lane_stalled:" + m + ":" + std::to_string(age) + "ms";
+                        }
+                    }
+                    return {};
                 };
-                if (lane_stalled("order", opt_.order_lane_stall_ms) || lane_stalled("query", opt_.query_lane_stall_ms) ||
-                    lane_stalled("quote", opt_.quote_lane_stall_ms)) {
-                    healthy = false;
+                for (const auto& [lname, max_ms] : {std::pair<const char*, int>{"order", opt_.order_lane_stall_ms},
+                                                    {"query", opt_.query_lane_stall_ms},
+                                                    {"quote", opt_.quote_lane_stall_ms}}) {
+                    if (auto r = lane_stalled(lname, max_ms); !r.empty()) {
+                        down_reason = std::move(r);
+                        healthy = false;
+                        break;
+                    }
                 }
             }
         }
         if (healthy) {
+            ping_misses = 0;
             // P1-4: a sidecar that crashes every few minutes never earns a reset - only a stable window does.
             if (attempt > 0 && clock_.now_mono_ms() - healthy_since >= opt_.stable_reset_ms) attempt = 0;
             const std::lock_guard<std::mutex> lock(mutex_);
             attempt_ = attempt;
             continue;
         }
-        teardown();  // hung or dead: kill the whole tree, then restart with back-off
+        ping_misses = 0;
+        teardown(down_reason);  // hung or dead: kill the whole tree, then restart with back-off
         for (;;) {
             const std::int64_t now = clock_.now_mono_ms();
             while (!spawns.empty() && now - spawns.front() >= opt_.restart_window_ms) spawns.pop_front();

@@ -231,15 +231,21 @@ SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfil
             ev.tw_p = tw_combined_payable(ctx, bal, ev.payable);
         }
         std::optional<Money> us_unposted;
-        if (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash) {
-            ev.us_s = us_sell_settlement(ctx, bal);
-            us_unposted = ev.us_s->unposted_sell_credit;
+        std::optional<PrefundedSettlementInputs> pf;
+        if (bal.buy_settlements_prefunded ||
+            (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash)) {
+            pf = prefunded_settlement_inputs(ctx, bal);
+            ev.us_s = pf->us_sell;
+            us_unposted = pf->unposted_sell;
         }
         const Money local_free = r2(max_money(pools.broker_cash_usd - res.all, Money{}));
         const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s);
-        const LiveBalanceBounds bnd = compute_live_balance_bounds(bal, local_free, local_expected, skimmed, res.all,
-                                                                  res.unconfirmed, ev.gate_buy, ev.gate_sell, ev.tw_p, us_unposted,
-                                                                  bp_headroom);
+        const Money pf_buy = (bal.buy_settlements_prefunded && pf) ? pf->recent_buy_fills : ev.gate_buy;
+        const std::optional<Money> pf_pay =
+            (bal.buy_settlements_prefunded && pf) ? std::optional<Money>(pf->payable) : std::nullopt;
+        const LiveBalanceBounds bnd = compute_live_balance_bounds(
+            bal, local_free, local_expected, skimmed, res.all, res.unconfirmed, pf_buy, ev.gate_sell, ev.tw_p, us_unposted,
+            bp_headroom, res.broker_open, pf_pay);
         ev.adjusted = bnd.cash_diff;
         ev.eff_total = r2(local_expected + ev.adjusted);
         ev.diff = ev.adjusted;
@@ -253,8 +259,9 @@ SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfil
         ev.receivable.is_positive()) {
         const Money cons_unposted = r2(max_money(ev.us_s->future_sell - ev.receivable, Money{}));
         const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s);
-        ev.sync_eff_total = compute_prefunded_balance_net(ev.total, ev.avail, res.all, ev.payable, ev.receivable, cons_unposted,
-                                                          ev.gate_buy, bp_headroom)
+        const PrefundedSettlementInputs cons_pf = prefunded_settlement_inputs(ctx, bal);
+        ev.sync_eff_total = compute_prefunded_balance_net(ev.total, ev.avail, res.broker_open, cons_pf.payable, ev.receivable,
+                                                          cons_unposted, cons_pf.recent_buy_fills, bp_headroom)
                                 .settled_total;
     }
     return ev;
@@ -403,7 +410,8 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     const Money candidate_cash = r2(ev.sync_eff_total - skimmed);
     const Money sync_delta = r2(candidate_cash - pools.broker_cash_usd);
     const Money min_large_jump = Money::from_units(ctx.market() == core::Market::TW ? 1500 : 50);
-    const Money pct_jump = mul_frac_2dp(max_money(local_expected, Money{}), 1, 10);
+    const Money cap_large_jump = Money::from_units(ctx.market() == core::Market::TW ? 15000 : 500);
+    const Money pct_jump = min_money(cap_large_jump, mul_frac_2dp(max_money(local_expected, Money{}), 1, 10));
     const bool large_jump = !new_live && abs_money(sync_delta) >= max_money(min_large_jump, pct_jump);
     if ((s.auto_sync_broker_cash || new_live) && auto_sync_ready && mismatch && open_orders == 0 && needs_review == 0 &&
         !ev.fills_failed && tw_t0_clear && !bal->available_cash.is_negative() && ev.total.is_positive() &&
@@ -623,14 +631,16 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
     if (bal.buy_settlements_prefunded) {
         // D01-P1-01 + P2-01: unified prefunded net calculation matching compute_live_balance_bounds; conservative
         // unposted sell deduction on unkeyed fallback so already-settled T-1 sells are never double-counted.
-        const UsSellSettlement us_s = us_sell_settlement(ctx, bal);
+        const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, bal);
+        const auto& us_s = pf.us_sell;
         if (bal.total_cash) {
-            const auto recent = recent_unsettled_fill_cashflows(ctx, 0, 0);
-            const Money sync_unposted_sell =
-                us_s.unkeyed_fallback ? r2(max_money(us_s.future_sell - receivable, Money{})) : us_s.unposted_sell_credit;
+            const Money sync_unposted_sell = (us_s && us_s->unkeyed_fallback)
+                                                 ? r2(max_money(us_s->future_sell - receivable, Money{}))
+                                                 : pf.unposted_sell.value_or(Money{});
             const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s);
             settled_broker_total =
-                compute_prefunded_balance_net(broker_total, raw_avail, res.all, payable, receivable, sync_unposted_sell, recent.first, bp_headroom)
+                compute_prefunded_balance_net(broker_total, raw_avail, res.broker_open, pf.payable, receivable,
+                                              sync_unposted_sell, pf.recent_buy_fills, bp_headroom)
                     .settled_total;
         } else {
             settled_broker_total = raw_avail;

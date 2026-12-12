@@ -329,4 +329,19 @@ TEST_SUITE("m3.fixes.orders_quotes") {
         CHECK(us.get_quote("TSLA").price == px("414"));
         CHECK(us.quota_stats().snapshot_requests == 2);  // served from the batch
     }
+
+    TEST_CASE("Non-blocking reconnect avoids freezing strand on session.open") {
+        Env e;
+        ShioajiUSBroker us(e.us_deps(), e.creds);
+        REQUIRE(us.connect().connected);
+        const std::string sid = us.session_id();
+        const std::int64_t login1 = us.login_id();
+        e.inject(obj({{"fault", "session_down"}, {"session_id", sid}}));
+        REQUIRE(m3test::wait_for([&] { return !us.is_healthy(); }));
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK_FALSE(us.ensure_connected_nonblocking());
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(elapsed < 2'000);
+        REQUIRE(m3test::wait_for([&] { return us.is_healthy() && us.login_id() > login1; }, 10'000));
+    }
 }

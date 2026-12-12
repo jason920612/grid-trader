@@ -125,6 +125,7 @@ public:
     bool session_connected_for_recovery() override;
     bool check_session_health() override;
     bool ensure_connected() override;
+    bool ensure_connected_nonblocking() override;
     void request_relogin() override;
     [[nodiscard]] std::uint64_t subscription_epoch() const override { return sub_epoch_.load(); }
     [[nodiscard]] bool supports_live_balance_check() const override { return !creds_.simulation; }
@@ -233,6 +234,10 @@ protected:
     bool resync_pending_{false};    // a restart re-open was deferred by the back-off: full sync on reconnect
 
 private:
+    bool try_soft_probe_reconnect();
+    bool ensure_connected_impl(bool nonblocking);
+    void prepare_reopen_locked();
+    void launch_reconnect_worker();
     void refresh_ca_expiry(bool force);
 
     std::mutex connect_mu_;  // P1-17: serializes blocking 60s session.open connect() calls

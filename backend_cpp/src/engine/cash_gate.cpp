@@ -158,88 +158,7 @@ std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std:
     return {r2(buy_net), r2(sell_net)};
 }
 
-UsSellSettlement us_sell_settlement(EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
-    UsSellSettlement out;
-    const Money pend = r2(bal.pending_settlement);
-    const Money receivable = r2(mmax(bal.pending_receivable, mmax(pend, Money{})));
-    if (ctx.profile().paper || ctx.market() != core::Market::US) {
-        out.total_unsettled_sell = receivable;
-        return out;
-    }
-    const std::int64_t now = ctx.now_ms();
-    const core::CivilDate today = core::to_new_york(now).local.date;
-    const std::string today_iso = core::to_iso(today);
-    const auto rows = ctx.db().list_recent_order_fills(core::format_iso_utc(now - 28 * core::kMsPerDay));
-    std::map<std::string, Money> local_by_date;
-    Money t0_sell, future_sell;
-    for (const auto& r : rows) {
-        if (r.action != "SELL") continue;
-        const auto settle = market::us_equity_fill_settlement_date_for_order(r.session_date, r.created_at, 0, 0);
-        if (!settle || *settle < today) continue;
-        const Money net = mmax(r.notional_usd - r.fee_usd, Money{});
-        if (*settle == today) {
-            t0_sell += net;
-            local_by_date[today_iso] += net;
-        } else {
-            future_sell += net;
-            local_by_date[core::to_iso(*settle)] += net;
-        }
-    }
-    std::map<std::string, Money> broker_by_date;
-    bool any_keyed = false;
-    for (const auto& row : bal.settlement_rows) {
-        if (!row.amount.is_positive() || row.date.empty()) continue;
-        broker_by_date[row.date] += row.amount;
-        any_keyed = true;
-    }
-    if (any_keyed) {
-        std::set<std::string> dates;
-        for (const auto& [d, _] : local_by_date) dates.insert(d);
-        for (const auto& [d, _] : broker_by_date) dates.insert(d);
-        Money unposted, total_u;
-        for (const auto& d : dates) {
-            const Money loc = local_by_date.count(d) ? local_by_date[d] : Money{};
-            const Money brk = broker_by_date.count(d) ? broker_by_date[d] : Money{};
-            // V-P1-01: if d == today_iso is absent from keyed broker rows, today's T-1 sell already settled into total_cash!
-            if (d > today_iso) {
-                unposted += mmax(loc - brk, Money{});
-                total_u += mmax(brk, loc);
-            } else {
-                total_u += brk;
-            }
-        }
-        out.unposted_sell_credit = r2(unposted);
-        out.total_unsettled_sell = r2(mmax(total_u, receivable));
-        return out;
-    }
-    // V-P1-01: unkeyed broker receivable absorbs T-1 sells first; any excess offsets today's T+0 future sells.
-    // Never add missing T-1 (today-settling) sells as unposted because they already settled into total_cash!
-    const Money recv_for_future = mmax(receivable - t0_sell, Money{});
-    const Money unposted_future = mmax(future_sell - recv_for_future, Money{});
-    out.unposted_sell_credit = r2(unposted_future);
-    out.total_unsettled_sell = r2(receivable + unposted_future);
-    out.future_sell = r2(future_sell);
-    out.unkeyed_fallback = true;
-    return out;
-}
-
-PrefundedBalanceNet compute_prefunded_balance_net(Money raw_tot, Money raw_avail, Money all_res, Money payable,
-                                                  Money receivable, Money unposted_sell_credit,
-                                                  Money recent_buy_fills, Money bp_earmark_headroom) {
-    PrefundedBalanceNet p;
-    const Money sell_credit = r2(receivable + unposted_sell_credit);
-    // D01-P1-01: buying_power (`raw_avail`) = raw_tot - unapplied_buy - open_res - bp_earmark_headroom + credited_sell;
-    // deduct SinoPac US 0.15% / intraday limit-price earmark headroom before inferring unapplied buys.
-    const Money bp_headroom = r2(mmax(bp_earmark_headroom, Money{}));
-    const Money implied_unapplied = r2(mmax(raw_tot + sell_credit - raw_avail - all_res - bp_headroom, Money{}));
-    p.unapplied_broker_payable = r2(mmin(payable, implied_unapplied));
-    const Money rem_implied = r2(mmax(implied_unapplied - p.unapplied_broker_payable, Money{}));
-    p.local_unposted_buy = r2(mmin(mmax(recent_buy_fills - payable, Money{}), rem_implied));
-    p.effective_payable = r2(p.unapplied_broker_payable + p.local_unposted_buy);
-    p.effective_broker_total = r2(raw_tot + receivable - p.unapplied_broker_payable);
-    p.settled_total = r2(p.effective_broker_total + unposted_sell_credit - p.local_unposted_buy);
-    return p;
-}
+// (US settlement helpers are in us_settlement.cpp.)
 
 bool has_unabsorbed_filled_post_snap(EngineContext& ctx) {
     for (const auto& [oid, meta] : ctx.balance().post_snap) {
@@ -424,7 +343,9 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               Money recent_buy_fills, Money recent_sell_fills,
                                               std::optional<TwCombinedPayable> tw_payable,
                                               std::optional<Money> unposted_sell_override,
-                                              Money bp_earmark_headroom) {
+                                              Money bp_earmark_headroom,
+                                              std::optional<Money> broker_open_res,
+                                              std::optional<Money> prefunded_payable_override) {
     LiveBalanceBounds o;
     const Money raw_avail = b.available_cash;
     o.broker_available = r2(mmax(raw_avail, Money{}));
@@ -461,8 +382,11 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
             // Prefunded accounts (SinoPac US H-account 複委託): use unified PrefundedBalanceNet so simultaneous
             // buy payables + pre-credited sells recover exact unapplied buy deductions without double-deducting.
             if (b.buy_settlements_prefunded) {
+                const Money open_at_broker = broker_open_res ? r2(mmax(*broker_open_res, Money{})) : all_res;
+                const Money eff_pay = prefunded_payable_override ? r2(mmax(*prefunded_payable_override, Money{})) : payable;
                 const PrefundedBalanceNet pn = compute_prefunded_balance_net(
-                    raw_tot, raw_avail, all_res, payable, receivable, unposted_sell_credit, recent_buy_fills, bp_earmark_headroom);
+                    raw_tot, raw_avail, open_at_broker, eff_pay, receivable, unposted_sell_credit, recent_buy_fills,
+                    bp_earmark_headroom);
                 o.effective_broker_total = pn.effective_broker_total;
                 o.effective_payable = pn.effective_payable;
                 const Money unposted_for_avail = r2(mmax(pn.local_unposted_buy - unexplained_hold, Money{}));
@@ -610,22 +534,27 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
         const Money pay = r2(mmax(b.pending_payable, mmax(-r2(b.pending_settlement), Money{})));
         return tw_combined_payable(ctx, b, pay);
     };
-    const auto compute_us_sell = [&](const broker::BrokerAccountBalance& b) -> std::optional<Money> {
-        if (ctx.market() != core::Market::US || prof.paper || prof.simulated_cash) return std::nullopt;
-        return us_sell_settlement(ctx, b).unposted_sell_credit;
+    const auto compute_us_pf = [&](const broker::BrokerAccountBalance& b) -> std::optional<PrefundedSettlementInputs> {
+        if (!b.buy_settlements_prefunded && (ctx.market() != core::Market::US || prof.paper || prof.simulated_cash)) {
+            return std::nullopt;
+        }
+        return prefunded_settlement_inputs(ctx, b);
     };
-    std::optional<Money> us_unposted_sell;
+    std::optional<PrefundedSettlementInputs> us_pf;
     try {
         recent = recent_unsettled_fill_cashflows(ctx);
         tw_p = compute_tw_p(*bal);
-        us_unposted_sell = compute_us_sell(*bal);
+        us_pf = compute_us_pf(*bal);
     } catch (const std::exception&) {
         return unavailable("防違約安全閘門：無法讀取近期成交明細以驗證 " + settle +
                            " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
     }
     const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s, opt.ex);
-    LiveBalanceBounds bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
-                                                        recent.first, recent.second, tw_p, us_unposted_sell, bp_headroom);
+    const Money pf_buy = (bal->buy_settlements_prefunded && us_pf) ? us_pf->recent_buy_fills : recent.first;
+    const std::optional<Money> pf_pay = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->payable) : std::nullopt;
+    LiveBalanceBounds bnd = compute_live_balance_bounds(
+        *bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
+        us_pf ? us_pf->unposted_sell : std::nullopt, bp_headroom, res.broker_open, pf_pay);
     bool deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
     if (!opt.read_only && src == "cached" &&
         (deficit || (bnd.effective_free < eff_required && eff_required <= local_free))) {
@@ -653,14 +582,17 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             if (res.unpriced_buys > 0) return unpriced(res, local_free);
             try {
                 tw_p = compute_tw_p(*bal);
-                us_unposted_sell = compute_us_sell(*bal);
+                us_pf = compute_us_pf(*bal);
             } catch (const std::exception&) {
                 return unavailable("防違約安全閘門：重查後無法讀取近期成交明細以驗證 " + settle +
                                    " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
             }
             const Money fresh_bp = us_prefunded_bp_earmark_headroom(ctx, s, opt.ex);
+            const Money f_buy = (bal->buy_settlements_prefunded && us_pf) ? us_pf->recent_buy_fills : recent.first;
+            const std::optional<Money> f_pay = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->payable) : std::nullopt;
             bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
-                                              recent.first, recent.second, tw_p, us_unposted_sell, fresh_bp);
+                                              f_buy, recent.second, tw_p, us_pf ? us_pf->unposted_sell : std::nullopt,
+                                              fresh_bp, res.broker_open, f_pay);
             deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
         }
     }

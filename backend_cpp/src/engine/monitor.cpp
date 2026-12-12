@@ -107,6 +107,7 @@ AccountCycleReport run_account_cycle(EngineContext& ctx, OrderGateway& gw, const
     const bool due_reconcile = !had_prior_reconcile || (ctx.mono_ms() - *rt.last_reconcile_mono >= recon_every);
     bool order_sync_ok = false;
     stage(r, ctx, "order_sync", [&]() -> std::size_t {
+        if (!ctx.profile().paper && !ctx.broker().session_connected_for_recovery()) return 0;
         const std::int64_t sync_gen = ctx.broker().session_generation();
         bool had_err = false;
         auto evs = sync_broker_orders(ctx, !due_reconcile, due_reconcile && !ctx.profile().paper, &had_err);

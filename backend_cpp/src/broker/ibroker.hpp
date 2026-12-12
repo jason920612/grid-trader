@@ -36,6 +36,8 @@ public:
     }
     virtual bool check_session_health() { return is_healthy(); }
     virtual bool ensure_connected() { return is_healthy(); }
+    // Non-blocking reconnect variant for AccountActor strand monitor: triggers background login without freezing the strand.
+    virtual bool ensure_connected_nonblocking() { return ensure_connected(); }
     // M4 P1-1: the next connect() really logs in again (reload / manual reconnect) instead of reusing a cached,
     // possibly dead, shared login.  No-op for brokers without a session.
     virtual void request_relogin() {}

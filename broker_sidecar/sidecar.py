@@ -1772,7 +1772,8 @@ class ShioajiBroker:
 
     def session_usage(self, params):
         sess = self._session(params)
-        u = self._call(sess.api.usage)
+        t_kw = {"timeout": 8000} if accepts_kwarg(sess.api.usage, "timeout") else {}
+        u = self._call(sess.api.usage, **t_kw)
         return {k: to_wire(getattr(u, k, None)) for k in ("connections", "bytes", "limit_bytes", "remaining_bytes")}
 
     def session_ca_expiry(self, params):
@@ -1781,7 +1782,8 @@ class ShioajiBroker:
             getattr(sess.stock_account, "person_id", None)
         if not person_id:
             raise RpcError(INVALID_PARAMS, "person_id unknown (no stock account); pass person_id")
-        return {"expires_at": to_wire(self._call(sess.api.get_ca_expiretime, person_id))}
+        t_kw = {"timeout": 8000} if accepts_kwarg(sess.api.get_ca_expiretime, "timeout") else {}
+        return {"expires_at": to_wire(self._call(sess.api.get_ca_expiretime, person_id, **t_kw))}
 
     # ---- contract.* ----
     def contract_fetch(self, params):

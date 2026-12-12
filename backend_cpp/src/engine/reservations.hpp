@@ -32,6 +32,7 @@ struct ReservationExclusions {
 struct BuyReservations {
     Money all;             // every reserved BUY (net incl. fees)
     Money unconfirmed;     // not yet visible in the broker's buying power
+    Money broker_open;     // confirmed/post-snap BUY orders currently held at broker (excludes local Queued comps)
     Money open_buy_gross;  // running extra monthly volume (US fee tier)
     // M4-Fix-1 P0-1: an open (or Unknown / NeedsReview) limit-less MKT BUY that could not be priced from its persisted
     // reservation price, its pre-write notional nor a live reference.  The cash gate fails CLOSED while it is set.

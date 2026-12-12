@@ -266,6 +266,16 @@ TEST_SUITE("m4.fix1.broker.p1_1") {
         (void)engine::monitor_broker_health(*o.e.ctx);
         CHECK(o.ops->ensures == 2);
         CHECK_FALSE(o.e.ctx->runtime().last_reconcile_mono.has_value());
+
+        // Offline broker (reconnect_ok = false): periodic due-reconcile cycle skips sync_open_orders silently
+        // without spamming sync_open_orders_failed / monitor_stage_failed errors every poll cycle.
+        o.ops->healthy = false;
+        o.ops->reconnect_ok = false;
+        o.e.ctx->runtime().last_reconcile_mono.reset();
+        const int syncs_before = o.ops->syncs.load();
+        const auto rep_down = engine::run_account_cycle(*o.e.ctx, *o.e.gw, mo);
+        CHECK(rep_down.errors.empty());
+        CHECK(o.ops->syncs.load() == syncs_before);
     }
 
     TEST_CASE("P1-1: no keys and never connected -> nothing to probe; paper is never probed") {

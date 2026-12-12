@@ -287,6 +287,8 @@ add_library(gt_engine STATIC
   src/engine/cash_sync.cpp
   src/engine/cash_sync.hpp
   src/engine/cash_withdrawable.cpp
+  src/engine/us_settlement.cpp
+  src/engine/us_settlement.hpp
   src/engine/classic_grid.cpp
   src/engine/classic_grid.hpp
   src/engine/classic_grid_ai.cpp

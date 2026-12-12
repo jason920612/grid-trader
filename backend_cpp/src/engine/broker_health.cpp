@@ -110,7 +110,7 @@ BrokerHealthReport monitor_broker_health(EngineContext& ctx) {
     if (!unhealthy && !b.check_session_health()) unhealthy = true;
     if (unhealthy || !b.is_healthy()) {
         r.reconnect_attempted = true;
-        r.reconnected = b.ensure_connected();
+        r.reconnected = b.ensure_connected_nonblocking();
         if (r.reconnected) ctx.runtime().last_reconcile_mono.reset();  // re-verify positions & cash right away
     }
     if (auto ev = report_broker_health_transition(ctx)) r.events.push_back(*ev);

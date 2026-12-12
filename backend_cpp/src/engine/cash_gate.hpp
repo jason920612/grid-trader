@@ -17,6 +17,7 @@
 
 #include "engine/engine_context.hpp"
 #include "engine/reservations.hpp"
+#include "engine/us_settlement.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -73,26 +74,7 @@ struct TwCombinedPayable {
     bool t0_debit_unconfirmed{false};  // V-P0-01 + V-P1-01: post-10:00 T=0 debit not yet confirmed -> refuse deficit ack
 };
 
-// V-P1-02: US T+1 sell settlement union separating T-1 sells (settling today) from T+0 sells (settling tomorrow).
-struct UsSellSettlement {
-    Money unposted_sell_credit;
-    Money total_unsettled_sell;
-    Money future_sell;
-    bool unkeyed_fallback{false};
-};
-UsSellSettlement us_sell_settlement(EngineContext& ctx, const broker::BrokerAccountBalance& bal);
-
-// D01-P1-01: unified prefunded US H-account net settlement calculation shared by cash gate, cash sync, and withdrawable.
-struct PrefundedBalanceNet {
-    Money unapplied_broker_payable;
-    Money local_unposted_buy;
-    Money effective_payable;
-    Money effective_broker_total;
-    Money settled_total;
-};
-PrefundedBalanceNet compute_prefunded_balance_net(Money raw_tot, Money raw_avail, Money all_res, Money payable,
-                                                  Money receivable, Money unposted_sell_credit, Money recent_buy_fills,
-                                                  Money bp_earmark_headroom = Money{});
+// US prefunded settlement helpers moved to us_settlement.hpp.
 
 // D01-P1-02: true if any unabsorbed post_snap BUY entry already has filled shares (full or partial) or is missing in DB.
 bool has_unabsorbed_filled_post_snap(EngineContext& ctx);
@@ -118,7 +100,9 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               Money recent_buy_fills, Money recent_sell_fills,
                                               std::optional<TwCombinedPayable> tw_payable = std::nullopt,
                                               std::optional<Money> unposted_sell_override = std::nullopt,
-                                              Money bp_earmark_headroom = Money{});
+                                              Money bp_earmark_headroom = Money{},
+                                              std::optional<Money> broker_open_res = std::nullopt,
+                                              std::optional<Money> prefunded_payable_override = std::nullopt);
 
 // (unsettled BUY net, unsettled SELL net) from order_fills on the exact settlement calendars (paper: 0 / 0).
 std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std::int64_t buy_extra_business_days = 0,

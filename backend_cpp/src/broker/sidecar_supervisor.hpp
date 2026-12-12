@@ -83,7 +83,7 @@ public:
 
 private:
     tl::expected<FeedJson, std::string> spawn_once();
-    void teardown();
+    void teardown(const std::string& reason = {});
     void notify_sidecar_exit();
     void loop();
     bool wait_or_stop(int ms);           // true when stopping

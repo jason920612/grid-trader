@@ -319,8 +319,7 @@ void ShioajiBrokerBase::complete_strand_resync(std::int64_t expected_gen) {
     on_resync_completed();
 }
 
-bool ShioajiBrokerBase::ensure_connected() {
-    if (is_healthy()) return true;
+bool ShioajiBrokerBase::try_soft_probe_reconnect() {
     {
         std::function<void()> trig;
         {
@@ -328,48 +327,38 @@ bool ShioajiBrokerBase::ensure_connected() {
             if (deps_.sidecar->ready() && connected_ && !degraded_ && resync_pending_ && !session_id_.empty() &&
                 !broker_account_id_.empty()) trig = sync_trigger_;
         }
-        if (trig) { try { trig(); } catch (...) {} return false; }  // P1-04: session alive, only waiting for strand sync
+        if (trig) { try { trig(); } catch (...) {} return true; }  // P1-04: session alive, only waiting for strand sync
     }
+    bool soft_probe = false;
     {
-        bool soft_probe = false;
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        soft_probe = deps_.sidecar->ready() && connected_ && degraded_ && sync_errors_ < 3 &&
+                     !manual_relogin_ && !force_next_open_ && !session_id_.empty() && !broker_account_id_.empty();
+    }
+    if (!soft_probe) return false;
+    if (refresh_trades().first) {
+        std::function<void()> trig;
+        std::int64_t gen0 = 0;
+        bool need_resync = false;
         {
             const std::lock_guard<std::recursive_mutex> lock(mutex_);
-            soft_probe = deps_.sidecar->ready() && connected_ && degraded_ && sync_errors_ < 3 &&
-                         !manual_relogin_ && !force_next_open_ && !session_id_.empty() && !broker_account_id_.empty();
+            need_resync = connected_ && resync_pending_;
+            if (need_resync) { gen0 = gen_.load(); trig = sync_trigger_; }
         }
-        if (soft_probe) {
-            if (refresh_trades().first) {
-                std::function<void()> trig;
-                std::int64_t gen0 = 0;
-                bool need_resync = false;
-                {
-                    const std::lock_guard<std::recursive_mutex> lock(mutex_);
-                    need_resync = connected_ && resync_pending_;
-                    if (need_resync) { gen0 = gen_.load(); trig = sync_trigger_; }
-                }
-                if (need_resync) {
-                    if (trig) { try { trig(); } catch (...) {} } else { complete_strand_resync(gen0); }
-                }
-                if (is_healthy()) return true;
-            }
-            const std::lock_guard<std::recursive_mutex> lock(mutex_);
-            if (connected_ && sync_errors_ < 3) return false;
-        }
+        if (need_resync) { if (trig) { try { trig(); } catch (...) {} } else { complete_strand_resync(gen0); } }
+        if (is_healthy()) return true;
     }
-    if (!take_reconnect_slot()) return false;
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return connected_ && sync_errors_ < 3;
+}
+
+void ShioajiBrokerBase::prepare_reopen_locked() {
     bool atomic_reopen = false;
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
-        // V-P1-09: when replacing a prior shared session (login_id_ > 0), keep pool refcount pinned across
-        // session.open(force=true, expect_login_id=login_id_) so a concurrent sibling never sends session.close!
         if (login_id_ > 0 && !session_id_.empty()) {
-            gen_.fetch_add(1);
-            on_disconnected();
-            connected_ = false;
-            degraded_ = false;
-            trades_dirty_ = true;
-            force_next_open_ = true;
-            atomic_reopen = true;
+            gen_.fetch_add(1); on_disconnected();
+            connected_ = false; degraded_ = false; trades_dirty_ = true; force_next_open_ = true; atomic_reopen = true;
         }
     }
     if (!atomic_reopen) {
@@ -377,11 +366,42 @@ bool ShioajiBrokerBase::ensure_connected() {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (login_id_ > 0) force_next_open_ = true;
     }
+}
+
+void ShioajiBrokerBase::launch_reconnect_worker() {
+    std::thread prev;
+    {
+        const std::lock_guard<std::mutex> lock(sync_mu_);
+        if (sync_stopped_ || reconnect_pending_->exchange(true)) return;
+        prev = std::move(reconnect_thread_);
+        reconnect_thread_ = std::thread([this, pending = reconnect_pending_]() {
+            try {
+                (void)connect();
+                bool stopped = false;
+                { const std::lock_guard<std::mutex> lk(sync_mu_); stopped = sync_stopped_; }
+                if (!stopped) finish_reconnect();
+            } catch (...) {}
+            pending->store(false);
+        });
+    }
+    if (prev.joinable()) prev.join();
+}
+
+bool ShioajiBrokerBase::ensure_connected_impl(bool nonblocking) {
+    if (is_healthy()) return true;
+    if (try_soft_probe_reconnect()) return is_healthy();
+    if (!deps_.sidecar->ready() || (nonblocking && reconnect_pending_->load())) return false;
+    if (!take_reconnect_slot()) return false;
+    prepare_reopen_locked();
+    if (nonblocking) { launch_reconnect_worker(); return false; }
     (void)connect();
     finish_reconnect();
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     return connected_ && !degraded_ && !resync_pending_;
 }
+
+bool ShioajiBrokerBase::ensure_connected() { return ensure_connected_impl(false); }
+bool ShioajiBrokerBase::ensure_connected_nonblocking() { return ensure_connected_impl(true); }
 
 void ShioajiBrokerBase::request_relogin() {
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -531,7 +551,8 @@ void ShioajiBrokerBase::on_event(const std::string& method, const FeedJson& para
     // the fresh login down.
     if (ev_login > 0 && ev_login < std::max(login_id_, newest_login_id_) && (kind == "session_down" || kind == "sdk_event")) return;
     if (kind == "session_down" || kind == "sidecar_exit") {
-        degrade(label() + "連線中斷（" + kind + "），已排程自動重連", true);
+        const std::string why = wire_str(field(params, "reason"));
+        degrade(label() + "連線中斷（" + (!why.empty() ? (kind + ": " + why) : kind) + "），已排程自動重連", true);
         return;
     }
     if (kind == "closed") {
@@ -768,24 +789,8 @@ void ShioajiBrokerBase::on_sidecar_restarted() {
     }
     // P1-4: the same back-off as ensure_connected - a crash-looping sidecar never turns into a login storm.
     if (!take_reconnect_slot()) return;
-    // D05-P1-3: NEVER run blocking 60s connect() + 20s finish_reconnect() synchronously on the SidecarSupervisor
-    // watchdog thread (or while holding guard_->m)!  Run on a dedicated joined worker thread instead.
-    std::thread prev;
-    {
-        const std::lock_guard<std::mutex> lock(sync_mu_);
-        if (sync_stopped_ || reconnect_pending_->exchange(true)) return;
-        prev = std::move(reconnect_thread_);
-        reconnect_thread_ = std::thread([this, pending = reconnect_pending_]() {
-            try {
-                (void)connect();
-                bool stopped = false;
-                { const std::lock_guard<std::mutex> lk(sync_mu_); stopped = sync_stopped_; }
-                if (!stopped) finish_reconnect();
-            } catch (...) {}
-            pending->store(false);
-        });
-    }
-    if (prev.joinable()) prev.join();
+    // D05-P1-3: run blocking session.open + finish_reconnect off the SidecarSupervisor / strand thread.
+    launch_reconnect_worker();
 }
 
 }  // namespace gt::broker

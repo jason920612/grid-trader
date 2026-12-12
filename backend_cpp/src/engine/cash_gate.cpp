@@ -225,12 +225,13 @@ UsSellSettlement us_sell_settlement(EngineContext& ctx, const broker::BrokerAcco
 
 PrefundedBalanceNet compute_prefunded_balance_net(Money raw_tot, Money raw_avail, Money all_res, Money payable,
                                                   Money receivable, Money unposted_sell_credit,
-                                                  Money recent_buy_fills) {
+                                                  Money recent_buy_fills, Money bp_earmark_headroom) {
     PrefundedBalanceNet p;
     const Money sell_credit = r2(receivable + unposted_sell_credit);
-    // D01-P1-01: buying_power (`raw_avail`) = raw_tot - unapplied_buy - open_res + credited_sell; recover full
-    // unapplied buy payable even when unsettled sells simultaneously lift raw_avail above or toward raw_tot.
-    const Money implied_unapplied = r2(mmax(raw_tot + sell_credit - raw_avail - all_res, Money{}));
+    // D01-P1-01: buying_power (`raw_avail`) = raw_tot - unapplied_buy - open_res - bp_earmark_headroom + credited_sell;
+    // deduct SinoPac US 0.15% / intraday limit-price earmark headroom before inferring unapplied buys.
+    const Money bp_headroom = r2(mmax(bp_earmark_headroom, Money{}));
+    const Money implied_unapplied = r2(mmax(raw_tot + sell_credit - raw_avail - all_res - bp_headroom, Money{}));
     p.unapplied_broker_payable = r2(mmin(payable, implied_unapplied));
     const Money rem_implied = r2(mmax(implied_unapplied - p.unapplied_broker_payable, Money{}));
     p.local_unposted_buy = r2(mmin(mmax(recent_buy_fills - payable, Money{}), rem_implied));
@@ -422,7 +423,8 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               Money local_expected_total, Money skimmed, Money all_res, Money unconf_res,
                                               Money recent_buy_fills, Money recent_sell_fills,
                                               std::optional<TwCombinedPayable> tw_payable,
-                                              std::optional<Money> unposted_sell_override) {
+                                              std::optional<Money> unposted_sell_override,
+                                              Money bp_earmark_headroom) {
     LiveBalanceBounds o;
     const Money raw_avail = b.available_cash;
     o.broker_available = r2(mmax(raw_avail, Money{}));
@@ -460,7 +462,7 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
             // buy payables + pre-credited sells recover exact unapplied buy deductions without double-deducting.
             if (b.buy_settlements_prefunded) {
                 const PrefundedBalanceNet pn = compute_prefunded_balance_net(
-                    raw_tot, raw_avail, all_res, payable, receivable, unposted_sell_credit, recent_buy_fills);
+                    raw_tot, raw_avail, all_res, payable, receivable, unposted_sell_credit, recent_buy_fills, bp_earmark_headroom);
                 o.effective_broker_total = pn.effective_broker_total;
                 o.effective_payable = pn.effective_payable;
                 const Money unposted_for_avail = r2(mmax(pn.local_unposted_buy - unexplained_hold, Money{}));
@@ -621,8 +623,9 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
         return unavailable("防違約安全閘門：無法讀取近期成交明細以驗證 " + settle +
                            " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
     }
+    const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s, opt.ex);
     LiveBalanceBounds bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
-                                                        recent.first, recent.second, tw_p, us_unposted_sell);
+                                                        recent.first, recent.second, tw_p, us_unposted_sell, bp_headroom);
     bool deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
     if (!opt.read_only && src == "cached" &&
         (deficit || (bnd.effective_free < eff_required && eff_required <= local_free))) {
@@ -655,8 +658,9 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
                 return unavailable("防違約安全閘門：重查後無法讀取近期成交明細以驗證 " + settle +
                                    " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
             }
+            const Money fresh_bp = us_prefunded_bp_earmark_headroom(ctx, s, opt.ex);
             bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
-                                              recent.first, recent.second, tw_p, us_unposted_sell);
+                                              recent.first, recent.second, tw_p, us_unposted_sell, fresh_bp);
             deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
         }
     }

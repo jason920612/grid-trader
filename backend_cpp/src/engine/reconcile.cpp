@@ -4,6 +4,7 @@
 #include "core/text.hpp"
 #include "engine/cash_gate.hpp"
 #include "engine/cash_sync.hpp"
+#include "engine/position_protections.hpp"
 #include "engine/reservations.hpp"
 
 #include <map>
@@ -30,10 +31,12 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
     const auto manual_safe = ctx.db().list_manual_positions_safe();
     const auto etfs_safe = ctx.db().list_custom_etfs_safe();
     const auto comps_safe = ctx.db().list_compensation_orders_safe();
+    const auto prot_corrupt = list_corrupt_position_protections(ctx);
     const auto& open_orders = open_safe.valid;
     const auto& needs_review = review_safe.valid;
     const std::size_t corrupt_total = open_safe.corrupt.size() + review_safe.corrupt.size() + bots_safe.corrupt.size() +
-                                      manual_safe.corrupt.size() + etfs_safe.corrupt.size() + comps_safe.corrupt.size();
+                                      manual_safe.corrupt.size() + etfs_safe.corrupt.size() + comps_safe.corrupt.size() +
+                                      prot_corrupt.size();
     // V-14: NEVER silently drop corrupt ledger rows or report "matched" / run auto_sync_broker_cash on corrupt books!
     if (corrupt_total > 0) {
         const std::string msg = "⚠️ 本機帳本偵測到 " + std::to_string(corrupt_total) + " 筆損毀紀錄，已阻斷自動資金對齊並標記對帳異常，請人工檢查資料庫";
@@ -48,6 +51,7 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
         out["open_orders_count"] = open_orders.size();
         out["needs_review_count"] = needs_review.size();
         out["corrupt_rows_count"] = corrupt_total;
+        if (!prot_corrupt.empty()) out["corrupt_protections_count"] = prot_corrupt.size();
         out["status"] = "mismatch";
         out["mismatches"] = Json::array();
         out["cash"] = cash.json;

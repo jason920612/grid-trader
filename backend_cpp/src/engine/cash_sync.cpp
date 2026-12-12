@@ -211,7 +211,7 @@ struct SettledTotalEval {
     bool fills_failed{false};
 };
 
-SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfile& prof,
+SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfile& prof, const storage::AppSettings& s,
                                          const storage::AccountPools& pools, const BuyReservations& res, Money confirmed_res,
                                          Money skimmed, Money local_expected, const broker::BrokerAccountBalance& bal) {
     SettledTotalEval ev;
@@ -236,8 +236,10 @@ SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfil
             us_unposted = ev.us_s->unposted_sell_credit;
         }
         const Money local_free = r2(max_money(pools.broker_cash_usd - res.all, Money{}));
+        const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s);
         const LiveBalanceBounds bnd = compute_live_balance_bounds(bal, local_free, local_expected, skimmed, res.all,
-                                                                  res.unconfirmed, ev.gate_buy, ev.gate_sell, ev.tw_p, us_unposted);
+                                                                  res.unconfirmed, ev.gate_buy, ev.gate_sell, ev.tw_p, us_unposted,
+                                                                  bp_headroom);
         ev.adjusted = bnd.cash_diff;
         ev.eff_total = r2(local_expected + ev.adjusted);
         ev.diff = ev.adjusted;
@@ -250,8 +252,9 @@ SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfil
     if (!ev.fills_failed && bal.buy_settlements_prefunded && bal.total_cash && ev.us_s && ev.us_s->unkeyed_fallback &&
         ev.receivable.is_positive()) {
         const Money cons_unposted = r2(max_money(ev.us_s->future_sell - ev.receivable, Money{}));
+        const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s);
         ev.sync_eff_total = compute_prefunded_balance_net(ev.total, ev.avail, res.all, ev.payable, ev.receivable, cons_unposted,
-                                                          ev.gate_buy)
+                                                          ev.gate_buy, bp_headroom)
                                 .settled_total;
     }
     return ev;
@@ -289,7 +292,7 @@ bool confirm_large_auto_sync_probe(EngineContext& ctx, const AccountProfile& pro
         if (out_reject_reason) *out_reject_reason = "二次驗證可用餘額為負數（數值異常）";
         return false;
     }
-    const SettledTotalEval ev2 = evaluate_settled_totals(ctx, prof, pools, res, confirmed_res, skimmed, local_expected, *bal2);
+    const SettledTotalEval ev2 = evaluate_settled_totals(ctx, prof, ctx.settings(), pools, res, confirmed_res, skimmed, local_expected, *bal2);
     const bool tw_clear2 = !ev2.tw_p || !ev2.tw_p->t0_debit_unconfirmed;
     if (ev2.fills_failed || !tw_clear2 || !ev2.total.is_positive()) {
         if (out_reject_reason) *out_reject_reason = "二次驗證交割或餘額狀態不完整";
@@ -388,7 +391,7 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     total = r2(bal->total_cash ? *bal->total_cash : avail + confirmed_res);
     rep.json["broker_total_cash_usd"] = money_json(total);
     rep.json["local_reserved_buy_usd"] = money_json(res.all);
-    SettledTotalEval ev = evaluate_settled_totals(ctx, prof, pools, res, confirmed_res, skimmed, local_expected, *bal);
+    SettledTotalEval ev = evaluate_settled_totals(ctx, prof, s, pools, res, confirmed_res, skimmed, local_expected, *bal);
     bool mismatch = abs_money(ev.adjusted) > tol;
     bool auto_synced = false;
     bool fee_rebate_adjusted = false;
@@ -625,8 +628,9 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
             const auto recent = recent_unsettled_fill_cashflows(ctx, 0, 0);
             const Money sync_unposted_sell =
                 us_s.unkeyed_fallback ? r2(max_money(us_s.future_sell - receivable, Money{})) : us_s.unposted_sell_credit;
+            const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s);
             settled_broker_total =
-                compute_prefunded_balance_net(broker_total, raw_avail, res.all, payable, receivable, sync_unposted_sell, recent.first)
+                compute_prefunded_balance_net(broker_total, raw_avail, res.all, payable, receivable, sync_unposted_sell, recent.first, bp_headroom)
                     .settled_total;
         } else {
             settled_broker_total = raw_avail;

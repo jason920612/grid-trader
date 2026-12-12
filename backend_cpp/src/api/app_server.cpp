@@ -291,11 +291,11 @@ void AppServer::start() {
         qcb.invalidate_stream = [this](core::Market market, bool is_live) {
             if (!dashboards_) return;
             if (market == core::Market::US) {
-                dashboards_->invalidate(is_live ? BrokerType::ShioajiLive : BrokerType::ShioajiSim);
-                if (cfg_.eval_mode == core::EvalMode::Event) dashboards_->invalidate(BrokerType::Paper);
+                dashboards_->invalidate_quotes(is_live ? BrokerType::ShioajiLive : BrokerType::ShioajiSim);
+                if (cfg_.eval_mode == core::EvalMode::Event) dashboards_->invalidate_quotes(BrokerType::Paper);
             } else {
-                dashboards_->invalidate(is_live ? BrokerType::ShioajiTwLive : BrokerType::ShioajiTwSim);
-                if (cfg_.eval_mode == core::EvalMode::Event) dashboards_->invalidate(BrokerType::PaperTw);
+                dashboards_->invalidate_quotes(is_live ? BrokerType::ShioajiTwLive : BrokerType::ShioajiTwSim);
+                if (cfg_.eval_mode == core::EvalMode::Event) dashboards_->invalidate_quotes(BrokerType::PaperTw);
             }
         };
         qcb.now_utc_ms = [this]() -> std::int64_t { return clock_ ? clock_->now_utc_ms() : 0; };

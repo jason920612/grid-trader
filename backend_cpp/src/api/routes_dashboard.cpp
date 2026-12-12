@@ -38,13 +38,16 @@ namespace codec = storage::codec;
 
 feeds::MarketDataProvider* md_of(AppContext& ctx, BrokerType a) { return ctx.market_data ? ctx.market_data(a) : nullptr; }
 
-Json render_dashboard(AppContext& ctx, BrokerType a) {
+Json render_dashboard(AppContext& ctx, BrokerType a, std::int64_t timeout_ms = kReadTimeoutMs) {
     feeds::MarketDataProvider* md = md_of(ctx, a);
     storage::DataStore& store = ctx.store;
-    return ctx.read(a, [md, &store, a](engine::EngineContext& e, engine::OrderGateway&) -> Json {
-        const DashboardLive live = collect_dashboard_live(e, md);
-        return dto::dashboard(store, a, e.now_ms(), e.now_iso(), &live);
-    });
+    return ctx.read(
+        a,
+        [md, &store, a](engine::EngineContext& e, engine::OrderGateway&) -> Json {
+            const DashboardLive live = collect_dashboard_live(e, md);
+            return dto::dashboard(store, a, e.now_ms(), e.now_iso(), &live);
+        },
+        timeout_ms);
 }
 
 Json global_live(AppContext& ctx) {
@@ -80,10 +83,19 @@ HttpResponse dashboard(AppContext& ctx, const HttpRequest& req, const RouteParam
         if (auto hit = ctx.dashboards->get(a, version, mono)) body = std::move(*hit);
     }
     if (body.is_null()) {
-        body = render_dashboard(ctx, a);
-        const std::uint64_t post_version = ctx.actor(a).snapshot() ? ctx.actor(a).snapshot()->version : 0;
-        if (ctx.dashboards != nullptr && post_version == version) {
-            ctx.dashboards->put(a, post_version, ctx.clock.now_mono_ms(), body);
+        const bool paper = core::is_paper(a);
+        const auto stale = (!paper && ctx.dashboards != nullptr && version > 0)
+                               ? ctx.dashboards->get_stale(a, version, mono, 120'000)
+                               : std::nullopt;
+        try {
+            body = render_dashboard(ctx, a, stale ? 2'500 : kReadTimeoutMs);
+            const std::uint64_t post_version = ctx.actor(a).snapshot() ? ctx.actor(a).snapshot()->version : 0;
+            if (ctx.dashboards != nullptr && post_version == version) {
+                ctx.dashboards->put(a, post_version, ctx.clock.now_mono_ms(), body);
+            }
+        } catch (const HttpError& err) {
+            if (!stale || err.status() != 503) throw;
+            body = *stale;
         }
     }
     body["global_live_summary"] = global_live(ctx);
@@ -107,9 +119,9 @@ Json watchlist_on_strand(engine::EngineContext& e, storage::DataStore& store) {
     const bool paper = e.profile().paper;
     broker::IBroker& br = e.broker();
     const std::int64_t t0 = e.mono_ms();
-    // P2-1: enforce strand latency budget on BOTH paper and live accounts, and use ONE batched prefetch_quotes()
-    // call on live brokers instead of firing sequential single-symbol snapshots across 120 watchlist rows.
-    const std::int64_t kBrowseBudgetMs = paper ? 2500 : 1200;
+    // P2-1 / off-strand isolation: live/sim GET /api/watchlist warms quotes off-strand in warm_live_watchlist_off_strand()
+    // and strictly reads cached quotes & cached K-bars here so the trading strand never blocks or stalls monitor cycles.
+    const std::int64_t kBrowseBudgetMs = 2500;
     const bool fetch_sparklines = rows.size() <= 24;
     std::map<std::string, storage::CustomEtf> etf_by_id;
     std::vector<std::string> etf_constituent_syms;
@@ -125,32 +137,6 @@ Json watchlist_on_strand(engine::EngineContext& e, storage::DataStore& store) {
             etf_by_id.emplace(id, std::move(*etf));
         }
     }
-    if (!paper) {
-        std::vector<std::string> prefetch_syms;
-        std::set<std::string> seen_prefetch;
-        for (const auto& row : rows) {
-            if (row.value("is_custom_etf", false)) continue;
-            const std::string sym = row.value("symbol", std::string());
-            if (!sym.empty() && seen_prefetch.insert(sym).second) prefetch_syms.push_back(sym);
-            if (prefetch_syms.size() >= 45) break;
-        }
-        for (const auto& sym : etf_constituent_syms) {
-            if (prefetch_syms.size() >= 90) break;
-            if (seen_prefetch.insert(sym).second) prefetch_syms.push_back(sym);
-        }
-        if (!prefetch_syms.empty()) {
-            try {
-                br.prefetch_quotes(prefetch_syms);
-            } catch (const std::exception&) {
-            }
-        }
-    }
-    int live_uncached_browse_calls = 0;
-    constexpr int kMaxLiveUncachedBrowseCalls = 6;
-    int live_uncached_etf_calls = 0;
-    constexpr int kMaxLiveUncachedEtfCalls = 4;
-    int live_sparkline_fetches = 0;
-    constexpr int kMaxLiveSparklineFetches = 2;
     engine::etf::QuoteMap shared_etf_quotes;
     for (const auto& sym : etf_constituent_syms) {
         const bool within_budget = (e.mono_ms() - t0) < kBrowseBudgetMs;
@@ -161,17 +147,8 @@ Json watchlist_on_strand(engine::EngineContext& e, storage::DataStore& store) {
             } else if (const auto cached = br.get_cached_quote_with_age(sym); cached.first) {
                 q = cached.first;
             }
-        } else {
-            const auto cached = br.get_cached_quote_with_age(sym);
-            const bool just_checked = cached.first && cached.first->price.is_positive() &&
-                                      (!cached.first->is_stale || (cached.second && *cached.second < 15'000));
-            if (just_checked) {
-                q = cached.first;
-            } else if (within_budget && live_uncached_etf_calls < kMaxLiveUncachedEtfCalls) {
-                ++live_uncached_etf_calls;
-                q = engine::safe_quote(e, sym);
-            }
-            if (!q && cached.first) q = cached.first;
+        } else if (const auto cached = br.get_cached_quote_with_age(sym); cached.first) {
+            q = cached.first;
         }
         if (q) {
             shared_etf_quotes.emplace(sym, std::move(*q));
@@ -240,25 +217,9 @@ Json watchlist_on_strand(engine::EngineContext& e, storage::DataStore& store) {
             if (cached.first && engine::quote_usable_for_valuation(e, *cached.first)) {
                 val = cached.first;
                 val_stale = cached.first->is_stale || (cached.second && *cached.second > 900'000);
-            }
-            const bool just_checked = cached.first && cached.second && *cached.second < 15'000;
-            if ((!val || (val_stale && !just_checked)) && within_budget && live_uncached_browse_calls < kMaxLiveUncachedBrowseCalls) {
-                ++live_uncached_browse_calls;
-                try {
-                    q = br.get_browse_quote(sym);
-                    has_browse_q = true;
-                } catch (const std::exception&) {
-                    has_browse_q = false;
-                }
-            }
-            if (has_browse_q && engine::quote_usable_for_valuation(e, q) &&
-                (!val || (!q.is_stale && (val_stale || (q.source != feeds::QuoteSource::TwseMis && q.ts_utc_ms > val->ts_utc_ms))))) {
-                val = q;
-                val_stale = q.is_stale;
-            }
-            if (has_browse_q && q.source == feeds::QuoteSource::TwseMis && !q.is_stale && (!val || val_stale)) {
-                val = q;
-                val_stale = false;
+            } else if (cached.first && cached.first->price.is_positive()) {
+                q = *cached.first;
+                has_browse_q = true;
             }
             if (!val && !has_browse_q) continue;
         }
@@ -268,12 +229,9 @@ Json watchlist_on_strand(engine::EngineContext& e, storage::DataStore& store) {
         if (fetch_sparklines) {
             feeds::KbarsResult k;
             if (!paper && e.market_data() != nullptr) {
-                // Daily sparklines stay valid for 24h in cache; never stall live strands every 10m on Yahoo fetches.
+                // Daily sparklines stay valid for 24h in cache; never stall live strands on network fetches.
                 k = e.market_data()->get_cached_kbars_no_network(sym, 30);
-            }
-            if (k.bars.empty() && (e.mono_ms() - t0) < kBrowseBudgetMs &&
-                (paper || live_sparkline_fetches < kMaxLiveSparklineFetches)) {
-                if (!paper) ++live_sparkline_fetches;
+            } else if (paper && (e.mono_ms() - t0) < kBrowseBudgetMs) {
                 try {
                     k = br.get_kbars_with_source(sym, 30, paper, true, {});
                 } catch (const std::exception&) {
@@ -331,7 +289,32 @@ void sync_market_watchlist_side_effects(AppContext& ctx, core::Market market) {
 HttpResponse watchlist(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
     const BrokerType a = ctx.account_of(req);
     storage::DataStore& store = ctx.store;
-    return ok_json(ctx.read(a, [&store](engine::EngineContext& e, engine::OrderGateway&) { return watchlist_on_strand(e, store); }));
+    const bool paper = core::is_paper(a);
+    const std::int64_t now = ctx.clock.now_mono_ms();
+    if (!paper && ctx.dashboards != nullptr) {
+        if (auto hit = ctx.dashboards->get_watchlist(a, now, 2'000)) return ok_json(*hit);
+    }
+    std::shared_ptr<broker::IBroker> br = !paper && ctx.existing_broker ? ctx.existing_broker(a) : nullptr;
+    feeds::MarketDataProvider* md = md_of(ctx, a);
+    if (!paper && br != nullptr && (ctx.dashboards == nullptr || ctx.dashboards->try_claim_watchlist_warm(a, now, 2'000))) {
+        warm_live_watchlist_off_strand(store, a, br.get(), md, ctx.clock);
+    }
+    const std::int64_t strand_timeout = paper ? kReadTimeoutMs : 2'500;
+    try {
+        Json body = ctx.read(
+            a, [&store](engine::EngineContext& e, engine::OrderGateway&) { return watchlist_on_strand(e, store); },
+            strand_timeout);
+        if (!paper && ctx.dashboards != nullptr) ctx.dashboards->put_watchlist(a, ctx.clock.now_mono_ms(), body);
+        return ok_json(body);
+    } catch (const HttpError& err) {
+        if (paper || err.status() != 503) throw;
+        if (ctx.dashboards != nullptr) {
+            if (auto stale = ctx.dashboards->get_watchlist(a, ctx.clock.now_mono_ms(), 120'000, true)) {
+                return ok_json(*stale);
+            }
+        }
+        return ok_json(watchlist_cached_fallback(store, a, br.get(), md));
+    }
 }
 
 HttpResponse add_watchlist_symbol(AppContext& ctx, const HttpRequest& req, const RouteParams&) {

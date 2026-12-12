@@ -6,13 +6,18 @@
 #include "m4a_support.hpp"
 #include "m4c_api_support.hpp"
 
+#include "api/dashboard_live.hpp"
 #include "api/screener_service.hpp"
 #include "broker/shioaji_common.hpp"
+#include "engine/position_protections.hpp"
+#include "engine/reconcile.hpp"
 #include "market/feeds/screener_catalog.hpp"
 #include "market/feeds/screener_fetcher.hpp"
 #include "storage/screener_store.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <future>
 
 using namespace gt;
 using engine::Json;
@@ -431,4 +436,235 @@ TEST_CASE("phase2 P2-5: ScreenerService enforces cooldown even after failed refr
     const auto r3 = svc.trigger_refresh(core::Market::TW);
     CHECK_FALSE(r3.started);
     svc.stop();
+}
+
+TEST_CASE("watchlist live fallback: GET /api/watchlist returns 200 without 503 when live strand is busy") {
+    m4capi::Rig rig;
+    // Warm up live actor first, then pin its single-threaded strand (simulating a long monitor balance/settlement probe).
+    REQUIRE(rig.call("GET", "/api/watchlist", {}, "shioaji_live").status == 200);
+
+    std::promise<void> entered_p;
+    auto entered_f = entered_p.get_future();
+    std::promise<void> release_p;
+    auto release_f = release_p.get_future().share();
+    rig.srv->manager().actor(core::BrokerType::ShioajiLive).post_async([&](engine::EngineContext&, engine::OrderGateway&) {
+        entered_p.set_value();
+        (void)release_f.wait_for(std::chrono::seconds(6));
+    });
+    REQUIRE(entered_f.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+
+    // 1) Cache hit while strand busy -> returns 200 immediately
+    const auto cached_hit = rig.call("GET", "/api/watchlist", {}, "shioaji_live");
+    CHECK(cached_hit.status == 200);
+    CHECK(cached_hit.json.is_array());
+    CHECK(cached_hit.json.size() >= 9U);
+
+    // 2) Cold cache miss while strand is STILL blocked -> falls back to off-strand cached rows (never 503!)
+    rig.srv->context().dashboards->invalidate(core::BrokerType::ShioajiLive);
+    const auto cold_fallback = rig.call("GET", "/api/watchlist", {}, "shioaji_live");
+    CHECK(cold_fallback.status == 200);
+    CHECK(cold_fallback.json.is_array());
+    CHECK(cold_fallback.json.size() >= 9U);
+
+    release_p.set_value();
+    // Drain strand cleanly before Rig destructor
+    std::promise<void> drained_p;
+    auto drained_f = drained_p.get_future();
+    rig.srv->manager().actor(core::BrokerType::ShioajiLive).post_async(
+        [&](engine::EngineContext&, engine::OrderGateway&) { drained_p.set_value(); });
+    CHECK(drained_f.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+}
+
+TEST_CASE("quote-tick invalidation preserves busy-strand /api/dashboard & /api/watchlist and lock-free /api/position-protections") {
+    m4capi::Rig rig;
+    // Seed a manual TP protection plan on paper and verify lock-free snapshot update even while strand is later blocked.
+    const auto buy = rig.post("/api/spot/order",
+                              Json{{"symbol", "TSLA"}, {"action", "BUY"}, {"order_type", "MKT"}, {"quantity", 10}, {"tif", "DAY"}},
+                              "paper", m4capi::idem("wl-pprot-buy-1"));
+    REQUIRE(buy.status == 200);
+    const Json rule{{"kind", "take_profit"},
+                    {"trigger_price", 500.0},
+                    {"qty_mode", "percent"},
+                    {"qty_pct", 100.0},
+                    {"exec_type", "market"}};
+    const auto put = rig.call("PUT", "/api/position-protections/TSLA",
+                              Json{{"rules", Json::array({rule})}}.dump(), "paper");
+    REQUIRE(put.status == 200);
+
+    // Pin paper strand for 2.5s and verify GET /api/position-protections reads AccountSnapshot immediately (< 800 ms).
+    std::promise<void> p_entered;
+    auto p_entered_f = p_entered.get_future();
+    std::promise<void> p_release;
+    auto p_release_f = p_release.get_future().share();
+    rig.srv->manager().actor(core::BrokerType::Paper).post_async([&](engine::EngineContext&, engine::OrderGateway&) {
+        p_entered.set_value();
+        (void)p_release_f.wait_for(std::chrono::milliseconds(2500));
+    });
+    REQUIRE(p_entered_f.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const auto t_p0 = std::chrono::steady_clock::now();
+    const auto p_list = rig.call("GET", "/api/position-protections", {}, "paper");
+    const auto p_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_p0).count();
+    CHECK(p_list.status == 200);
+    REQUIRE(p_list.json.is_array());
+    REQUIRE(p_list.json.size() == 1U);
+    CHECK(p_list.json[0]["symbol"] == "TSLA");
+    CHECK(p_ms < 800);
+    p_release.set_value();
+
+    // Warm live /api/dashboard and /api/watchlist, then simulate streaming quote invalidation (invalidate_quotes).
+    REQUIRE(rig.call("GET", "/api/dashboard", {}, "shioaji_live").status == 200);
+    REQUIRE(rig.call("GET", "/api/watchlist", {}, "shioaji_live").status == 200);
+    auto* caches = rig.srv->context().dashboards;
+    REQUIRE(caches != nullptr);
+    const auto live_snap = rig.srv->manager().actor(core::BrokerType::ShioajiLive).snapshot();
+    REQUIRE(live_snap != nullptr);
+    const std::int64_t mono_now = rig.srv->context().clock.now_mono_ms();
+    caches->invalidate_quotes(core::BrokerType::ShioajiLive);
+    CHECK_FALSE(caches->get(core::BrokerType::ShioajiLive, live_snap->version, mono_now).has_value());
+    CHECK_FALSE(caches->get_watchlist(core::BrokerType::ShioajiLive, mono_now, 2'000, false).has_value());
+    CHECK(caches->get_stale(core::BrokerType::ShioajiLive, live_snap->version, mono_now, 120'000).has_value());
+    CHECK(caches->get_watchlist(core::BrokerType::ShioajiLive, mono_now, 120'000, true).has_value());
+
+    // Block shioaji_live strand for 6.5s (> 2500ms x 2) so both /api/dashboard and /api/watchlist hit busy-strand fallback!
+    std::promise<void> l_entered;
+    auto l_entered_f = l_entered.get_future();
+    std::promise<void> l_release;
+    auto l_release_f = l_release.get_future().share();
+    rig.srv->manager().actor(core::BrokerType::ShioajiLive).post_async([&](engine::EngineContext&, engine::OrderGateway&) {
+        l_entered.set_value();
+        (void)l_release_f.wait_for(std::chrono::milliseconds(6500));
+    });
+    REQUIRE(l_entered_f.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+
+    const auto t_prot0 = std::chrono::steady_clock::now();
+    const auto live_prot = rig.call("GET", "/api/position-protections", {}, "shioaji_live");
+    const auto prot_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_prot0).count();
+    CHECK(live_prot.status == 200);
+    CHECK(live_prot.json.is_array());
+    CHECK(prot_ms < 800);
+
+    const auto live_dash = rig.call("GET", "/api/dashboard", {}, "shioaji_live");
+    CHECK(live_dash.status == 200);
+    CHECK(live_dash.json.contains("pools"));
+    CHECK(live_dash.json.contains("summary"));
+
+    const auto live_wl = rig.call("GET", "/api/watchlist", {}, "shioaji_live");
+    CHECK(live_wl.status == 200);
+    CHECK(live_wl.json.is_array());
+    CHECK(live_wl.json.size() >= 9U);
+
+    l_release.set_value();
+    std::promise<void> drained_p;
+    auto drained_f = drained_p.get_future();
+    rig.srv->manager().actor(core::BrokerType::ShioajiLive).post_async(
+        [&](engine::EngineContext&, engine::OrderGateway&) { drained_p.set_value(); });
+    CHECK(drained_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+}
+
+TEST_CASE("D06 P1-1: AccountSnapshot advances and /api/position-protections + /api/dashboard stay healthy under corrupt order row") {
+    m4capi::Rig rig;
+    const auto buy = rig.post("/api/spot/order",
+                              Json{{"symbol", "TSLA"}, {"action", "BUY"}, {"order_type", "MKT"}, {"quantity", 10}, {"tif", "DAY"}},
+                              "paper", m4capi::idem("p11-snap-buy"));
+    REQUIRE(buy.status == 200);
+    const Json r1{{"kind", "take_profit"}, {"trigger_price", 500.0}, {"qty_mode", "percent"}, {"qty_pct", 100.0}, {"exec_type", "market"}};
+    REQUIRE(rig.call("PUT", "/api/position-protections/TSLA", Json{{"rules", Json::array({r1})}}.dump(), "paper").status == 200);
+    const auto snap_before = rig.srv->manager().actor(core::BrokerType::Paper).snapshot();
+    REQUIRE(snap_before != nullptr);
+    const std::uint64_t ver_before = snap_before->version;
+
+    // Inject a corrupt open_order row so buy_reservations() throws CodecError inside snapshot/dashboard.
+    auto& ledger = rig.srv->context().store.ledger(core::BrokerType::Paper);
+    ledger.db().exec(
+        "INSERT INTO orders(id, broker_order_id, bot_id, comp_id, symbol, status, notional_usd, data, created_at) "
+        "VALUES ('ord-corrupt-p11', '', NULL, NULL, 'TSLA', 'submitted', 100.0, '{broken_json', '2026-12-12T00:00:00Z')");
+
+    // Updating protections MUST advance snapshot version and reflect the new 520.0 trigger instead of freezing at 500.0.
+    const Json r2{{"kind", "take_profit"}, {"trigger_price", 520.0}, {"qty_mode", "percent"}, {"qty_pct", 100.0}, {"exec_type", "market"}};
+    const auto put2 = rig.call("PUT", "/api/position-protections/TSLA", Json{{"rules", Json::array({r2})}}.dump(), "paper");
+    REQUIRE(put2.status == 200);
+    const auto snap_after = rig.srv->manager().actor(core::BrokerType::Paper).snapshot();
+    REQUIRE(snap_after != nullptr);
+    CHECK(snap_after->version > ver_before);
+    CHECK(snap_after->snapshot_degraded);
+
+    const auto list = rig.call("GET", "/api/position-protections", {}, "paper");
+    REQUIRE(list.status == 200);
+    REQUIRE(list.json.size() == 1U);
+    CHECK(list.json[0]["rules"][0]["trigger_price"].get<double>() == doctest::Approx(520.0));
+    CHECK(list.header("x-gridtrader-snapshot-degraded") == "1");
+
+    // Dashboard must NOT 500 and must fail-closed local_free_cash_usd == 0 on corrupt reservation rows.
+    const auto dash = rig.call("GET", "/api/dashboard", {}, "paper");
+    REQUIRE(dash.status == 200);
+    CHECK(dash.json["anti_default_guard"]["local_free_cash_usd"].get<double>() == doctest::Approx(0.0));
+    CHECK(dash.json["anti_default_guard"]["effective_free_cash_usd"].get<double>() == doctest::Approx(0.0));
+    CHECK(dash.json["anti_default_guard"]["cash_block_active"] == true);
+
+    // Health endpoint must reveal degraded snapshot instead of reporting healthy.
+    const auto health = rig.call("GET", "/api/health", {}, "paper");
+    REQUIRE(health.status == 200);
+    CHECK(health.json["status"] == "degraded");
+    CHECK(health.json.contains("snapshot_degraded_accounts"));
+}
+
+TEST_CASE("D06 P1-2: corrupt pos_prot row is surfaced by reconcile/health and cleanly deleted with orphan comp cleanup") {
+    m4capi::Rig rig;
+    auto& ledger = rig.srv->context().store.ledger(core::BrokerType::Paper);
+    storage::ManualPosition mp;
+    mp.symbol = "NVDA";
+    mp.shares = core::Shares::of(10);
+    mp.avg_cost = core::Px::from_units(100);
+    mp.total_cost_basis = core::Money::from_units(1000);
+    ledger.save_manual_position(mp, "2026-12-12T00:00:00Z");
+
+    storage::QueuedCompensationOrder orphan;
+    orphan.id = "comp-pprot-rdead-0";
+    orphan.symbol = "NVDA";
+    orphan.action = core::Action::Sell;
+    orphan.quantity = core::Shares::of(5);
+    orphan.original_trigger_price = core::Px::from_units(95);
+    orphan.status = core::CompStatus::Queued;
+    orphan.created_at = "2026-12-12T00:00:00Z";
+    ledger.save_compensation_order(orphan, "2026-12-12T00:00:00Z");
+    ledger.set_kv("pos_prot:NVDA", "{corrupt_protection_json", "2026-12-12T00:00:00Z");
+
+    // Reconcile on strand must detect the corrupt protection plan in corrupt_rows_count & corrupt_protections_count.
+    const Json rec = rig.srv->manager().actor(core::BrokerType::Paper).post_sync(
+        [](engine::EngineContext& ctx, engine::OrderGateway&) {
+            ctx.touch();
+            return engine::reconcile_positions(ctx);
+        });
+    CHECK(rec["status"] == "mismatch");
+    CHECK(rec["corrupt_rows_count"].get<std::size_t>() >= 1U);
+    CHECK(rec["corrupt_protections_count"].get<std::size_t>() == 1U);
+
+    const auto list_before = rig.call("GET", "/api/position-protections", {}, "paper");
+    REQUIRE(list_before.status == 200);
+    CHECK(list_before.header("x-gridtrader-snapshot-degraded") == "1");
+    CHECK(list_before.header("x-gridtrader-corrupt-protections").find("NVDA") != std::string::npos);
+
+    const auto health_before = rig.call("GET", "/api/health", {}, "paper");
+    REQUIRE(health_before.status == 200);
+    CHECK(health_before.json["status"] == "degraded");
+    CHECK(health_before.json.contains("corrupt_protection_accounts"));
+
+    // PUT refuses auto-overwrite while corrupt; DELETE cleans KV + orphan comp-pprot-* so re-PUT succeeds!
+    const Json sl_rule{{"kind", "stop_loss"}, {"trigger_price", 90.0}, {"qty_mode", "percent"}, {"qty_pct", 100.0}, {"exec_type", "market"}};
+    CHECK(rig.call("PUT", "/api/position-protections/NVDA", Json{{"rules", Json::array({sl_rule})}}.dump(), "paper").status == 400);
+
+    const auto del = rig.call("DELETE", "/api/position-protections/NVDA", {}, "paper");
+    REQUIRE(del.status == 200);
+    CHECK(del.json.value("removed_corrupt", false) == true);
+    CHECK_FALSE(ledger.get_kv("pos_prot:NVDA").has_value());
+    const auto comp_after = ledger.get_compensation_order("comp-pprot-rdead-0");
+    REQUIRE(comp_after.has_value());
+    CHECK(comp_after->status == core::CompStatus::CancelledUser);
+
+    const auto put_ok = rig.call("PUT", "/api/position-protections/NVDA", Json{{"rules", Json::array({sl_rule})}}.dump(), "paper");
+    REQUIRE(put_ok.status == 200);
+    const auto snap_clean = rig.srv->manager().actor(core::BrokerType::Paper).snapshot();
+    REQUIRE(snap_clean != nullptr);
+    CHECK_FALSE(snap_clean->snapshot_degraded);
+    CHECK(snap_clean->corrupt_protection_plans.empty());
 }

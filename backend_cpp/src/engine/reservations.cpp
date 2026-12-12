@@ -476,4 +476,80 @@ Shares t1_cap(EngineContext& ctx, Shares local_free, const std::string& symbol_i
     return max_shares(cap ? min_shares(local_free, *cap) : local_free, Shares{});
 }
 
+Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSettings& s,
+                                       const ReservationExclusions& ex) {
+    if (ctx.market() != core::Market::US || ctx.profile().paper || ctx.profile().simulated_cash) return Money{};
+    constexpr core::Ratio kUsStatutoryBpRatePct = core::Ratio::from_raw(15'000'000);  // SinoPac US 0.15% standard
+    storage::AppSettings s_bp = s;
+    if (s_bp.fee_rate_pct < kUsStatutoryBpRatePct) s_bp.fee_rate_pct = kUsStatutoryBpRatePct;
+
+    std::set<std::string> post_snap_ids;
+    for (const auto& [oid, meta] : ctx.balance().post_snap) {
+        if (!meta.closed_pending_drop) post_snap_ids.insert(oid);
+    }
+    const Money monthly = ctx.monthly_volume();
+    Money running;
+    Money headroom;
+    for (const auto& o : ctx.db().list_reserved_orders()) {
+        if (!ex.order_id.empty() && (o.id == ex.order_id || o.broker_order_id == ex.order_id)) continue;
+        if (o.action != core::Action::Buy) continue;
+        const bool at_broker =
+            in(o.status, {OrderStatus::Submitted, OrderStatus::PartiallyFilled, OrderStatus::CancelPending}) ||
+            (o.status == OrderStatus::PendingSubmit && post_snap_ids.count(o.id) != 0);
+        if (!at_broker) continue;
+        const Shares rem = remaining(o);
+        if (!rem.is_positive()) continue;
+        const std::optional<Px> unit = buy_reserve_unit_price(ctx, o);
+        if (!unit) continue;
+        FeeArgs fa;
+        fa.monthly_base = monthly;
+        fa.extra_monthly_volume = running;
+        const FeeQuote local_q = ctx.calc_fees(core::Action::Buy, rem, *unit, o.symbol, fa, &s);
+        const FeeQuote bp_q = ctx.calc_fees(core::Action::Buy, rem, *unit, o.symbol, fa, &s_bp);
+        running += local_q.gross;
+        headroom = r2(headroom + max_money(r2(bp_q.net_settlement - local_q.net_settlement), Money{}));
+    }
+
+    const core::CivilDate today_ny = core::to_new_york(ctx.now_ms()).local.date;
+    const std::string today_ny_iso = core::to_iso(today_ny);
+    struct FillAgg {
+        Shares qty;
+        Money notional;
+        Money fee;
+    };
+    std::map<std::string, FillAgg> today_buys;
+    for (const auto& f : ctx.db().list_recent_order_fills(core::format_iso_utc(ctx.now_ms() - 2 * core::kMsPerDay))) {
+        if (f.action != "BUY") continue;
+        if (!ex.order_id.empty() && f.order_id == ex.order_id) continue;
+        bool is_today = false;
+        if (const auto ts_ms = core::parse_iso8601_utc_ms(f.created_at, core::NaiveTz::Utc)) {
+            is_today = core::to_new_york(*ts_ms).local.date == today_ny;
+        } else if (f.session_date.size() >= 10) {
+            is_today = f.session_date.substr(0, 10) == today_ny_iso;
+        }
+        if (!is_today) continue;
+        FillAgg& a = today_buys[f.order_id];
+        a.qty = a.qty + f.delta_qty;
+        a.notional = r2(a.notional + f.notional_usd);
+        a.fee = r2(a.fee + f.fee_usd);
+    }
+    for (const auto& [oid, a] : today_buys) {
+        if (!a.qty.is_positive()) continue;
+        const auto ord = ctx.db().get_order_by_id(oid);
+        if (!ord || ord->action != core::Action::Buy) continue;
+        if (!ex.order_id.empty() && (ord->id == ex.order_id || ord->broker_order_id == ex.order_id)) continue;
+        Px res_px = ord->limit_price;
+        if (!res_px.is_positive() && ord->notional_usd.is_positive() && ord->quantity.is_positive()) {
+            res_px = Px::from_raw(core::div_round_or_throw(ord->notional_usd.raw(), ord->quantity.count(), core::Round::Ceil));
+        }
+        if (!res_px.is_positive()) continue;
+        FeeArgs fa_f;
+        fa_f.exclude_order_id = ord->id;
+        const FeeQuote bp_q = ctx.calc_fees(core::Action::Buy, a.qty, res_px, ord->symbol, fa_f, &s_bp);
+        const Money booked = r2(a.notional + a.fee);
+        headroom = r2(headroom + max_money(r2(bp_q.net_settlement - booked), Money{}));
+    }
+    return headroom;
+}
+
 }  // namespace gt::engine

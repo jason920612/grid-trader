@@ -136,6 +136,25 @@ HttpResponse health(AppContext& ctx, const HttpRequest&, const RouteParams&) {
         lb[std::string(core::to_string(a))] = std::move(row);
     }
     h["live_brokers"] = std::move(lb);
+    Json deg_accts = Json::array();
+    Json corrupt_prot_accts = Json::array();
+    for (const auto a : ctx.manager.accounts()) {
+        const auto snap = ctx.actor(a).snapshot();
+        if (!snap) continue;
+        if (snap->snapshot_degraded) deg_accts.push_back(std::string(core::to_string(a)));
+        if (!snap->corrupt_protection_plans.empty()) {
+            corrupt_prot_accts.push_back(Json{{"account", std::string(core::to_string(a))},
+                                              {"count", snap->corrupt_protection_plans.size()}});
+        }
+    }
+    if (!deg_accts.empty()) {
+        h["snapshot_degraded_accounts"] = std::move(deg_accts);
+        healthy = false;
+    }
+    if (!corrupt_prot_accts.empty()) {
+        h["corrupt_protection_accounts"] = std::move(corrupt_prot_accts);
+        healthy = false;
+    }
     const bool secrets_decrypt_failed = !ctx.store.secrets().verify_integrity();
     h["secrets_decrypt_failed"] = secrets_decrypt_failed;
     if (secrets_decrypt_failed) healthy = false;

@@ -19,13 +19,40 @@ bool truthy_query(const HttpRequest& req, std::string_view key) {
 
 HttpResponse list_protections(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
     const BrokerType a = ctx.account_of(req);
-    return ok_json(ctx.read(a, [](engine::EngineContext& e, engine::OrderGateway&) -> Json {
+    const auto attach_alerts = [](HttpResponse& r, bool degraded, const std::string& syms) {
+        if (degraded) r.set("X-GridTrader-Snapshot-Degraded", "1");
+        if (!syms.empty()) r.set("X-GridTrader-Corrupt-Protections", syms);
+    };
+    if (const auto snap = ctx.actor(a).snapshot(); snap != nullptr && snap->version > 0) {
+        Json arr = Json::array();
+        for (const auto& plan : snap->position_protections) {
+            arr.push_back(engine::encode_protection_plan(plan));
+        }
+        std::string syms;
+        for (const auto& c : snap->corrupt_protection_plans) {
+            const std::string s = c.label.empty() ? c.id : c.label;
+            if (!s.empty()) syms += (syms.empty() ? "" : ",") + s;
+        }
+        HttpResponse r = ok_json(arr);
+        attach_alerts(r, snap->snapshot_degraded, syms);
+        return r;
+    }
+    const Json res = ctx.read(a, [](engine::EngineContext& e, engine::OrderGateway&) -> Json {
         Json arr = Json::array();
         for (const auto& plan : engine::list_position_protections(e)) {
             arr.push_back(engine::encode_protection_plan(plan));
         }
-        return arr;
-    }));
+        std::string syms;
+        for (const auto& c : engine::list_corrupt_position_protections(e)) {
+            const std::string s = c.label.empty() ? c.id : c.label;
+            if (!s.empty()) syms += (syms.empty() ? "" : ",") + s;
+        }
+        return Json{{"items", std::move(arr)}, {"corrupt", std::move(syms)}};
+    });
+    HttpResponse r = ok_json(res["items"]);
+    const std::string syms = res.value("corrupt", std::string());
+    attach_alerts(r, !syms.empty(), syms);
+    return r;
 }
 
 HttpResponse put_protection(AppContext& ctx, const HttpRequest& req, const RouteParams& params) {

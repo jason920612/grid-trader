@@ -54,6 +54,7 @@ struct DashboardView {
     std::int64_t queued_intents{0};
     bool kill_switch{false};
     bool valuation_uses_cost_fallback{false};
+    bool reservation_degraded{false};
     std::vector<PositionView> holdings;
     std::vector<std::string> notices;  // market-semantic summary lines (Phase 20)
     [[nodiscard]] Json to_json() const;

@@ -751,49 +751,4 @@ PositionProtectionPlan save_position_protection_plan(EngineContext& ctx, const s
     return plan;
 }
 
-Json delete_position_protection_plan(EngineContext& ctx, const std::string& symbol, bool clear_history) {
-    const std::string sym = validate_symbol_for_market(ctx.market(), symbol);
-    (void)reconcile_position_protections(ctx, sym);
-    const auto existing = get_position_protection(ctx, sym);
-    if (!existing) {
-        Json out = Json::object();
-        out["ok"] = true;
-        out["symbol"] = sym;
-        out["removed_active"] = 0;
-        return out;
-    }
-    PositionProtectionPlan next = *existing;
-    next.rules.clear();
-    next.updated_at = ctx.now_iso();
-    std::int64_t removed = 0;
-    std::int64_t kept_inflight = 0;
-    for (const auto& r : existing->rules) {
-        if (r.status == ProtectionStatus::Active) {
-            ++removed;
-            continue;
-        }
-        if (r.status == ProtectionStatus::Triggered) {
-            ++kept_inflight;
-            next.rules.push_back(r);
-            continue;
-        }
-        if (!clear_history) next.rules.push_back(r);
-    }
-    // Audit R2 P2-1 + V-P1-11: cancel any open comp-pprot-* rows not owned by kept Triggered rules.
-    pprot_detail::cancel_unowned_comps(ctx, sym, next.rules);
-    ctx.db().atomic([&] { persist_plan(ctx, next); });
-    clear_corp_action_exit_freeze(ctx, prot_exit_freeze_key(sym));  // V-P1-08: lift manual protection freeze on delete
-    ctx.touch();
-    Json ev = encode_protection_plan(next);
-    ev["action"] = "delete";
-    ctx.emit(make_event("position_protections_updated", std::move(ev)));
-    Json out = Json::object();
-    out["ok"] = true;
-    out["symbol"] = sym;
-    out["removed_active"] = removed;
-    out["kept_inflight"] = kept_inflight;
-    out["plan"] = encode_protection_plan(next);
-    return out;
-}
-
 }  // namespace gt::engine

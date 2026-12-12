@@ -510,10 +510,10 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
         (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash)
             ? std::optional<UsSellSettlement>(us_sell_settlement(ctx, *bal))
             : std::nullopt;
-    // Pass skimmed = 0 so skimmed profit remains withdrawable while local_expected still includes skimmed.
     const LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, local_expected, Money{}, res.all, res.unconfirmed, recent.first, recent.second, tw_p,
-        us_sell ? std::optional<Money>(us_sell->unposted_sell_credit) : std::nullopt);
+        us_sell ? std::optional<Money>(us_sell->unposted_sell_credit) : std::nullopt,
+        us_prefunded_bp_earmark_headroom(ctx, s));
 
     Money safe_payable = bnd.effective_payable;
     Money bank_safe;
@@ -646,7 +646,8 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
             : std::nullopt;
     const LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, prev_total, prev_skimmed, res.all, res.unconfirmed, recent.first, recent.second, tw_p,
-        us_sell ? std::optional<Money>(us_sell->unposted_sell_credit) : std::nullopt);
+        us_sell ? std::optional<Money>(us_sell->unposted_sell_credit) : std::nullopt,
+        us_prefunded_bp_earmark_headroom(ctx, s));
     const Money tol = tolerance_of(s);
 
     // D01-P1-1: never clamp target_total up to 0 (negative T+2 settlement overdrafts must stay visible & allow

@@ -91,7 +91,8 @@ struct PrefundedBalanceNet {
     Money settled_total;
 };
 PrefundedBalanceNet compute_prefunded_balance_net(Money raw_tot, Money raw_avail, Money all_res, Money payable,
-                                                  Money receivable, Money unposted_sell_credit, Money recent_buy_fills);
+                                                  Money receivable, Money unposted_sell_credit, Money recent_buy_fills,
+                                                  Money bp_earmark_headroom = Money{});
 
 // D01-P1-02: true if any unabsorbed post_snap BUY entry already has filled shares (full or partial) or is missing in DB.
 bool has_unabsorbed_filled_post_snap(EngineContext& ctx);
@@ -116,7 +117,8 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               Money local_expected_total, Money skimmed, Money all_res, Money unconf_res,
                                               Money recent_buy_fills, Money recent_sell_fills,
                                               std::optional<TwCombinedPayable> tw_payable = std::nullopt,
-                                              std::optional<Money> unposted_sell_override = std::nullopt);
+                                              std::optional<Money> unposted_sell_override = std::nullopt,
+                                              Money bp_earmark_headroom = Money{});
 
 // (unsettled BUY net, unsettled SELL net) from order_fills on the exact settlement calendars (paper: 0 / 0).
 std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std::int64_t buy_extra_business_days = 0,

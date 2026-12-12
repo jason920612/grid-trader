@@ -463,6 +463,7 @@ bool release_tp_shares_for_sl(EngineContext& ctx, PositionProtectionPlan& plan, 
     if (targets.empty()) return any_tp_inflight;
 
     ctx.db().atomic([&] { save_plan_now(ctx, plan); });
+    ctx.touch();
     bool attempted = false;
     for (const auto& t : targets) {
         if (t.comp_id && !t.comp_id->empty()) {

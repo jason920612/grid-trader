@@ -45,6 +45,10 @@ std::optional<Px> buy_reserve_unit_price(EngineContext& ctx, const storage::Orde
 
 BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings& s,
                                  const ReservationExclusions& ex = {}, bool read_only = false);
+// SinoPac US H-account `buying_power` (`raw_avail`) reserves 0.15% statutory rate on active BUY orders (vs promo
+// `fee_rate_pct` in `all_res`) and retains initial limit_price * filled_qty (+0.15%) intraday on today's BUY fills.
+Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSettings& s,
+                                       const ReservationExclusions& ex = {});
 // _get_free_broker_cash_usd: max(pools.broker_cash - all reservations, 0), 2 dp.
 Money free_local_cash(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex = {});
 

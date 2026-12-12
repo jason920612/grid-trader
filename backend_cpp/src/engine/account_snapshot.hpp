@@ -9,6 +9,7 @@
 
 #include "engine/dashboard.hpp"
 #include "engine/engine_context.hpp"
+#include "engine/position_protections.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -27,6 +28,10 @@ struct AccountSnapshot {
     std::vector<storage::OrderRecord> needs_review;
     std::vector<storage::BotConfig> bots;
     std::vector<storage::ManualPosition> manual_positions;
+    std::vector<PositionProtectionPlan> position_protections;
+    std::vector<storage::CorruptRow> corrupt_protection_plans;
+    bool snapshot_degraded{false};
+    std::string snapshot_degraded_reason;
     bool kill_switch_active{false};
     bool kill_latched{false};
     bool recovery_complete{false};

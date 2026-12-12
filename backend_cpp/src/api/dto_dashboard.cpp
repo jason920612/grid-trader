@@ -202,8 +202,8 @@ Json dashboard(storage::DataStore& store, BrokerType aid, std::int64_t now_utc_m
     storage::LedgerDb& ledger = store.ledger(aid);
     const storage::AppSettings s = store.settings_for(aid);
     const storage::PortfolioSnapshot snap = ledger.portfolio_snapshot(now_iso);
-    const auto open_orders = ledger.list_open_orders();
-    const auto needs_review = ledger.list_needs_review_orders();
+    const auto open_orders = ledger.list_open_orders_safe().valid;
+    const auto needs_review = ledger.list_needs_review_orders_safe().valid;
     const auto comps = ledger.list_compensation_orders_safe().valid;
     const bool latched = live != nullptr ? live->kill_latched : storage::kill_marker_present(store.data_dir(), aid);
     const std::string label_raw(core::text::py_strip(s.account_label));
@@ -376,14 +376,16 @@ Json dashboard(storage::DataStore& store, BrokerType aid, std::int64_t now_utc_m
         staged_reserved = live->staged_buy_reserved;
     } else {
         // M2 offline approximation of _get_buy_reservations: remaining BUY notional without fees.
-        for (const auto& o : ledger.list_reserved_orders()) {
+        for (const auto& o : ledger.list_reserved_orders_safe().valid) {
             if (o.action != core::Action::Buy) continue;
             const auto rem = o.quantity.count() - o.filled_quantity.count();
             if (rem > 0) staged_reserved += core::notional(o.limit_price, core::Shares::of(rem));
         }
         staged_reserved = round2(staged_reserved);
     }
-    const Money free_cash = round2(core::max_of(p.broker_cash_usd - staged_reserved, Money{}));
+    const Money free_cash = (live != nullptr && live->reservation_degraded)
+                                ? Money{}
+                                : round2(core::max_of(p.broker_cash_usd - staged_reserved, Money{}));
     std::int64_t queued = 0, resting = 0;
     Json comp_rows = Json::array();
     for (const auto& c : comps) {

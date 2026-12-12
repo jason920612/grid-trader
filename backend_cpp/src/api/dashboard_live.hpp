@@ -23,6 +23,10 @@
 #include <optional>
 #include <string>
 
+namespace gt::storage {
+class DataStore;
+}
+
 namespace gt::api {
 
 using Json = nlohmann::ordered_json;
@@ -46,6 +50,7 @@ struct DashboardLive {
     core::Px usd_twd_rate;
     bool kill_latched{false};
     bool cash_block_active{false};
+    bool reservation_degraded{false};
     std::string cash_block_reason;
     std::optional<core::Money> broker_available;
     std::optional<core::Money> effective_free;  // nullopt = the local free cash
@@ -63,7 +68,15 @@ class DashboardCache {
 public:
     explicit DashboardCache(std::int64_t ttl_ms = 2'000) : ttl_ms_(ttl_ms) {}
     std::optional<Json> get(core::BrokerType a, std::uint64_t version, std::int64_t mono_now) const;
+    std::optional<Json> get_stale(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+                                  std::int64_t max_age_ms = 120'000) const;
     void put(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body);
+    std::optional<Json> get_watchlist(core::BrokerType a, std::int64_t mono_now, std::int64_t max_age_ms = 2'000,
+                                      bool allow_quote_stale = false) const;
+    void put_watchlist(core::BrokerType a, std::int64_t mono_now, const Json& body);
+    bool try_claim_watchlist_warm(core::BrokerType a, std::int64_t mono_now, std::int64_t cooldown_ms = 2'000);
+    // Streaming quote ticks mark fresh caches dirty without wiping same-version busy-strand fallbacks.
+    void invalidate_quotes(core::BrokerType a);
     void invalidate(core::BrokerType a);
     void invalidate_all();
 
@@ -71,11 +84,20 @@ private:
     struct Entry {
         std::uint64_t version{0};
         std::int64_t at_mono{0};
+        bool quote_fresh{true};
         std::shared_ptr<const Json> body;
     };
     std::int64_t ttl_ms_;
     mutable std::mutex mu_;
     std::map<core::BrokerType, Entry> entries_;
+    std::map<core::BrokerType, Entry> wl_entries_;
+    std::map<core::BrokerType, std::int64_t> wl_warm_at_;
 };
+
+// Off-strand quote/sparkline warmup and cache-only fallback for GET /api/watchlist so live trading strands never block.
+void warm_live_watchlist_off_strand(storage::DataStore& store, core::BrokerType a, broker::IBroker* br,
+                                    feeds::MarketDataProvider* md, const core::IClock& clock);
+Json watchlist_cached_fallback(storage::DataStore& store, core::BrokerType a, broker::IBroker* br,
+                               feeds::MarketDataProvider* md);
 
 }  // namespace gt::api

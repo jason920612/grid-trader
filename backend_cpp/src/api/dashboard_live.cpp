@@ -2,7 +2,9 @@
 // codec boundary.
 #include "api/dashboard_live.hpp"
 
+#include "api/dto.hpp"
 #include "core/civil_time.hpp"
+#include "core/text.hpp"
 #include "engine/bot_rules.hpp"
 #include "engine/etf/etf_bot_basket.hpp"
 #include "engine/etf/etf_nav.hpp"
@@ -311,24 +313,35 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
         } catch (const std::exception&) {
         }
     }
-    const auto res = engine::buy_reservations(ctx, s, {}, true);
-    L.staged_buy_reserved = res.all;
-    L.unconfirmed_buy_reserved = res.unconfirmed;
+    try {
+        const auto res = engine::buy_reservations(ctx, s, {}, true);
+        L.staged_buy_reserved = res.all;
+        L.unconfirmed_buy_reserved = res.unconfirmed;
+    } catch (const std::exception& e) {
+        L.reservation_degraded = true;
+        L.staged_buy_reserved = ctx.pools().broker_cash_usd;
+        L.unconfirmed_buy_reserved = L.staged_buy_reserved;
+        L.effective_free = Money{};
+        L.cash_block_active = true;
+        L.cash_block_reason = std::string("買進圈存計算失敗：") + e.what();
+    }
     L.usd_twd_rate = md != nullptr ? md->cached_usd_twd_rate() : Px{};
     if (!L.usd_twd_rate.is_positive()) L.usd_twd_rate = Px::from_raw(325'000);  // 32.5
     L.reconciliation = ctx.runtime().last_reconciliation;
     L.kill_latched = ctx.kill().latched();
-    const auto& cb = ctx.cash_block();
-    bool fresh = false;
-    for (const auto& [k, v] : cb.blocked) fresh = fresh || (ctx.mono_ms() - v.updated_mono_ms) < 120'000;
-    L.cash_block_active = cb.active && (fresh || cb.blocked.empty());
-    L.cash_block_reason = L.cash_block_active ? cb.last_reason : std::string();
+    if (!L.reservation_degraded) {
+        const auto& cb = ctx.cash_block();
+        bool fresh = false;
+        for (const auto& [k, v] : cb.blocked) fresh = fresh || (ctx.mono_ms() - v.updated_mono_ms) < 120'000;
+        L.cash_block_active = cb.active && (fresh || cb.blocked.empty());
+        L.cash_block_reason = L.cash_block_active ? cb.last_reason : std::string();
+    }
     if (!ctx.profile().paper && !ctx.profile().simulated_cash) {
         const Json& cash = ctx.last_cash_report().json;
-        if (cash.is_object() && cash.value("supported", false) && cash.contains("broker_available_cash_usd") &&
-            !cash["broker_available_cash_usd"].is_null()) {
+        if (!L.reservation_degraded && cash.is_object() && cash.value("supported", false) &&
+            cash.contains("broker_available_cash_usd") && !cash["broker_available_cash_usd"].is_null()) {
             L.broker_available = Money::from_raw(codec::number_to_raw(cash["broker_available_cash_usd"], Money::kDecimals, {}, "avail"));
-        } else if (s.strict_live_balance_check && L.supports_live_balance_check) {
+        } else if (L.reservation_degraded || (s.strict_live_balance_check && L.supports_live_balance_check)) {
             L.effective_free = Money{};
         }
     }
@@ -405,8 +418,19 @@ Json broker_status_json(const broker::BrokerConnectionStatus& st) {
 std::optional<Json> DashboardCache::get(core::BrokerType a, std::uint64_t version, std::int64_t mono_now) const {
     const std::lock_guard<std::mutex> lock(mu_);
     const auto it = entries_.find(a);
-    if (it == entries_.end() || !it->second.body) return std::nullopt;
+    if (it == entries_.end() || !it->second.body || !it->second.quote_fresh) return std::nullopt;
     if (it->second.version != version || mono_now - it->second.at_mono > ttl_ms_ || mono_now < it->second.at_mono) {
+        return std::nullopt;
+    }
+    return *it->second.body;
+}
+
+std::optional<Json> DashboardCache::get_stale(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+                                              std::int64_t max_age_ms) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = entries_.find(a);
+    if (it == entries_.end() || !it->second.body) return std::nullopt;
+    if (it->second.version != version || mono_now - it->second.at_mono > max_age_ms || mono_now < it->second.at_mono) {
         return std::nullopt;
     }
     return *it->second.body;
@@ -414,17 +438,163 @@ std::optional<Json> DashboardCache::get(core::BrokerType a, std::uint64_t versio
 
 void DashboardCache::put(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body) {
     const std::lock_guard<std::mutex> lock(mu_);
-    entries_[a] = Entry{version, mono_now, std::make_shared<const Json>(body)};
+    entries_[a] = Entry{version, mono_now, true, std::make_shared<const Json>(body)};
+}
+
+std::optional<Json> DashboardCache::get_watchlist(core::BrokerType a, std::int64_t mono_now, std::int64_t max_age_ms,
+                                                  bool allow_quote_stale) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = wl_entries_.find(a);
+    if (it == wl_entries_.end() || !it->second.body) return std::nullopt;
+    if (!allow_quote_stale && !it->second.quote_fresh) return std::nullopt;
+    if (mono_now - it->second.at_mono > max_age_ms || mono_now < it->second.at_mono) return std::nullopt;
+    return *it->second.body;
+}
+
+void DashboardCache::put_watchlist(core::BrokerType a, std::int64_t mono_now, const Json& body) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    wl_entries_[a] = Entry{0, mono_now, true, std::make_shared<const Json>(body)};
+}
+
+bool DashboardCache::try_claim_watchlist_warm(core::BrokerType a, std::int64_t mono_now, std::int64_t cooldown_ms) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = wl_warm_at_.find(a);
+    if (it != wl_warm_at_.end() && mono_now >= it->second && mono_now - it->second < cooldown_ms) return false;
+    wl_warm_at_[a] = mono_now;
+    return true;
+}
+
+void DashboardCache::invalidate_quotes(core::BrokerType a) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (const auto it = entries_.find(a); it != entries_.end()) it->second.quote_fresh = false;
+    if (const auto it = wl_entries_.find(a); it != wl_entries_.end()) it->second.quote_fresh = false;
 }
 
 void DashboardCache::invalidate(core::BrokerType a) {
     const std::lock_guard<std::mutex> lock(mu_);
     entries_.erase(a);
+    wl_entries_.erase(a);
 }
 
 void DashboardCache::invalidate_all() {
     const std::lock_guard<std::mutex> lock(mu_);
     entries_.clear();
+    wl_entries_.clear();
+}
+
+void warm_live_watchlist_off_strand(storage::DataStore& store, core::BrokerType a, broker::IBroker* br,
+                                    feeds::MarketDataProvider* md, const core::IClock& clock) {
+    if (br == nullptr || core::is_paper(a)) return;
+    const Json rows = dto::watchlist(store, a);
+    const std::int64_t t0 = clock.now_mono_ms();
+    constexpr std::int64_t kOffStrandBudgetMs = 1'200;
+    std::vector<std::string> prefetch_syms;
+    std::set<std::string> seen_prefetch;
+    std::vector<std::string> etf_constituents;
+    std::set<std::string> seen_etf;
+    for (const auto& etf : store.ledger(a).list_custom_etfs_safe().valid) {
+        for (const auto& c : etf.constituents) {
+            if (!c.symbol.empty() && seen_etf.insert(c.symbol).second) etf_constituents.push_back(c.symbol);
+        }
+    }
+    for (const auto& row : rows) {
+        if (row.value("is_custom_etf", false)) continue;
+        const std::string sym = row.value("symbol", std::string());
+        if (!sym.empty() && seen_prefetch.insert(sym).second) prefetch_syms.push_back(sym);
+        if (prefetch_syms.size() >= 45) break;
+    }
+    for (const auto& sym : etf_constituents) {
+        if (prefetch_syms.size() >= 90) break;
+        if (seen_prefetch.insert(sym).second) prefetch_syms.push_back(sym);
+    }
+    if (!prefetch_syms.empty()) {
+        try {
+            br->prefetch_quotes(prefetch_syms);
+        } catch (const std::exception&) {
+        }
+    }
+    const auto warm_browse = [&](const std::string& sym) {
+        try {
+            (void)br->get_browse_quote(sym);
+        } catch (const std::exception&) {
+        }
+    };
+    int etf_calls = 0;
+    for (const auto& sym : etf_constituents) {
+        if ((clock.now_mono_ms() - t0) >= kOffStrandBudgetMs || etf_calls >= 4) break;
+        const auto cached = br->get_cached_quote_with_age(sym);
+        const bool fresh = cached.first && cached.first->price.is_positive() &&
+                           (!cached.first->is_stale || (cached.second && *cached.second < 15'000));
+        if (!fresh) {
+            ++etf_calls;
+            warm_browse(sym);
+        }
+    }
+    const bool fetch_sparklines = rows.size() <= 24;
+    int browse_calls = 0;
+    int kbar_calls = 0;
+    for (const auto& row : rows) {
+        if ((clock.now_mono_ms() - t0) >= kOffStrandBudgetMs) break;
+        if (row.value("is_custom_etf", false)) continue;
+        const std::string sym = row.value("symbol", std::string());
+        if (sym.empty()) continue;
+        const auto cached = br->get_cached_quote_with_age(sym);
+        const bool usable = cached.first && cached.first->price.is_positive() && !cached.first->is_override &&
+                            (feeds::is_tradable_source(cached.first->source) || cached.first->source == feeds::QuoteSource::TwseMis);
+        const bool stale = usable && (cached.first->is_stale || (cached.second && *cached.second > kValuationStaleMs));
+        const bool just_checked = cached.first && cached.second && *cached.second < 15'000;
+        if ((!usable || (stale && !just_checked)) && browse_calls < 6) {
+            ++browse_calls;
+            warm_browse(sym);
+        }
+        if (fetch_sparklines && md != nullptr && kbar_calls < 2 && md->get_cached_kbars_no_network(sym, 30).bars.empty() &&
+            (clock.now_mono_ms() - t0) < kOffStrandBudgetMs) {
+            ++kbar_calls;
+            try {
+                (void)br->get_kbars_with_source(sym, 30, false, true, {});
+            } catch (const std::exception&) {
+            }
+        }
+    }
+}
+
+Json watchlist_cached_fallback(storage::DataStore& store, core::BrokerType a, broker::IBroker* br,
+                               feeds::MarketDataProvider* md) {
+    Json rows = dto::watchlist(store, a);
+    const bool fetch_sparklines = rows.size() <= 24;
+    for (auto& row : rows) {
+        if (row.value("is_custom_etf", false)) continue;
+        const std::string sym = row.value("symbol", std::string());
+        std::optional<feeds::Quote> val;
+        bool val_stale = true;
+        if (br != nullptr) {
+            const auto cached = br->get_cached_quote_with_age(sym);
+            if (cached.first && cached.first->price.is_positive() && !cached.first->is_override &&
+                (feeds::is_tradable_source(cached.first->source) || cached.first->source == feeds::QuoteSource::TwseMis)) {
+                val = cached.first;
+                val_stale = cached.first->is_stale || (cached.second && *cached.second > kValuationStaleMs);
+            }
+        }
+        if (!val) continue;
+        Json spark = Json::array();
+        if (fetch_sparklines && md != nullptr) {
+            const feeds::KbarsResult k = md->get_cached_kbars_no_network(sym, 30);
+            const std::size_t from = k.bars.size() > 24 ? k.bars.size() - 24 : 0;
+            for (std::size_t i = from; i < k.bars.size(); ++i) spark.push_back(num(k.bars[i].close));
+        }
+        if (spark.empty() && val->price.is_positive()) spark.push_back(num(val->price));
+        row["price"] = num(val->price);
+        row["change_pct"] = num(val->change_pct);
+        row["high_52w"] = num(val->high_52w);
+        row["low_52w"] = num(val->low_52w);
+        row["drawdown_pct"] = num(val->drawdown_pct);
+        row["is_simulated_override"] = false;
+        row["source"] = std::string(feeds::to_string(val->source));
+        row["is_stale"] = val_stale;
+        row["quote_unavailable"] = false;
+        row["sparkline"] = std::move(spark);
+    }
+    return rows;
 }
 
 }  // namespace gt::api

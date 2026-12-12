@@ -674,5 +674,91 @@ TEST_SUITE("wave0_p10_fixes") {
                             engine::EngineError);
             CHECK(e.ctx->pools().skimmed_cash_pool_usd == money("500"));
         }
+
+        // Live ShioajiUS 2026-12-11 regression: 0.15% buying-power earmark vs 0.08% promo rate & intraday LMT fill buffer
+        {
+            m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-11", 9, 33), false);
+            e.mock->live_balance_check = true;
+            e.settings.fee_rate_pct = core::Ratio::from_raw(8'000'000);  // 0.08% promo
+            e.set_cash(money("22937.67"));
+
+            // Yesterday T-1 fill ($1,376.10) already deducted from broker total_cash ($27,776.44), still in settlements()
+            storage::OrderFill f_prev;
+            f_prev.id = "fill-dec10";
+            f_prev.order_id = "ord-dec10";
+            f_prev.broker_order_id = "brk-dec10";
+            f_prev.symbol = "SPCX";
+            f_prev.action = "BUY";
+            f_prev.delta_qty = Shares::of(10);
+            f_prev.cum_filled_qty = Shares::of(10);
+            f_prev.fill_price = px("137.50");
+            f_prev.notional_usd = money("1375.00");
+            f_prev.fee_usd = money("1.10");
+            f_prev.created_at = "2026-12-10T18:30:58Z";
+            REQUIRE(e.ledger->record_order_fill(f_prev));
+
+            // Today fill: 35 SPCX LMT 138.23 filled at 138.1399 ($4,834.90 + $3.87 = $4,838.77)
+            auto ord_fill = make_ord("ord-dec11-f", "SPCX", Action::Buy, 35, "138.23", "2026-12-11T14:32:00Z",
+                                     OrderStatus::Filled, storage::TifType::Day);
+            ord_fill.filled_quantity = Shares::of(35);
+            ord_fill.fill_price = px("138.1399");
+            ord_fill.booked_fee_usd = money("3.87");
+            ord_fill.fee_usd = money("3.87");
+            e.ledger->save_order(ord_fill);
+            storage::OrderFill f_today;
+            f_today.id = "fill-dec11";
+            f_today.order_id = ord_fill.id;
+            f_today.broker_order_id = ord_fill.broker_order_id;
+            f_today.symbol = "SPCX";
+            f_today.action = "BUY";
+            f_today.delta_qty = Shares::of(35);
+            f_today.cum_filled_qty = Shares::of(35);
+            f_today.fill_price = px("138.1399");
+            f_today.notional_usd = money("4834.90");
+            f_today.fee_usd = money("3.87");
+            f_today.created_at = "2026-12-11T14:32:10Z";
+            REQUIRE(e.ledger->record_order_fill(f_today));
+
+            // 9 active Submitted BUY LMT orders matching exact live portfolio ($11,252.51 notional)
+            const std::pair<int, const char*> open_buys[] = {
+                {10, "126.00"}, {10, "124.00"}, {10, "122.00"}, {10, "120.00"}, {7, "113.00"},
+                {24, "123.00"}, {7, "131.95"},  {7, "123.11"},  {7, "114.87"},
+            };
+            int idx = 0;
+            for (const auto& [q, p] : open_buys) {
+                auto o = make_ord("ord-open-" + std::to_string(++idx), "SPCX", Action::Buy, q, p,
+                                  "2026-12-11T14:32:08Z", OrderStatus::Submitted, storage::TifType::Day);
+                e.ledger->save_order(o);
+            }
+
+            broker::BrokerAccountBalance bal;
+            bal.currency = "USD";
+            bal.total_cash = money("27776.44");
+            bal.available_cash = money("11661.73");  // $27,776.44 - $4,845.31 - $11,269.40 (SinoPac 0.15%)
+            bal.pending_payable = money("1376.10");
+            bal.pending_settlement = money("-1376.10");
+            bal.settlement_verified = true;
+            bal.buy_settlements_prefunded = true;
+            e.mock->balance = bal;
+
+            const auto rep = engine::build_cash_report(*e.ctx, e.settings, 9, 0);
+            CHECK(rep.status == "matched");
+            CHECK(rep.adjusted_diff.value_or(money("-999")) == Money{});
+            const auto gate = engine::evaluate_buy_cash_gate(*e.ctx, money("100"));
+            CHECK(gate.allowed);
+            CHECK(gate.effective_free == money("11661.73"));
+
+            // Real external withdrawal ($50) with identical open orders & fills MUST still trigger CashMismatch!
+            bal.total_cash = money("27726.44");
+            bal.available_cash = money("11611.73");
+            e.mock->balance = bal;
+            engine::invalidate_live_balance_cache(*e.ctx);
+            const auto rep_wd = engine::build_cash_report(*e.ctx, e.settings, 9, 0);
+            CHECK(rep_wd.status == "mismatch");
+            CHECK(rep_wd.adjusted_diff.value_or(Money{}) == money("-50.00"));
+            const auto gate_wd = engine::evaluate_buy_cash_gate(*e.ctx, money("100"));
+            CHECK_FALSE(gate_wd.allowed);
+            CHECK(gate_wd.block_code == engine::BlockCode::CashMismatch);
+        }
     }
 }

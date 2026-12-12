@@ -68,6 +68,8 @@ UsSellSettlement us_sell_settlement(EngineContext& ctx, const broker::BrokerAcco
         }
         out.unposted_sell_credit = r2(unposted);
         out.total_unsettled_sell = r2(mmax(total_u, receivable));
+        out.t0_sell = r2(t0_sell);
+        out.future_sell = r2(future_sell);
         return out;
     }
     // V-P1-01: unkeyed broker receivable absorbs T-1 sells first; any excess offsets today's T+0 future sells.
@@ -75,6 +77,7 @@ UsSellSettlement us_sell_settlement(EngineContext& ctx, const broker::BrokerAcco
     const Money unposted_future = mmax(future_sell - recv_for_future, Money{});
     out.unposted_sell_credit = r2(unposted_future);
     out.total_unsettled_sell = r2(receivable + unposted_future);
+    out.t0_sell = r2(t0_sell);
     out.future_sell = r2(future_sell);
     out.unkeyed_fallback = true;
     return out;
@@ -98,9 +101,15 @@ UsBuySettlement us_buy_settlement(EngineContext& ctx, const broker::BrokerAccoun
     Money t0_buy, future_buy;
     for (const auto& r : rows) {
         if (r.action != "BUY") continue;
-        const auto settle = market::us_equity_fill_settlement_date_for_order(r.session_date, r.created_at, 0, 0);
-        if (!settle || *settle < today) continue;
         const Money net = r2(r.notional_usd + r.fee_usd);
+        const auto settle = market::us_equity_fill_settlement_date_for_order(r.session_date, r.created_at, 0, 0);
+        if (!settle) {
+            log_event(core::LogLevel::Warn, "us_buy_fill_unparseable_date",
+                      {{"order_id", r.order_id}, {"session_date", r.session_date}, {"created_at", r.created_at}});
+            future_buy += net;
+            continue;
+        }
+        if (*settle < today) continue;
         if (*settle == today) {
             t0_buy += net;
             local_by_date[today_iso] += net;
@@ -137,6 +146,15 @@ UsBuySettlement us_buy_settlement(EngineContext& ctx, const broker::BrokerAccoun
         }
         out.effective_payable = r2(brk_eff);
         out.unposted_future_buy = r2(unposted);
+        return out;
+    }
+    if (!bal.settlement_verified) {
+        // Ledger-compensated fallback (settlements() endpoint outage): no broker payable row is available, so
+        // pre-open T-1 buys (t0_buy) may still be un-debited from raw_tot and held in raw_tot - raw_avail until RTH open.
+        // compute_prefunded_balance_net() caps local_unposted_buy by implied_unapplied, automatically deducting t0_buy
+        // if and only if SinoPac still holds it in raw_tot - raw_avail.
+        out.effective_payable = Money{};
+        out.unposted_future_buy = post_rth_open ? out.future_buy : r2(out.t0_buy + out.future_buy);
         return out;
     }
     // Unkeyed settlements(): once RTH has opened on T+1 (or settlements() cleared T-1), SinoPac total_cash already

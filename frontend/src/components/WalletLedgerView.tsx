@@ -715,9 +715,15 @@ export function WalletLedgerView({
               </span>
               {withdrawable ? (
                 withdrawable.broker_verified ? (
-                  <span className="rounded bg-[#00B578]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#00B578]">
-                    {withdrawable.is_live ? '已核對實盤交割戶' : '模擬帳本計算'}
-                  </span>
+                  withdrawable.settlement_fallback ? (
+                    <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                      帳本＋餘額補償核對
+                    </span>
+                  ) : (
+                    <span className="rounded bg-[#00B578]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#00B578]">
+                      {withdrawable.is_live ? '已核對實盤交割戶' : '模擬帳本計算'}
+                    </span>
+                  )
                 ) : (
                   <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
                     待驗證·暫保底為 0
@@ -783,15 +789,26 @@ export function WalletLedgerView({
           <div className="mt-3 grid grid-cols-1 gap-2 font-mono-num text-xs sm:grid-cols-3">
             <div className="rounded-lg bg-[#16181D] p-2.5">
               <div className="text-[10px] text-[#848E9C]">
-                {withdrawable.is_live ? '券商實際淨餘額' : '本機資金池合計'}
+                {!withdrawable.is_live
+                  ? '本機資金池合計'
+                  : withdrawable.broker_verified
+                  ? '券商實際淨餘額'
+                  : '券商帳面餘額（待核對）'}
               </div>
               <div className="mt-0.5 font-bold text-white">
                 {hideBalance
                   ? '••••'
+                  : !withdrawable.is_live
+                  ? fmtMoney(withdrawable.local_expected_broker_usd, ccy)
+                  : !withdrawable.broker_verified
+                  ? withdrawable.broker_total_cash_usd != null || withdrawable.broker_available_cash_usd != null
+                    ? fmtMoney(withdrawable.broker_total_cash_usd ?? withdrawable.broker_available_cash_usd ?? 0, ccy)
+                    : '待連線確認'
                   : fmtMoney(
-                      withdrawable.is_live
-                        ? (withdrawable.effective_broker_cash_usd ?? withdrawable.broker_total_cash_usd ?? withdrawable.broker_available_cash_usd ?? 0)
-                        : withdrawable.local_expected_broker_usd,
+                      withdrawable.effective_broker_cash_usd ??
+                        withdrawable.broker_total_cash_usd ??
+                        withdrawable.broker_available_cash_usd ??
+                        0,
                       ccy
                     )}
               </div>

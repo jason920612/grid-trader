@@ -224,12 +224,13 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
         const Money net = reserve_for(rem, *unit, o.symbol, &gross);
         running += gross;
         r.all += net;
-        if (in(o.status, {OrderStatus::Submitted, OrderStatus::PartiallyFilled, OrderStatus::CancelPending}) ||
-            (o.status == OrderStatus::PendingSubmit && post_snap_ids.count(o.id) != 0)) {
+        const bool is_post_snap = post_snap_ids.count(o.id) != 0;
+        if (!is_post_snap &&
+            in(o.status, {OrderStatus::Submitted, OrderStatus::PartiallyFilled, OrderStatus::CancelPending})) {
             r.broker_open += net;
         }
-        if (in(o.status, {OrderStatus::PendingSubmit, OrderStatus::Unknown, OrderStatus::NeedsReview}) ||
-            post_snap_ids.count(o.id) != 0) {
+        if (is_post_snap ||
+            in(o.status, {OrderStatus::PendingSubmit, OrderStatus::Unknown, OrderStatus::NeedsReview})) {
             r.unconfirmed += net;
         }
     }
@@ -482,7 +483,7 @@ Shares t1_cap(EngineContext& ctx, Shares local_free, const std::string& symbol_i
 }
 
 Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSettings& s,
-                                       const ReservationExclusions& ex) {
+                                       const ReservationExclusions& ex, bool include_fill_limit_spread) {
     if (ctx.market() != core::Market::US || ctx.profile().paper || ctx.profile().simulated_cash) return Money{};
     constexpr core::Ratio kUsStatutoryBpRatePct = core::Ratio::from_raw(15'000'000);  // SinoPac US 0.15% standard
     storage::AppSettings s_bp = s;
@@ -499,8 +500,8 @@ Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSet
         if (!ex.order_id.empty() && (o.id == ex.order_id || o.broker_order_id == ex.order_id)) continue;
         if (o.action != core::Action::Buy) continue;
         const bool at_broker =
-            in(o.status, {OrderStatus::Submitted, OrderStatus::PartiallyFilled, OrderStatus::CancelPending}) ||
-            (o.status == OrderStatus::PendingSubmit && post_snap_ids.count(o.id) != 0);
+            post_snap_ids.count(o.id) == 0 &&
+            in(o.status, {OrderStatus::Submitted, OrderStatus::PartiallyFilled, OrderStatus::CancelPending});
         if (!at_broker) continue;
         const Shares rem = remaining(o);
         if (!rem.is_positive()) continue;
@@ -543,9 +544,13 @@ Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSet
         const auto ord = ctx.db().get_order_by_id(oid);
         if (!ord || ord->action != core::Action::Buy) continue;
         if (!ex.order_id.empty() && (ord->id == ex.order_id || ord->broker_order_id == ex.order_id)) continue;
-        Px res_px = ord->limit_price;
-        if (!res_px.is_positive() && ord->notional_usd.is_positive() && ord->quantity.is_positive()) {
-            res_px = Px::from_raw(core::div_round_or_throw(ord->notional_usd.raw(), ord->quantity.count(), core::Round::Ceil));
+        Px res_px = include_fill_limit_spread ? ord->limit_price : Px{};
+        if (!res_px.is_positive()) {
+            const Money unit_src = include_fill_limit_spread ? ord->notional_usd : a.notional;
+            const Shares unit_qty = include_fill_limit_spread ? ord->quantity : a.qty;
+            if (unit_src.is_positive() && unit_qty.is_positive()) {
+                res_px = Px::from_raw(core::div_round_or_throw(unit_src.raw(), unit_qty.count(), core::Round::Ceil));
+            }
         }
         if (!res_px.is_positive()) continue;
         FeeArgs fa_f;

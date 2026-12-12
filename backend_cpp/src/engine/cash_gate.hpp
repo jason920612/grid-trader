@@ -132,8 +132,13 @@ std::pair<std::optional<broker::BrokerAccountBalance>, std::string> live_balance
                                                                                          bool throttle_force = false);
 void seed_live_balance_cache(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                              std::optional<std::uint64_t> expected_gen, bool read_only);
-// Logs structured settlement_unverified (rate-limited per identical reason) and settlement_verified_recovered transitions.
-void note_settlement_verification(EngineContext& ctx, const broker::BrokerAccountBalance& bal);
+// Absorbs post_snap BUY reservations against observed buying_power drop / earmark increase without marking
+// settlements as verified (used by both seed_live_balance_cache and ledger-compensated fallback mode).
+void absorb_post_snap_from_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal);
+// Logs structured settlement_unverified (Warn), settlement_fallback_active (Info), and settlement_verified_recovered.
+void note_settlement_verification(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                  bool fallback_active = false, const std::string& fallback_blocked_reason = {},
+                                  std::size_t fallback_positions_checked = 0, std::size_t fallback_trades_checked = 0);
 // Also clears the M5-Fix P1-A cash-block back-off (a pool / fill / cancel change may free cash).
 void invalidate_live_balance_cache(EngineContext& ctx, bool clear_post_snap = false);
 bool supports_live_balance_check(EngineContext& ctx);

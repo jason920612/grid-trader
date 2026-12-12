@@ -163,6 +163,7 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
         b.settlement_error = "券商 API 回傳 null（可能正值系統維護或尚未產生交割資料）";
     } else if (!settlements->is_array()) {
         b.settlement_verified = false;
+        b.settlement_payload_malformed = true;
         b.settlement_error = "券商回傳非陣列格式（" + wire_keys_summary(*settlements) + "）";
     } else {
         std::size_t row_idx = 0;
@@ -171,6 +172,7 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
             const auto amt = first_us_money(row, {"net_amount", "amount", "t1_money"});
             if (!amt) {
                 b.settlement_verified = false;
+                b.settlement_payload_malformed = true;
                 if (b.settlement_error.empty()) {
                     b.settlement_error = "第 " + std::to_string(row_idx) + " 筆交割列缺少有效金額欄位（" + wire_keys_summary(row) + "）";
                 }
@@ -181,6 +183,7 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
             if (ccy.empty()) ccy = core::text::ascii_upper(wire_str(field(row, "ccy")));
             if (ccy.empty()) {
                 b.settlement_verified = false;
+                b.settlement_payload_malformed = true;
                 if (b.settlement_error.empty()) {
                     b.settlement_error = "第 " + std::to_string(row_idx) + " 筆交割列缺少幣別欄位（" + wire_keys_summary(row) + "）";
                 }

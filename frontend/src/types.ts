@@ -541,6 +541,7 @@ export interface CashReconciliationReport {
   adjusted_diff_usd?: number
   tolerance_usd: number
   auto_synced: boolean
+  settlement_fallback?: boolean
   message: string
 }
 
@@ -1229,6 +1230,7 @@ export interface SafeWithdrawableInfo {
   currency: CurrencyType
   is_live: boolean
   broker_verified: boolean
+  settlement_fallback?: boolean
   balance_source: string
   safe_withdrawable_usd: number
   safe_after_bots_usd: number

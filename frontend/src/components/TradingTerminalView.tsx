@@ -861,6 +861,8 @@ export function TradingTerminalView({
   const showReconMismatchBanner = recon?.status === 'mismatch' && !hasCashSurplusOnly
   const showCashDeficitDetails =
     Boolean(recon?.cash?.supported) && recon?.cash?.status === 'mismatch' && reconCashDiff < 0
+  const isCashUnverified = recon?.status !== 'mismatch' && recon?.cash?.supported && recon.cash.status === 'unverified'
+  const isFallbackActive = recon?.status !== 'mismatch' && Boolean(recon?.cash?.settlement_fallback)
 
   return (
     <div className="flex min-w-0 max-w-full flex-col gap-1 bg-[#08090B]">
@@ -934,6 +936,26 @@ export function TradingTerminalView({
               立即同步對帳
             </button>
           </div>
+        </div>
+      )}
+
+      {/* ---------- 0b. Unverified Settlement Advisory Banner ---------- */}
+      {isCashUnverified && recon && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-amber-500/45 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-100">
+          <div className="flex flex-wrap items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+            <span className="font-bold text-amber-300">未交割明細待驗證（已暫停新買進）</span>
+            <span>{recon.cash?.message || recon.message}</span>
+          </div>
+          <button
+            type="button"
+            disabled={syncingBroker}
+            onClick={handleManualBrokerSync}
+            className="inline-flex items-center gap-1 rounded-md bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${syncingBroker ? 'animate-spin' : ''}`} />
+            立即重試對帳
+          </button>
         </div>
       )}
 
@@ -2568,6 +2590,10 @@ export function TradingTerminalView({
                     className={`inline-flex h-2 w-2 rounded-full ${
                       showReconMismatchBanner
                         ? 'animate-pulse bg-[#F23645]'
+                        : isCashUnverified
+                        ? 'animate-pulse bg-amber-400'
+                        : isFallbackActive
+                        ? 'bg-sky-400'
                         : recon?.status === 'matched' || hasCashSurplusOnly
                         ? 'bg-[#00B578]'
                         : 'bg-[#5E6673]'
@@ -2578,6 +2604,11 @@ export function TradingTerminalView({
                       ? `庫存與防違約正常（券商資金較本機多出 ${fmtSignedMoney(reconCashDiff, ccy)}）`
                       : recon?.message || (isPaperAccount ? '模擬盤本機撮合，免外部券商對帳' : '券商委託／庫存／資金對帳待命中')}
                   </span>
+                  {isFallbackActive && (
+                    <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                      帳本＋餘額補償
+                    </span>
+                  )}
                   {(dashboard.summary.open_orders_count ?? 0) > 0 && (
                     <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono-num text-[10px] font-bold text-amber-300">
                       未結委託 {dashboard.summary.open_orders_count} 筆

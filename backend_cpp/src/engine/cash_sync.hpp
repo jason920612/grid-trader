@@ -23,7 +23,9 @@ namespace gt::engine {
 
 // Builds (and stores in ctx.last_cash_report()) the cash report; may auto-sync the pools.
 CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, std::size_t open_orders,
-                             std::size_t needs_review);
+                             std::size_t needs_review,
+                             std::optional<bool> prefetched_positions_matched = std::nullopt,
+                             std::size_t prefetched_positions_checked = 0);
 Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                  std::optional<std::uint64_t> expected_gen, bool allow_confirm_if_other_pools_zero,
                                  bool manual_bank_sync);
@@ -35,6 +37,14 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh = false);
 Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, bool reduce_total_capital,
                               const std::string& idempotency_key, bool deduct_skimmed_first = false,
                               bool* out_replayed = nullptr, std::vector<EngineEvent>* out_synced_events = nullptr);
+// TW monthly-rebate T+2 fee-gap state & consumption (implemented in tw_settlement.cpp).
+struct TwFeeRebateState {
+    std::map<std::string, Money> budget_by_date;
+    std::map<std::string, Money> absorbed_by_date;
+    bool kv_corrupt{false};
+};
+TwFeeRebateState load_tw_fee_rebate_state(EngineContext& ctx, const storage::AppSettings& s);
+bool consume_tw_fee_rebate_budget(EngineContext& ctx, Money shortfall, const TwFeeRebateState& st);
 // D01-P2-04: consume up to `downward_alignment` from TW live monthly-rebate absorption budget inside an active DB txn.
 void mark_tw_fee_rebate_absorbed_up_to(EngineContext& ctx, const storage::AppSettings& s, Money downward_alignment);
 

@@ -1,0 +1,84 @@
+// GridTrader route C - Bank-grade ledger-compensated settlement fallback.
+//
+// When the broker's settlements() endpoint fails (e.g. SinoPac US GTRADE 502 outage or null payload) while
+// account_balance(), list_all_trades(), list_positions(), and local SQLite ledger are ALL healthy and consistent,
+// this module verifies strict 4-pillar eligibility before allowing read/buy-gate/withdrawable/reconcile/deficit-ack
+// (and US prefunded two-probe auto-sync) to compute settled net cash from broker balance + local ledger.
+//
+// Strict fail-closed invariants:
+//   1. FORBIDDEN on malformed non-empty settlement payloads (settlement_payload_malformed == true).
+//   2. FORBIDDEN when broker is unhealthy, recovery is incomplete, or any corrupt/Unknown/NeedsReview row exists.
+//   3. FORBIDDEN when list_all_trades() fails or reports any untracked working/filled trade, unbooked fill qty,
+//      fractional fill, or broker-working vs local-terminal divergence.
+//   4. FORBIDDEN when list_positions() fails or reports any integer or fractional mismatch vs local holdings.
+//   5. FORBIDDEN for non-prefunded (post-settlement, e.g. TW T+2) accounts or when buy_settlements_prefunded lacks total_cash.
+//   6. FORBIDDEN during US pre-open T+0 sell credit ambiguity windows (t0_sell > 0) or unexplained buying_power holds.
+//   7. Rule 6 active recovery: never marks balance as officially verified; caller keeps 30s settlements() re-probing.
+#pragma once
+
+#include "broker/broker_types.hpp"
+#include "engine/engine_context.hpp"
+#include "engine/reservations.hpp"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace gt::engine {
+
+struct PositionMatchResult {
+    Json mismatches = Json::array();
+    std::size_t checked{0};
+};
+
+// Single source of truth for comparing local holdings (bots + manual_positions + custom_etfs) against broker positions,
+// including exact fractional remainder detection. Shared by reconcile.cpp and settlement_fallback.cpp.
+PositionMatchResult compute_position_mismatches(const std::vector<storage::BotConfig>& bots,
+                                                const std::vector<storage::ManualPosition>& manuals,
+                                                const std::vector<storage::CustomEtf>& etfs,
+                                                const std::vector<broker::BrokerPosition>& positions);
+
+struct SettlementFallbackOptions {
+    bool force_fresh_positions{false};
+    bool force_fresh_trades{false};
+    // Optional pre-fetched position-match verdict from reconcile_positions_unrecorded() to avoid duplicate RPCs.
+    std::optional<bool> prefetched_positions_matched;
+    std::size_t prefetched_positions_checked{0};
+};
+
+struct SettlementFallbackVerdict {
+    bool allowed{false};
+    std::size_t positions_checked{0};
+    std::size_t trades_checked{0};
+    std::string reason;  // empty when allowed; scrubbed diagnostic when blocked
+};
+
+SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                                       const SettlementFallbackOptions& opt = {});
+
+// SinoPac US H-account 0.15% statutory earmark headroom across at-broker open BUYs AND all unsettled US BUY fills
+// (settle > today NY includes limit_price spread; settle == today NY pre-open grants fee-rate diff on filled cost only).
+Money us_unsettled_buy_bp_headroom(EngineContext& ctx, const storage::AppSettings& s,
+                                   const ReservationExclusions& ex = {});
+
+// Symmetric unexplained buying_power divergence on US prefunded accounts during settlement fallback:
+//   max(raw_tot + sell_credit - raw_avail - (broker_open + effective_payable + unsettled_bp_headroom), 0)
+//   and max(raw_avail - (raw_tot + sell_credit), 0).
+// Catches both external buy/loss holds AND external unrecorded sell credits.
+Money us_fallback_unexplained_hold(EngineContext& ctx, const storage::AppSettings& s, const BuyReservations& full_res,
+                                   const broker::BrokerAccountBalance& bal, Money effective_payable,
+                                   Money sell_credit = Money{});
+
+// Shared hard gate for buy_cash_gate, compute_safe_withdrawable, and build_cash_report when in settlement fallback:
+// computes full (un-excluded) reservations if `cur_ex` excluded anything, computes sell_credit = receivable +
+// unposted_sell, and enforces us_fallback_unexplained_hold(...) <= tol. Clears settlement_fallback_active and returns
+// a human-readable diagnostic message on violation.
+std::optional<std::string> check_us_fallback_hold_within_tol(EngineContext& ctx, const storage::AppSettings& s,
+                                                             const broker::BrokerAccountBalance& bal,
+                                                             Money effective_payable, Money unposted_sell,
+                                                             const ReservationExclusions& cur_ex,
+                                                             const BuyReservations& cur_res, Money tol,
+                                                             bool read_only = false);
+
+}  // namespace gt::engine

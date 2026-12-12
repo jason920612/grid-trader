@@ -161,8 +161,15 @@ public:
         }
         return out;
     }
-    std::vector<broker::BrokerTradeStatus> list_all_trades() override { return all_trades; }
-    std::optional<std::vector<broker::BrokerPosition>> list_positions() override { return positions; }
+    std::vector<broker::BrokerTradeStatus> list_all_trades() override {
+        ++list_trades_calls;
+        if (list_trades_throws) throw std::runtime_error("mock list_all_trades RPC failed");
+        return all_trades;
+    }
+    std::optional<std::vector<broker::BrokerPosition>> list_positions() override {
+        ++list_positions_calls;
+        return positions;
+    }
     std::optional<broker::BrokerAccountBalance> get_account_balance() override {
         ++balance_calls;
         return balance;
@@ -275,6 +282,7 @@ public:
     bool throw_on_place{false};
     bool cancel_throws{false};
     bool sync_throws{false};
+    bool list_trades_throws{false};
     std::map<std::string, Px> quotes;
     std::deque<broker::BrokerOrderResult> results;
     std::vector<broker::BrokerOrderRequest> placed;
@@ -282,6 +290,8 @@ public:
     std::int64_t cancel_calls{0};
     std::int64_t sync_calls{0};
     std::int64_t balance_calls{0};
+    std::int64_t list_trades_calls{0};
+    std::int64_t list_positions_calls{0};
     std::string last_cancel_id;
     std::pair<bool, std::string> cancel_result{true, "cancel sent"};
     std::map<std::string, broker::BrokerTradeStatus> statuses;

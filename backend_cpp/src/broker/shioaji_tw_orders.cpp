@@ -178,6 +178,7 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const 
         b.settlement_error = "券商 API 回傳 null（可能正值系統維護或尚未產生交割資料）";
     } else if (!settlements->is_array()) {
         b.settlement_verified = false;
+        b.settlement_payload_malformed = true;
         b.settlement_error = "券商回傳非陣列格式（" + wire_keys_summary(*settlements) + "）";
     } else {
         const bool past = core::to_taipei(now_utc_ms).local.time.hour >= 10;  // T+0 nominal debit cutoff 10:00
@@ -187,6 +188,7 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const 
             const auto amt = wire_money(field(row, "amount"));
             if (!amt) {
                 b.settlement_verified = false;
+                b.settlement_payload_malformed = true;
                 if (b.settlement_error.empty()) {
                     b.settlement_error = "第 " + std::to_string(row_idx) + " 筆交割列缺少有效金額欄位（" + wire_keys_summary(row) + "）";
                 }

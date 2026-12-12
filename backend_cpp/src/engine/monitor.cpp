@@ -101,7 +101,8 @@ AccountCycleReport run_account_cycle(EngineContext& ctx, OrderGateway& gw, const
     const bool cash_unverified =
         !ctx.profile().paper && !ctx.profile().simulated_cash &&
         (prev_cash_st == "unverified" || prev_cash_st == "unavailable" ||
-         (live_bal_check && prev_cash_st == "unsupported") || ctx.balance().unverified.has_value());
+         (live_bal_check && prev_cash_st == "unsupported") || ctx.balance().unverified.has_value() ||
+         ctx.balance().settlement_fallback_active);
     if (!rt.last_mismatch_sig.empty()) recon_every = std::min<std::int64_t>(recon_every, 60'000);
     if (cash_unverified) recon_every = std::min<std::int64_t>(recon_every, 30'000);
     const bool due_reconcile = !had_prior_reconcile || (ctx.mono_ms() - *rt.last_reconcile_mono >= recon_every);
@@ -131,13 +132,13 @@ AccountCycleReport run_account_cycle(EngineContext& ctx, OrderGateway& gw, const
         auto& rt2 = ctx.runtime();
         if (rt2.last_reconcile_mono && ctx.mono_ms() - *rt2.last_reconcile_mono < recon_every) return 0;
         rt2.last_reconcile_mono = ctx.mono_ms();
-        const bool was_unverified =
-            prev_cash_st == "unverified" || ctx.balance().unverified.has_value() || (had_prior_reconcile && cash_unverified);
+        const bool was_unverified = prev_cash_st == "unverified" || ctx.balance().unverified.has_value() ||
+                                    ctx.balance().settlement_fallback_active || (had_prior_reconcile && cash_unverified);
         const Json recon = reconcile_positions(ctx);
         const auto& now_rep = ctx.last_cash_report();
         const bool recovered = was_unverified && now_rep.supported && now_rep.status != "unverified" &&
                                now_rep.status != "unavailable" && now_rep.status != "unsupported" &&
-                               !ctx.balance().unverified.has_value();
+                               !ctx.balance().unverified.has_value() && !ctx.balance().settlement_fallback_active;
         if (recovered) ctx.emit(make_event("settlement_verified_recovered", recon));
         return 1 + route_reconcile_alerts(ctx, recon).size();  // M4 P1-6 main.py step 4 Telegram texts
     });

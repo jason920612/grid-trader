@@ -11,6 +11,7 @@ namespace gt::engine {
 struct UsSellSettlement {
     Money unposted_sell_credit;
     Money total_unsettled_sell;
+    Money t0_sell;
     Money future_sell;
     bool unkeyed_fallback{false};
 };

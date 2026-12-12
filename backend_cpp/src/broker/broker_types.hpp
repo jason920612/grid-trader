@@ -130,6 +130,9 @@ struct BrokerAccountBalance {
     core::Money pending_receivable;
     std::vector<BrokerSettlement> settlement_rows;  // active per-date settlement rows (e.g. TW T=0/1/2)
     bool settlement_verified{true};
+    // True ONLY when the broker returned a non-null settlement payload that failed structural/row parsing
+    // (non-array or row missing amount/currency). Ledger-compensated fallback is FORBIDDEN when malformed!
+    bool settlement_payload_malformed{false};
     // Scrubbed, human-readable diagnostic reason whenever settlement_verified == false (empty when verified).
     std::string settlement_error;
     // True for prefunded sub-brokerage accounts (e.g. SinoPac US H-account IntlAccountBalance) where `total_cash`

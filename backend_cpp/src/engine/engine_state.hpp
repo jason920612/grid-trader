@@ -40,6 +40,18 @@ struct BalanceCache {
     std::int64_t fail_until_mono_ms{0};
     std::optional<std::int64_t> last_settle_warn_mono_ms;
     std::string last_settle_warn_reason;
+    // Ledger-compensated settlement fallback cache (valid only when settlements() endpoint fails while
+    // account_balance + list_all_trades + list_positions + local ledger are all freshly verified consistent).
+    bool settlement_fallback_active{false};
+    std::int64_t fallback_verified_mono_ms{0};
+    std::int64_t fallback_fail_until_mono_ms{0};
+    std::int64_t fallback_session_gen{-1};
+    std::uint64_t fallback_bal_gen{0};
+    std::size_t fallback_positions_checked{0};
+    std::size_t fallback_trades_checked{0};
+    std::string fallback_fail_reason;
+    std::optional<std::int64_t> last_fallback_log_mono_ms;
+    std::string last_fallback_log_reason;
     std::optional<Money> last_observed_avail;
     std::optional<Money> last_observed_earmark;
     std::vector<std::pair<std::string, PostSnapBuy>> post_snap;  // insertion order (Python dict)

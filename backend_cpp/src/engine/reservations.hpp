@@ -32,7 +32,7 @@ struct ReservationExclusions {
 struct BuyReservations {
     Money all;             // every reserved BUY (net incl. fees)
     Money unconfirmed;     // not yet visible in the broker's buying power
-    Money broker_open;     // confirmed/post-snap BUY orders currently held at broker (excludes local Queued comps)
+    Money broker_open;     // confirmed BUY orders reflected in broker buying power (excludes local Queued comps and unabsorbed post_snap BUYs)
     Money open_buy_gross;  // running extra monthly volume (US fee tier)
     // M4-Fix-1 P0-1: an open (or Unknown / NeedsReview) limit-less MKT BUY that could not be priced from its persisted
     // reservation price, its pre-write notional nor a live reference.  The cash gate fails CLOSED while it is set.
@@ -48,8 +48,10 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
                                  const ReservationExclusions& ex = {}, bool read_only = false);
 // SinoPac US H-account `buying_power` (`raw_avail`) reserves 0.15% statutory rate on active BUY orders (vs promo
 // `fee_rate_pct` in `all_res`) and retains initial limit_price * filled_qty (+0.15%) intraday on today's BUY fills.
+// Set `include_fill_limit_spread = false` on sync write paths so broker EOD spread release never mints fake cash.
 Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSettings& s,
-                                       const ReservationExclusions& ex = {});
+                                       const ReservationExclusions& ex = {},
+                                       bool include_fill_limit_spread = true);
 // _get_free_broker_cash_usd: max(pools.broker_cash - all reservations, 0), 2 dp.
 Money free_local_cash(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex = {});
 

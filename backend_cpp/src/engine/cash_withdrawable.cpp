@@ -258,12 +258,10 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     const LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, local_expected, Money{}, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
         pf.unposted_sell, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay);
-    if (using_fallback) {
-        const Money tol = tolerance_of(s);
-        if (const auto hold_err = check_us_fallback_hold_within_tol(
-                ctx, s, *bal, bnd.effective_payable, pf.unposted_sell.value_or(Money{}), {}, res, tol, false)) {
-            return fail_closed(*hold_err + "，為防透支或違約交割暫不顯示可安全轉出金額");
-        }
+    if (const auto hold_err = validate_balance_maintenance_or_fallback_hold(
+            ctx, s, *bal, local_expected, pf_pay.value_or(payable), bnd.effective_payable,
+            pf.unposted_sell.value_or(Money{}), {}, res, tolerance_of(s), using_fallback, false)) {
+        return fail_closed(*hold_err + "，為防透支或違約交割暫不顯示可安全轉出金額");
     }
 
     Money safe_payable = bnd.effective_payable;
@@ -402,18 +400,22 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
         }
     }
     const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, *bal);
+    const Money recv = r2(max_money(bal->pending_receivable, max_money(r2(bal->pending_settlement), Money{})));
+    const std::optional<Money> ack_unposted =
+        (pf.us_sell && pf.us_sell->unkeyed_fallback && recv.is_positive())
+            ? std::optional<Money>(r2(max_money(pf.us_sell->future_sell - recv, Money{})))
+            : pf.unposted_sell;
     const Money pf_buy = bal->buy_settlements_prefunded ? pf.recent_buy_fills : recent.first;
     const std::optional<Money> pf_pay = bal->buy_settlements_prefunded ? std::optional<Money>(pf.payable) : std::nullopt;
     const LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, prev_total, prev_skimmed, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
-        pf.unposted_sell, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay);
+        ack_unposted, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay);
     const Money tol = tolerance_of(s);
-    if (using_fallback && bal->buy_settlements_prefunded) {
-        const Money sell_cr = pf.unposted_sell.value_or(Money{});
-        const Money uhold = us_fallback_unexplained_hold(ctx, s, res, *bal, bnd.effective_payable, sell_cr);
-        if (uhold > tol) {
-            throw EngineError("補償模式偵測到未明購買力圈存差額（" + cur + fmt2(uhold) + "），禁止對齊資金短少以免誤判金額");
-        }
+    const Money raw_pay = r2(max_money(bal->pending_payable, max_money(-r2(bal->pending_settlement), Money{})));
+    if (const auto hold_err = validate_balance_maintenance_or_fallback_hold(
+            ctx, s, *bal, prev_total, pf_pay.value_or(raw_pay), bnd.effective_payable,
+            ack_unposted.value_or(Money{}), {}, res, tol, using_fallback, false)) {
+        throw EngineError(*hold_err + "，禁止對齊資金短少以免誤判金額或覆寫本機帳本");
     }
 
     // D01-P1-1: never clamp target_total up to 0 (negative T+2 settlement overdrafts must stay visible & allow

@@ -99,6 +99,7 @@ struct SettledTotalEval {
     Money pend;
     Money payable;
     Money receivable;
+    Money verified_payable;
     Money effective_payable;
     Money eff_total;
     Money sync_eff_total;
@@ -120,6 +121,7 @@ SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfil
     ev.pend = r2(bal.pending_settlement);
     ev.payable = r2(max_money(bal.pending_payable, max_money(-ev.pend, Money{})));
     ev.receivable = r2(max_money(bal.pending_receivable, max_money(ev.pend, Money{})));
+    ev.verified_payable = ev.payable;
     ev.eff_total = r2(ev.total + ev.pend);
     ev.diff = r2(ev.eff_total - local_expected);
     ev.adjusted = ev.diff;
@@ -137,6 +139,7 @@ SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfil
             pf = prefunded_settlement_inputs(ctx, bal);
             ev.us_s = pf->us_sell;
             us_unposted = pf->unposted_sell;
+            if (bal.buy_settlements_prefunded) ev.verified_payable = pf->payable;
         }
         const Money local_free = r2(max_money(pools.broker_cash_usd - res.all, Money{}));
         const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s);
@@ -314,6 +317,15 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
         using_fallback = true;
         absorb_post_snap_from_balance(ctx, *bal);
     } else {
+        if (const auto zero_err = reject_verified_zero_balance_maintenance(ctx, *bal)) {
+            rep.status = "unverified";
+            rep.json["status"] = rep.status;
+            rep.json["diff_usd"] = money_json(Money{});
+            rep.json["adjusted_diff_usd"] = money_json(Money{});
+            rep.json["message"] = *zero_err;
+            ctx.last_cash_report() = rep;
+            return rep;
+        }
         note_settlement_verification(ctx, *bal, false);
         seed_live_balance_cache(ctx, *bal, std::nullopt, false);
     }
@@ -324,26 +336,30 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     rep.json["broker_total_cash_usd"] = money_json(total);
     rep.json["local_reserved_buy_usd"] = money_json(res.all);
     SettledTotalEval ev = evaluate_settled_totals(ctx, prof, s, pools, res, confirmed_res, skimmed, local_expected, *bal);
-    if (using_fallback) {
-        std::optional<std::string> hold_err;
-        if (ev.fills_failed) {
-            hold_err = std::string("無法讀取近期成交明細以驗證未明圈存");
-        } else {
-            const Money unp = ev.us_s ? ev.us_s->unposted_sell_credit : Money{};
-            hold_err = check_us_fallback_hold_within_tol(ctx, s, *bal, ev.effective_payable, unp, {}, res, tol, true);
-        }
+    {
+        const Money unp = ev.us_s ? ev.us_s->unposted_sell_credit : Money{};
+        const std::optional<std::string> hold_err =
+            (using_fallback && ev.fills_failed)
+                ? std::optional<std::string>("無法讀取近期成交明細以驗證未明圈存")
+                : validate_balance_maintenance_or_fallback_hold(ctx, s, *bal, local_expected, ev.verified_payable,
+                                                                ev.effective_payable, unp, {}, res, tol, using_fallback, true);
         if (hold_err) {
-            note_settlement_verification(ctx, *bal, false, *hold_err);
+            if (using_fallback) note_settlement_verification(ctx, *bal, false, *hold_err);
             rep.status = "unverified";
             rep.json["status"] = rep.status;
             rep.json["diff_usd"] = money_json(Money{});
             rep.json["adjusted_diff_usd"] = money_json(Money{});
             const std::string why = bal->settlement_error.empty() ? std::string("settlements 查詢異常") : bal->settlement_error;
-            rep.json["message"] = "券商 " + settle + " 未交割款明細暫無法確認（" + why + "；" + *hold_err + "），暫停資金差額判定與自動對齊，待恢復後自動重對帳";
+            rep.json["message"] = using_fallback
+                                      ? ("券商 " + settle + " 未交割款明細暫無法確認（" + why + "；" + *hold_err +
+                                         "），暫停資金差額判定與自動對齊，待恢復後自動重對帳")
+                                      : *hold_err;
             ctx.last_cash_report() = rep;
             return rep;
         }
-        note_settlement_verification(ctx, *bal, true, "", fb_verdict.positions_checked, fb_verdict.trades_checked);
+        if (using_fallback) {
+            note_settlement_verification(ctx, *bal, true, "", fb_verdict.positions_checked, fb_verdict.trades_checked);
+        }
     }
     bool mismatch = abs_money(ev.adjusted) > tol;
     bool auto_synced = false;
@@ -621,11 +637,20 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
             const PrefundedBalanceNet pn =
                 compute_prefunded_balance_net(broker_total, raw_avail, res.broker_open, pf.payable, receivable,
                                               sync_unposted_sell, pf.recent_buy_fills, bp_headroom);
-            if (using_fallback) {
+            if (!using_fallback) {
+                const storage::AccountPools cur_p = ctx.pools();
+                const Money cur_loc =
+                    r2(max_money(cur_p.broker_cash_usd, Money{}) + max_money(cur_p.skimmed_cash_pool_usd, Money{}));
+                if (const auto zero_err = detect_suspected_zero_balance_maintenance(ctx, bal, cur_loc, pf.payable, tolerance_of(s))) {
+                    mark_zero_balance_maintenance_unverified(ctx, bal, *zero_err);
+                    throw EngineError(*zero_err);
+                }
+            } else {
                 if (sync_unposted_sell.is_positive()) {
                     throw EngineError("目前尚有未交割賣出成交，且券商未交割明細異常，暫不支援補償覆寫交割戶餘額");
                 }
-                const Money uhold = us_fallback_unexplained_hold(ctx, s, res, bal, pn.effective_payable);
+                const Money uhold = us_fallback_unexplained_hold(ctx, s, res, bal, pn.effective_payable,
+                                                                 r2(receivable + sync_unposted_sell));
                 if (uhold > tolerance_of(s)) {
                     throw EngineError("偵測到未明購買力圈存差額（" + cur + fmt2(uhold) + "），補償模式禁止覆寫本機交割戶餘額");
                 }

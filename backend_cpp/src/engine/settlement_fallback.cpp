@@ -19,6 +19,10 @@ const Ratio kShareEps = Ratio::from_raw(100);  // 1e-6 share
 
 Json ratio_json(Ratio r) { return storage::codec::raw_to_json(r.raw(), Ratio::kDecimals); }
 Ratio abs_ratio(Ratio r) { return r.is_negative() ? -r : r; }
+Money fallback_tolerance(const storage::AppSettings& s) noexcept {
+    return max_money(s.cash_reconcile_tolerance_usd.is_zero() ? Money::from_units(1) : s.cash_reconcile_tolerance_usd,
+                     kCent);
+}
 
 bool is_broker_working(broker::TradeStatus s) noexcept {
     switch (s) {
@@ -221,6 +225,93 @@ Money us_fallback_unexplained_hold(EngineContext& ctx, const storage::AppSetting
     return max_money(down_hold, up_surplus);
 }
 
+std::optional<std::string> detect_suspected_zero_balance_maintenance(EngineContext& ctx,
+                                                                     const broker::BrokerAccountBalance& bal,
+                                                                     Money local_cash,
+                                                                     Money verified_or_unsettled_payable,
+                                                                     Money tol) {
+    if (core::text::ascii_upper(bal.currency) != ctx.profile().currency()) return std::nullopt;
+    const bool zero_avail = bal.available_cash.is_zero();
+    const bool zero_total = !bal.total_cash || bal.total_cash->is_zero();
+    if (!zero_avail || !zero_total) return std::nullopt;
+    const std::string cur(ctx.profile().cur());
+    if (!bal.settlement_verified) {
+        const Money min_guard = max_money(tol, Money::from_units(25));
+        if (local_cash > min_guard || verified_or_unsettled_payable > tol) {
+            return "券商交割戶同時回傳可用與總餘額皆為 0.00（與本機帳本 " + cur + fmt2(local_cash) +
+                   " 差額過大，疑似夜間／假日銀行例行維護），暫停帳本補償試算並保持買進鎖定";
+        }
+        return std::nullopt;
+    }
+    if (bal.buy_settlements_prefunded && bal.total_cash && verified_or_unsettled_payable > tol) {
+        return "券商回傳可用與總餘額皆為 0.00，但已確認仍有未交割買進應付款 " + cur +
+               fmt2(verified_or_unsettled_payable) + "（疑似銀行例行維護），暫停對帳覆寫並保持買進鎖定";
+    }
+    return std::nullopt;
+}
+
+void mark_zero_balance_maintenance_unverified(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                              const std::string& reason) {
+    auto& c = ctx.balance();
+    const std::int64_t now_m = ctx.mono_ms();
+    // CRO-P3-02: never slide fail_until_mono_ms forward when hitting cached_unverified inside the 10s fail window.
+    const bool refresh_fail_ttl = c.verified.has_value() || c.fail_until_mono_ms == 0 || now_m >= c.fail_until_mono_ms;
+    c.verified.reset();
+    c.unverified = bal;
+    c.settlement_fallback_active = false;
+    if (refresh_fail_ttl) c.fail_until_mono_ms = now_m + kFallbackFailTtlMs;
+    c.last_fallback_log_mono_ms.reset();
+    c.last_fallback_log_reason.clear();
+    if (!c.last_settle_warn_mono_ms || c.last_settle_warn_reason != reason ||
+        (now_m - *c.last_settle_warn_mono_ms) >= 60'000) {
+        c.last_settle_warn_mono_ms = now_m;
+        c.last_settle_warn_reason = reason;
+        log_event(core::LogLevel::Warn, "settlement_unverified",
+                  {{"account", std::string(core::to_string(ctx.account()))},
+                   {"currency", bal.currency},
+                   {"reason", reason}});
+    }
+}
+
+std::optional<std::string> reject_verified_zero_balance_maintenance(EngineContext& ctx,
+                                                                      const broker::BrokerAccountBalance& bal) {
+    if (!bal.settlement_verified || !bal.buy_settlements_prefunded || !bal.total_cash || !bal.available_cash.is_zero() ||
+        !bal.total_cash->is_zero()) {
+        return std::nullopt;
+    }
+    const storage::AccountPools cur_pools = ctx.pools();
+    const Money local_cash = r2(max_money(cur_pools.broker_cash_usd, Money{}) +
+                                max_money(cur_pools.skimmed_cash_pool_usd, Money{}));
+    Money vpay = r2(max_money(bal.pending_payable, max_money(-r2(bal.pending_settlement), Money{})));
+    try {
+        vpay = prefunded_settlement_inputs(ctx, bal).payable;
+    } catch (const std::exception&) {
+    }
+    if (const auto zero_err =
+            detect_suspected_zero_balance_maintenance(ctx, bal, local_cash, vpay, fallback_tolerance(ctx.settings()))) {
+        mark_zero_balance_maintenance_unverified(ctx, bal, *zero_err);
+        return zero_err;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> validate_balance_maintenance_or_fallback_hold(
+    EngineContext& ctx, const storage::AppSettings& s, const broker::BrokerAccountBalance& bal, Money local_cash,
+    Money verified_payable, Money effective_payable, Money unposted_sell, const ReservationExclusions& cur_ex,
+    const BuyReservations& cur_res, Money tol, bool using_fallback, bool read_only) {
+    if (!using_fallback) {
+        if (bal.settlement_verified) {
+            if (const auto zero_err = detect_suspected_zero_balance_maintenance(ctx, bal, local_cash, verified_payable, tol)) {
+                mark_zero_balance_maintenance_unverified(ctx, bal, *zero_err);
+                return zero_err;
+            }
+        }
+        return std::nullopt;
+    }
+    return check_us_fallback_hold_within_tol(ctx, s, bal, effective_payable, unposted_sell, cur_ex, cur_res, tol,
+                                             read_only);
+}
+
 std::optional<std::string> check_us_fallback_hold_within_tol(EngineContext& ctx, const storage::AppSettings& s,
                                                              const broker::BrokerAccountBalance& bal,
                                                              Money effective_payable, Money unposted_sell,
@@ -258,6 +349,19 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
     // P1-01: post-settlement accounts (e.g. TW T+2) do NOT reserve pending obligations in bank cash; FORBIDDEN in fallback!
     if (!bal.buy_settlements_prefunded || !bal.total_cash.has_value()) {
         return {false, 0, 0, "僅預扣制帳戶且具備總餘額／購買力欄位時支援帳本補償；非預扣制帳戶維持嚴格鎖定以防違約交割"};
+    }
+    const storage::AccountPools cur_pools = ctx.pools();
+    const Money local_cash = r2(max_money(cur_pools.broker_cash_usd, Money{}) +
+                                max_money(cur_pools.skimmed_cash_pool_usd, Money{}));
+    Money recent_buy;
+    try {
+        recent_buy = recent_unsettled_fill_cashflows(ctx, 0, 0).first;
+    } catch (const std::exception&) {
+        return {false, 0, 0, "無法讀取近期成交明細以驗證餘額與交割狀態"};
+    }
+    if (const auto zero_err =
+            detect_suspected_zero_balance_maintenance(ctx, bal, local_cash, recent_buy, fallback_tolerance(ctx.settings()))) {
+        return {false, 0, 0, *zero_err};
     }
 
     const auto open_safe = ctx.db().list_open_orders_safe();

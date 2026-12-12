@@ -678,9 +678,9 @@ TEST_CASE("P1-03: post_snap Submitted orders excluded from broker_open so consec
     // settled free = min(avail 11661.73 - 5004, tot 22937.67 - 16265.51) = 6657.73 (NO +4,838.77 inflation!)
     CHECK(wd10["safe_withdrawable_usd"].get<double>() == doctest::Approx(6657.73));
     CHECK_FALSE(engine::evaluate_buy_cash_gate(*e.ctx, money("6700.00")).allowed);
-
-    // Real external -$4,000 withdrawal while raw_avail dropped < $5,000 (post_snap still retains ord10):
-    // on fresh broker probe, MUST still detect -$4,000 CashMismatch (NOT masked by ord10 erasing $4,838.77 payable)!
+    // D01-P1-01: Advance past 30s balance TTL + real external -$4,000 withdrawal while raw_avail dropped < $5,000:
+    // prefunded !closed_pending_drop ord10 MUST remain in post_snap and MUST still detect -$4,000 CashMismatch!
+    e.clock.advance_ms(35'000);
     bal.total_cash = money("23776.44");
     bal.available_cash = money("7661.73");
     e.mock->balance = bal;
@@ -728,6 +728,72 @@ TEST_CASE("D01-P2-1 & D01-P2-2: wide limit spread release does not mint cash in 
     bal.settlement_verified = false;
     bal.settlement_error = "code: 502";
     CHECK_FALSE(engine::evaluate_settlement_fallback(*e.ctx, bal, {true, true, std::nullopt, 0}).allowed);
+}
+
+TEST_CASE("Bank maintenance 0.00/0.00 blocks fallback, preserves ledger, and Rule 6 auto-recovers when bank resumes") {
+    m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-12", 13, 8), false);  // Sunday 02:08 CST == Sat 13:08 ET
+    e.settings.strict_live_balance_check = true;
+    e.settings.auto_sync_broker_cash = true;
+    e.settings.fee_rate_pct = ratio("0.08");
+    add_buy_fill(e, "ord-fri", "BRK-FRI", "SPCX", 35, "138.23", "138.1399", "4834.90", "3.87", "2026-12-11", "2026-12-11T14:32:10Z");
+    set_manual_holding(e, "SPCX", 74, "134.50");
+    e.set_cash(money("22937.67"));
+    e.mock->live_balance_check = true;
+    e.mock->positions = std::vector<broker::BrokerPosition>{make_pos("SPCX", 74, "134.50")};
+
+    // Phase 1: SinoPac Sunday maintenance (502 GTRA + balance 0.00/0.00) must NOT enter fallback or report -$22,937.67 mismatch.
+    e.mock->balance = make_us_outage_bal("0.00", "0.00");
+    CHECK_FALSE(engine::evaluate_settlement_fallback(*e.ctx, *e.mock->balance, {true, true, std::nullopt, 0}).allowed);
+    const Json r1 = engine::reconcile_positions(*e.ctx);
+    CHECK(r1.value("status", "") == "matched");
+    CHECK(r1["cash"].value("status", "") == "unverified");
+    CHECK(r1["cash"].value("settlement_fallback", false) == false);
+    CHECK(e.ctx->pools().broker_cash_usd == money("22937.67"));
+    const auto g1 = engine::evaluate_buy_cash_gate(*e.ctx, money("100.00"));
+    CHECK_FALSE(g1.allowed);
+    CHECK(g1.block_code == engine::BlockCode::BalanceUnavailable);
+    CHECK(engine::compute_safe_withdrawable(*e.ctx, true).value("broker_verified", true) == false);
+    CHECK_THROWS_AS(engine::acknowledge_cash_deficit(*e.ctx, "維護測試", false, "idem-m-01"), engine::EngineError);
+    CHECK_THROWS_AS(engine::apply_broker_cash_sync(*e.ctx), engine::EngineError);
+    // Phase 2: Securities settlements() recovers returning -$4,838.77 while bank gateway still reports 0.00/0.00.
+    e.clock.advance_ms(15'000);
+    broker::BrokerAccountBalance bal_v0;
+    bal_v0.currency = "USD";
+    bal_v0.available_cash = money("0.00");
+    bal_v0.total_cash = money("0.00");
+    bal_v0.pending_settlement = money("-4838.77");
+    bal_v0.pending_payable = money("4838.77");
+    bal_v0.settlement_verified = true;
+    bal_v0.buy_settlements_prefunded = true;
+    bal_v0.settlement_rows = {broker::BrokerSettlement{"2026-12-14", money("-4838.77"), std::nullopt, "USD"}};
+    e.mock->balance = bal_v0;
+    const Json r2 = engine::reconcile_positions(*e.ctx);
+    CHECK(r2.value("status", "") == "matched");
+    CHECK(r2["cash"].value("status", "") == "unverified");
+    CHECK_FALSE(engine::evaluate_buy_cash_gate(*e.ctx, money("100.00")).allowed);
+    CHECK(engine::compute_safe_withdrawable(*e.ctx, true).value("broker_verified", true) == false);
+    CHECK_THROWS_AS(engine::acknowledge_cash_deficit(*e.ctx, "維護測試2", false, "idem-m-02"), engine::EngineError);
+    // Phase 3 (Rule 6 Auto-Recovery): Bank maintenance finishes returning 22931.13 / 27776.44 -> auto-recovers.
+    e.clock.advance_ms(35'000);
+    bal_v0.available_cash = money("22931.13");
+    bal_v0.total_cash = money("27776.44");
+    e.mock->balance = bal_v0;
+    const Json r3 = engine::reconcile_positions(*e.ctx);
+    CHECK(r3["cash"].value("status", "") == "matched");
+    CHECK(r3["cash"].value("effective_broker_cash_usd", 0.0) == doctest::Approx(22937.67));
+    CHECK(engine::evaluate_buy_cash_gate(*e.ctx, money("100.00")).allowed);
+    CHECK(engine::compute_safe_withdrawable(*e.ctx, true).value("broker_verified", false) == true);
+    // Control: Genuine 100% cash withdrawal with verified empty settlements (payable == 0) STILL detects CashMismatch.
+    e.clock.advance_ms(35'000);
+    bal_v0.pending_settlement = money("0.00");
+    bal_v0.pending_payable = money("0.00");
+    bal_v0.settlement_rows.clear();
+    bal_v0.available_cash = money("0.00");
+    bal_v0.total_cash = money("0.00");
+    e.mock->balance = bal_v0;
+    const Json r4 = engine::reconcile_positions(*e.ctx);
+    CHECK(r4["cash"].value("status", "") == "mismatch");
+    CHECK(r4["cash"].value("adjusted_diff_usd", 0.0) == doctest::Approx(-22937.67));
 }
 
 }  // namespace

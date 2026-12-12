@@ -51,7 +51,7 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
 // Set `include_fill_limit_spread = false` on sync write paths so broker EOD spread release never mints fake cash.
 Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSettings& s,
                                        const ReservationExclusions& ex = {},
-                                       bool include_fill_limit_spread = true);
+                                       bool include_fill_limit_spread = false);
 // _get_free_broker_cash_usd: max(pools.broker_cash - all reservations, 0), 2 dp.
 Money free_local_cash(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex = {});
 

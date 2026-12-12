@@ -281,9 +281,9 @@ void absorb_post_snap_from_balance(EngineContext& ctx, const broker::BrokerAccou
                 continue;
             }
             if (meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 60'000) continue;
-            // D01-P2-02: unidirectional drop check so external deposits / unrelated cancels never clear post_snap early.
-            if (!meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 30'000 &&
-                (bal.total_cash.has_value() || (*meta.recorded_at_avail - avail) > kFiveCents)) {
+            // D01-P1-01: prefunded open BUY orders reduce broker available_cash, so !closed_pending_drop MUST stay
+            // unconfirmed until real credit absorption (or order completion/cancel), NEVER auto-expiring at 30s.
+            if (!meta.closed_pending_drop && !bal.buy_settlements_prefunded && now_m - meta.submit_mono_ms >= 30'000) {
                 continue;
             }
             kept.emplace_back(oid, meta);
@@ -388,6 +388,7 @@ std::pair<std::optional<broker::BrokerAccountBalance>, std::string> live_balance
         if (fb.allowed && !read_only) absorb_post_snap_from_balance(ctx, *bal);
         return {bal, "live"};
     }
+    if (reject_verified_zero_balance_maintenance(ctx, *bal)) return {bal, "live"};
     note_settlement_verification(ctx, *bal, false);
     seed_live_balance_cache(ctx, *bal, fetch_gen, read_only);
     return {bal, "live"};
@@ -617,11 +618,11 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
         us_pf ? us_pf->unposted_sell : std::nullopt, bp_headroom, res.broker_open, pf_pay);
-    if (using_settlement_fallback) {
-        const Money unp = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
-        if (const auto hold_err = check_us_fallback_hold_within_tol(ctx, s, *bal, bnd.effective_payable, unp, opt.ex, res, tol, opt.read_only)) {
-            return unavailable("防違約安全閘門：" + *hold_err + "，已暫停買進（待明細恢復或查核通過後自動解除）");
-        }
+    const Money vpay = pf_pay ? *pf_pay : bnd.effective_payable;
+    const Money unp = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
+    if (const auto err = validate_balance_maintenance_or_fallback_hold(
+            ctx, s, *bal, local_expected_total, vpay, bnd.effective_payable, unp, opt.ex, res, tol, using_settlement_fallback, opt.read_only)) {
+        return unavailable("防違約安全閘門：" + *err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
     }
     bool deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
     if (!opt.read_only && src == "cached" &&
@@ -668,11 +669,11 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
                                               f_buy, recent.second, tw_p, us_pf ? us_pf->unposted_sell : std::nullopt,
                                               fresh_bp, res.broker_open, f_pay);
-            if (using_settlement_fallback) {
-                const Money unp2 = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
-                if (const auto hold_err = check_us_fallback_hold_within_tol(ctx, s, *bal, bnd.effective_payable, unp2, opt.ex, res, tol, false)) {
-                    return unavailable("防違約安全閘門：" + *hold_err + "，已暫停買進（待明細恢復或查核通過後自動解除）");
-                }
+            const Money vpay2 = f_pay ? *f_pay : bnd.effective_payable;
+            const Money unp2 = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
+            if (const auto err = validate_balance_maintenance_or_fallback_hold(
+                    ctx, s, *bal, local_expected_total, vpay2, bnd.effective_payable, unp2, opt.ex, res, tol, using_settlement_fallback, false)) {
+                return unavailable("防違約安全閘門：" + *err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
             }
             deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
         }

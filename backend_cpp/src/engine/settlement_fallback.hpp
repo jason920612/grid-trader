@@ -57,6 +57,32 @@ struct SettlementFallbackVerdict {
 SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                                        const SettlementFallbackOptions& opt = {});
 
+// Detects bank-maintenance zeroed balance responses (available == 0 && total == 0) that contradict either:
+//   (a) non-trivial local cash (> max(tol, $25)) or unsettled buy obligations (> tol) when !settlement_verified, OR
+//   (b) broker-confirmed non-zero pending buy payable (> tol) on a prefunded account when settlement_verified == true.
+std::optional<std::string> detect_suspected_zero_balance_maintenance(EngineContext& ctx,
+                                                                     const broker::BrokerAccountBalance& bal,
+                                                                     Money local_cash,
+                                                                     Money verified_or_unsettled_payable,
+                                                                     Money tol);
+
+// Updates BalanceCache + emits throttled Warn: settlement_unverified for suspected bank-maintenance 0.00 responses so
+// monitor.cpp maintains 30s Rule 6 recovery probing and clears cleanly once the bank API restores real balances.
+void mark_zero_balance_maintenance_unverified(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                              const std::string& reason);
+
+// CRO-P3-01: Checks whether a settlement_verified == true balance is a 0.00/0.00 bank-maintenance contradiction
+// BEFORE seed_live_balance_cache / absorb_post_snap_from_balance can run on avail=0.00.
+std::optional<std::string> reject_verified_zero_balance_maintenance(EngineContext& ctx,
+                                                                      const broker::BrokerAccountBalance& bal);
+
+// Unified post-eval gate shared across cash_gate, cash_withdrawable, and cash_sync: validates Criterion (b) when
+// settlement_verified == true, or check_us_fallback_hold_within_tol when using_fallback == true.
+std::optional<std::string> validate_balance_maintenance_or_fallback_hold(
+    EngineContext& ctx, const storage::AppSettings& s, const broker::BrokerAccountBalance& bal, Money local_cash,
+    Money verified_payable, Money effective_payable, Money unposted_sell, const ReservationExclusions& cur_ex,
+    const BuyReservations& cur_res, Money tol, bool using_fallback, bool read_only = false);
+
 // SinoPac US H-account 0.15% statutory earmark headroom across at-broker open BUYs AND all unsettled US BUY fills
 // (settle > today NY includes limit_price spread; settle == today NY pre-open grants fee-rate diff on filled cost only).
 Money us_unsettled_buy_bp_headroom(EngineContext& ctx, const storage::AppSettings& s,

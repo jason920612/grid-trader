@@ -72,7 +72,8 @@ UsSellSettlement us_sell_settlement(EngineContext& ctx, const broker::BrokerAcco
         out.future_sell = r2(future_sell);
         return out;
     }
-    // V-P1-01: unkeyed broker receivable absorbs T-1 sells first; any excess offsets today's T+0 future sells.
+    // V-P1-01 + V-P1-02: unkeyed broker receivable absorbs T-1 sells first; any excess offsets today's T+0 future sells
+    // (write paths in cash_sync.cpp separately apply conservative max(future_sell - receivable, 0) to prevent cash minting).
     const Money recv_for_future = mmax(receivable - t0_sell, Money{});
     const Money unposted_future = mmax(future_sell - recv_for_future, Money{});
     out.unposted_sell_credit = r2(unposted_future);

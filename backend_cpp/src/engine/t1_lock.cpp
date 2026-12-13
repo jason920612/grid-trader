@@ -115,8 +115,10 @@ SellLockReport bot_sell_lock(EngineContext& ctx, const storage::BotConfig& bot, 
     r.held = bot.total_shares;
     const bool tw = ctx.market() == core::Market::TW;
     r.t0_locked = tw ? t0_locked(ctx, T0Owner{bot.id, false, std::nullopt, ""}) : Shares{};
-    r.reserved = reserved_bot_sell_shares(ctx, bot.id, {}, exclude_comp_id);
-    r.local_free = max_shares(r.held - r.t0_locked - r.reserved, Shares{});
+    const BotSellReservations bsr = reserved_bot_sell_split(ctx, bot.id, {}, exclude_comp_id);
+    r.reserved = bsr.total;
+    r.local_free = tw ? max_shares(r.held - bsr.today - max_shares(bsr.future, r.t0_locked), Shares{})
+                      : max_shares(r.held - bsr.total, Shares{});
     r.sellable = free_bot_sell_shares(ctx, bot, {}, exclude_comp_id, true);
     fill_broker_side(ctx, r);
     r.odd_lot_truncation = tw && r.broker_cap && !r.broker_cap->is_positive() && odd_lot_yd_truncation_suspect(ctx, r.symbol, r.local_free);
@@ -130,8 +132,10 @@ SellLockReport manual_sell_lock(EngineContext& ctx, const std::string& symbol, c
     r.held = pos ? pos->shares : Shares{};
     const bool tw = ctx.market() == core::Market::TW;
     r.t0_locked = tw ? t0_locked(ctx, T0Owner{std::nullopt, true, std::nullopt, symbol}) : Shares{};
-    r.reserved = reserved_manual_sell_shares(ctx, symbol, exclude_comp_id);
-    r.local_free = max_shares(r.held - r.t0_locked - r.reserved, Shares{});
+    const ManualSellReservations msr = reserved_manual_sell_split(ctx, symbol, exclude_comp_id);
+    r.reserved = msr.total;
+    r.local_free = tw ? max_shares(r.held - msr.today - max_shares(msr.future, r.t0_locked), Shares{})
+                      : max_shares(r.held - msr.total, Shares{});
     r.sellable = free_manual_sell_shares(ctx, symbol, exclude_comp_id);
     fill_broker_side(ctx, r);
     r.odd_lot_truncation = tw && r.broker_cap && !r.broker_cap->is_positive() && odd_lot_yd_truncation_suspect(ctx, r.symbol, r.local_free);

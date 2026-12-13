@@ -38,6 +38,9 @@ struct CashGateOptions {
     // M5-Fix P1-A: a user action whose order origin is an engine leg (the manual one-tap BUY that locks a waiting
     // tranche): its deficit-driven forced refresh is never subject to the internal forced-refresh throttle.
     bool user_initiated{false};
+    // Manual Spot / Custom ETF BUY protection: deduct untriggered waiting buy reserve of active bots when
+    // settings.protect_active_bot_reserve is enabled (never set for automated bot legs).
+    bool reserve_active_bots{false};
 };
 
 struct CashGateResult {
@@ -51,6 +54,9 @@ struct CashGateResult {
     std::optional<Money> broker_available;
     std::optional<Money> broker_earmark;
     Money effective_free;
+    Money active_bots_waiting;  // untriggered reserve of active bots (inspected when reserve_active_bots is true)
+    Money active_bots_reserve;  // amount actually deducted (= active_bots_waiting iff protect_active_bot_reserve)
+    bool blocked_only_by_bot_reserve{false};  // true when account cash is sufficient without bot-reserve protection
     std::string balance_source;  // paper | simulated | local_only | live | cached | cached_unverified | unavailable
 };
 

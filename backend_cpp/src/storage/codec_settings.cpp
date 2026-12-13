@@ -61,6 +61,7 @@ AppSettings decode_settings(const Json& j) {
     s.auto_sync_broker_cash = r.boolean("auto_sync_broker_cash", false);
     s.strict_live_balance_check = r.boolean("strict_live_balance_check", true);
     s.block_buy_on_cash_mismatch = r.boolean("block_buy_on_cash_mismatch", true);
+    s.protect_active_bot_reserve = r.boolean("protect_active_bot_reserve", true);
     s.buy_cash_buffer_pct = r.dec<Ratio>("buy_cash_buffer_pct", s.buy_cash_buffer_pct, range(0.0, 20.0));
     s.shioaji_api_key = r.str("shioaji_api_key", "");
     s.shioaji_secret_key = r.str("shioaji_secret_key", "");
@@ -96,7 +97,8 @@ Json encode_settings(const AppSettings& s) {
     w.dec("cash_reconcile_tolerance_usd", s.cash_reconcile_tolerance_usd);
     w.boolean("auto_sync_broker_cash", s.auto_sync_broker_cash);
     w.boolean("strict_live_balance_check", s.strict_live_balance_check);
-    w.boolean("block_buy_on_cash_mismatch", s.block_buy_on_cash_mismatch).dec("buy_cash_buffer_pct", s.buy_cash_buffer_pct);
+    w.boolean("block_buy_on_cash_mismatch", s.block_buy_on_cash_mismatch);
+    w.boolean("protect_active_bot_reserve", s.protect_active_bot_reserve).dec("buy_cash_buffer_pct", s.buy_cash_buffer_pct);
     w.str("shioaji_api_key", s.shioaji_api_key).str("shioaji_secret_key", s.shioaji_secret_key);
     w.str("shioaji_ca_path", s.shioaji_ca_path).str("shioaji_ca_password", s.shioaji_ca_password);
     w.str("shioaji_person_id", s.shioaji_person_id).boolean("shioaji_simulation", s.shioaji_simulation);

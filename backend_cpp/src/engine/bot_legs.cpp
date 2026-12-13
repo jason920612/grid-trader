@@ -103,7 +103,12 @@ std::vector<storage::OrderRecord> open_tier_sell_orders(EngineContext& ctx, cons
 }
 
 bool bot_exit_active(const storage::BotConfig& bot) noexcept {
-    return bot.tp_tiers.size() >= 3 && bot.tp_tiers[2].exit_active && bot.tp_tiers[2].status != TiS::Filled;
+    if (bot.tp_tiers.size() >= 3 && bot.tp_tiers[2].exit_active && bot.tp_tiers[2].status != TiS::Filled) return true;
+    if (bot.custom_etf_id && bot.tp_tiers.size() >= 3 && bot.tp_tiers[2].tier == 3 &&
+        bot.tp_tiers[2].etf_fired_date.has_value() && bot.tp_tiers[2].status != TiS::Filled) {
+        return true;
+    }
+    return false;
 }
 
 core::BotStatus derive_active_bot_status(const storage::BotConfig& bot) noexcept {

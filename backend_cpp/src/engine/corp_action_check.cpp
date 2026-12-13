@@ -5,6 +5,7 @@
 #include "core/text.hpp"
 #include "engine/bot_lifecycle.hpp"
 #include "engine/bot_rules.hpp"
+#include "engine/cash_gate.hpp"
 #include "engine/classic_grid.hpp"
 #include "engine/position_protections_internal.hpp"
 #include "market/tick_size.hpp"
@@ -247,9 +248,9 @@ EngineEvent etf_unknown_buy_pause(EngineContext& ctx, const std::string& bot_id,
     const std::string note = cash_only ? "成分股 " + desc + " 今日除息，但無法精算合成淨值調整係數"
                                        : "成分股 " + desc + " 參考價異動未列於除權息預告（或預告暫時無法取得）";
     if (!bot->buy_paused) *bot = halt_bot_buys(ctx, bot_id, note + "，暫停買進待確認");
-    bot->buy_pause_reason = "corporate_action";
-    bot->corporate_action_note = note;
+    bot->buy_pause_reason = "corporate_action"; bot->corporate_action_note = note;
     ctx.db().save_bot(*bot, ctx.now_iso());
+    notify_local_buy_reservation_released(ctx);
     if (bot->total_shares.is_positive()) set_bot_corp_action_exit_freeze(ctx, *bot);  // V-P1-07
     ctx.touch();
     Json p{{"bot_id", bot->id}, {"bot_name", bot->name}, {"symbol", bot->symbol},
@@ -763,9 +764,9 @@ EngineEvent pause_for_corporate_action(EngineContext& ctx, const std::string& bo
     bot->is_paused = true;
     bot_transition(*bot, core::BotStatus::Paused);
     bot->pause_reason = "corporate_action";
-    bot->auto_resume_at.reset();
-    bot->corporate_action_note = note;
+    bot->auto_resume_at.reset(); bot->corporate_action_note = note;
     ctx.db().save_bot(*bot, ctx.now_iso());
+    notify_local_buy_reservation_released(ctx);
     ctx.touch();
     Json p = bot_payload(*bot, reference, close);
     p["reason"] = note + "，涉及股數變動，已暫停機器人並撤銷掛單；請確認庫存與價位後再手動恢復";
@@ -780,9 +781,9 @@ EngineEvent buy_pause_for_unknown_corporate_action(EngineContext& ctx, const std
     const std::string note = bot->symbol + " 今日參考價 NT$" + fmt2(reference) + " 與前收 NT$" + fmt2(close) + " 不符（係數 " + ratio4(reference, close) +
                              "），未列於除權息預告（或預告暫時無法取得）";
     if (!bot->buy_paused) *bot = halt_bot_buys(ctx, bot_id, note + "，暫停買進待確認");
-    bot->buy_pause_reason = "corporate_action";
-    bot->corporate_action_note = note;
+    bot->buy_pause_reason = "corporate_action"; bot->corporate_action_note = note;
     ctx.db().save_bot(*bot, ctx.now_iso());
+    notify_local_buy_reservation_released(ctx);
     if (bot->total_shares.is_positive()) set_bot_corp_action_exit_freeze(ctx, *bot);  // V-P1-07
     ctx.touch();
     Json p = bot_payload(*bot, reference, close);

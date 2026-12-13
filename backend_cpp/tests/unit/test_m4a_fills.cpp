@@ -126,7 +126,7 @@ TEST_SUITE("m4a.fills") {
     TEST_CASE("sell overfill is credited (never dropped), late fill on a cancelled order is recovered") {
         Env e(core::BrokerType::ShioajiTwSim, tpe("2026-12-07", 10), false);
         e.mock->quotes["2330"] = px("1000");
-        e.set_cash(money("1000000"));
+        e.set_cash(money("2500000"));  // leaves headroom above bot's NT$1.5M active waiting reserve for the NT$990k late-fill spot test
         auto bot = make_bot(e, "2330", 500, "1000", "500142");
         auto o = draft("2330", Action::Sell, 500, "1000", storage::OrderKind::Lmt, storage::TifType::Rod);
         o.bot_id = bot.id;

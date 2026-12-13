@@ -330,21 +330,30 @@ Shares free_etf_bot_shares(EngineContext& ctx, const storage::BotConfig& bot, co
     }
     if (row == nullptr || !row->shares.is_positive()) return Shares{};
     const EtfInflight in = etf_inflight(ctx, bot.id);
-    Shares locked;
+    const bool tw = ctx.market() == core::Market::TW;
+    const std::string today_str = tw ? tw_today(ctx) : std::string();
+    Shares today_res, future_res;
     for (const auto& o : in.orders) {
-        if (o.symbol == symbol && o.action == core::Action::Sell) locked = locked + remaining(o);
+        if (o.symbol == symbol && o.action == core::Action::Sell) today_res = today_res + remaining(o);
     }
     for (const auto& c : in.comps) {
-        if (c.symbol == symbol && c.action == core::Action::Sell && c.id != exclude_comp_id) locked = locked + c.quantity;
+        if (c.symbol == symbol && c.action == core::Action::Sell && c.id != exclude_comp_id) {
+            const Shares q = max_shares(c.quantity, Shares{});
+            const bool is_future_tw = tw && c.status == core::CompStatus::Queued && c.target_et_date &&
+                                      c.target_et_date->size() >= 10 && c.target_et_date->substr(0, 10) > today_str;
+            if (is_future_tw) future_res = future_res + q;
+            else today_res = today_res + q;
+        }
     }
-    if (ctx.market() == core::Market::TW) {
-        // Wave 2 (A3): constituent shares bought today are T+0 locked until the next trading day
+    if (tw) {
+        // Wave 2 (A3) + CRO-P1-02: future TW sell comps consume T+0-locked shares first (max(future, t0_locked)).
         T0Owner owner;
         owner.bot_id = bot.id;
         owner.symbol = symbol;
-        return t1_cap(ctx, max_shares(row->shares - locked - t0_locked(ctx, owner), Shares{}), symbol);
+        const Shares locked_t0 = t0_locked(ctx, owner);
+        return t1_cap(ctx, max_shares(row->shares - today_res - max_shares(future_res, locked_t0), Shares{}), symbol);
     }
-    return max_shares(row->shares - locked, Shares{});
+    return max_shares(row->shares - today_res - future_res, Shares{});
 }
 
 void close_etf_comp(EngineContext& ctx, storage::QueuedCompensationOrder& c, core::CompStatus status, const std::string& note) {

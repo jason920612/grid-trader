@@ -256,6 +256,7 @@ std::vector<EngineEvent> evaluate_classic_grid_bot(EngineContext& ctx, OrderGate
             bot->classic_grid->exit_reason = hit_tp ? "classic_grid_tp" : "classic_grid_sl";
             bot->buy_paused = true;
             bot = ctx.db().save_bot(*bot, ctx.now_iso());
+            notify_local_buy_reservation_released(ctx);
             ctx.touch();
             Json p = Json::object();
             p["bot_id"] = bot->id;

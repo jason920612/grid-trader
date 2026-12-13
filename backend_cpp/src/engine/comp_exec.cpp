@@ -272,6 +272,7 @@ void exec_buy(Pass& x, QueuedCompensationOrder& item, const feeds::Quote& quote,
         go.symbol = item.symbol;
         go.notify_on_block = false;
         go.read_only = true;
+        go.reserve_active_bots = true;
         const CashGateResult gate = evaluate_buy_cash_gate(ctx, gate_req, go);
         if (!gate.allowed && gate.block_code == BlockCode::InsufficientCash) {
             const Shares max_aff = max_buyable_shares(ctx, new_lmt, gate.effective_free, gate.buffer_pct, open_buy_gross, item.symbol, x.s);

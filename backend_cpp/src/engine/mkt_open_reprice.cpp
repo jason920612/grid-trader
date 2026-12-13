@@ -132,6 +132,7 @@ std::optional<EngineEvent> complete_cancelled_mkt_reprice(EngineContext& ctx, Or
         go.symbol = o->symbol;
         go.notify_on_block = false;
         go.read_only = true;
+        go.reserve_active_bots = true;
         const CashGateResult gate = evaluate_buy_cash_gate(ctx, gate_req, go);
         if (!gate.allowed) {
             if (gate.block_code == BlockCode::BalanceUnavailable || gate.block_code == BlockCode::CashMismatch) return std::nullopt;

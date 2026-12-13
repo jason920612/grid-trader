@@ -69,10 +69,12 @@ struct TradePlan {
     Ratio sell_ratio_pct;
     std::vector<PlanLeg> legs;
     Money total_buy_notional, total_sell_notional, total_fees, total_buy_net, total_sell_net, unallocated_cash;
-    Money free_cash, local_free_cash, effective_required;
+    Money free_cash, local_free_cash, effective_required, active_bots_reserve;
+    bool protect_active_bot_reserve{true};
     std::optional<Money> broker_available;
     std::string block_code;
     std::string block_reason;
+    bool blocked_only_by_bot_reserve{false};
     bool sufficient_funds{true};
     bool has_untradable{false};
     std::int64_t open_orders{0};

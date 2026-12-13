@@ -194,6 +194,34 @@ export function CustomETFTradePanel({
         .join('|'),
     [dashboard.compensation_queue]
   )
+  const activeBotsReserveSig = useMemo(
+    () =>
+      (dashboard.bots ?? [])
+        .map((b) => {
+          const t3 = b.tp_tiers?.[2]
+          const t3Sig = t3 ? `${t3.exit_active ? 1 : 0}/${t3.etf_fired_date ?? ''}/${t3.status}` : ''
+          const trSig = b.tranches
+            .map(
+              (t) =>
+                `${t.status}/${t.planned_shares}/${t.filled_shares}/${t.trigger_price}/${t.allocated_usd}/${(t.etf_legs || [])
+                  .map((l) => `${l.filled_shares}:${l.filled_value_usd}:${l.halt_reason || ''}`)
+                  .join(';')}`
+            )
+            .join(',')
+          const cgSig = b.classic_grid
+            ? `${b.classic_grid.exit_active ? 1 : 0}/${b.classic_grid.per_grid_shares}/${b.classic_grid.levels
+                .map((l) => `${l.buy_price}:${l.holding_shares}`)
+                .join(',')}`
+            : ''
+          return `${b.id}:${b.status}:${b.is_paused ? 1 : 0}:${b.buy_paused ? 1 : 0}:${b.budget_usd}:${b.total_cost_basis}:${t3Sig}:${trSig}:${cgSig}`
+        })
+        .sort()
+        .join('|'),
+    [dashboard.bots]
+  )
+  const riskSettingsSig = `${dashboard.settings.buy_cash_buffer_pct ?? 0}|${dashboard.settings.strict_live_balance_check ? 1 : 0}|${dashboard.settings.block_buy_on_cash_mismatch ? 1 : 0}`
+  const [previewRetryTick, setPreviewRetryTick] = useState(0)
+  const protectActiveBotReserve = dashboard.settings.protect_active_bot_reserve ?? true
   const stagedBuyReservedUsd = dashboard.summary.staged_buy_reserved_usd ?? 0
   const openOrdersCount = dashboard.summary.open_orders_count ?? 0
   const effectiveFreeCashUsd = dashboard.anti_default_guard?.effective_free_cash_usd ?? null
@@ -257,6 +285,7 @@ export function CustomETFTradePanel({
     const targetId = etf.id
     const reqFormSig = currentFormSig
     let alive = true
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
     const abort = new AbortController()
     setPreviewLoading(true)
     setPreviewErr('')
@@ -290,6 +319,7 @@ export function CustomETFTradePanel({
             setPreview(null)
             setPreviewSig('')
             setPreviewErr((err as Error).message || '試算失敗')
+            retryTimer = setTimeout(() => setPreviewRetryTick((n) => n + 1), 15_000)
           }
         })
         .finally(() => {
@@ -302,6 +332,7 @@ export function CustomETFTradePanel({
     return () => {
       alive = false
       clearTimeout(timer)
+      clearTimeout(retryTimer)
       abort.abort()
     }
   }, [
@@ -320,6 +351,9 @@ export function CustomETFTradePanel({
     effectiveFreeCashUsd,
     cashBlockActive,
     allActiveCompSig,
+    activeBotsReserveSig,
+    riskSettingsSig,
+    protectActiveBotReserve,
     tradeAction,
     budgetUsd,
     sellRatioPct,
@@ -330,6 +364,7 @@ export function CustomETFTradePanel({
     acctId,
     isTw,
     currentFormSig,
+    previewRetryTick,
   ])
 
   const hasProcessingComp = etfComps.some((c) => c.status === 'processing')
@@ -631,9 +666,27 @@ export function CustomETFTradePanel({
               <div className="mb-1 flex items-center justify-between text-[11px]">
                 <span className="text-[#848E9C]">投入金額 ({ccy})</span>
                 <span className="font-mono-num text-[#00B578]">
-                  可用 {fmtMoney(freeCash, ccy)}
+                  可用 {fmtMoney(preview && tradeAction === 'BUY' ? preview.free_broker_cash_usd : freeCash, ccy)}
                 </span>
               </div>
+              {Number(preview?.active_bots_reserve_usd ?? 0) > 0 && (
+                <div
+                  className={`mb-1.5 flex items-center justify-between rounded px-2 py-1 text-[10px] ${
+                    preview?.protect_active_bot_reserve !== false
+                      ? 'border border-emerald-500/25 bg-emerald-500/8 text-emerald-300'
+                      : 'border border-amber-500/25 bg-amber-500/8 text-amber-300'
+                  }`}
+                >
+                  <span>
+                    {preview?.protect_active_bot_reserve !== false
+                      ? '🛡️ 已預留運行中機器人網格資金'
+                      : '⚠️ 網格預備金保護已關閉（未鎖定）'}
+                  </span>
+                  <span className="font-mono-num font-semibold">
+                    {fmtMoney(Number(preview?.active_bots_reserve_usd ?? 0), ccy)}
+                  </span>
+                </div>
+              )}
               <input
                 type="number"
                 min={50}
@@ -653,18 +706,21 @@ export function CustomETFTradePanel({
                     {fmtMoney(amt, ccy, 0)}
                   </button>
                 ))}
-                {[25, 50, 100].map((pct) => (
-                  <button
-                    key={pct}
-                    type="button"
-                    onClick={() =>
-                      setBudgetUsd(String(Math.max(Math.floor((freeCash * pct) / 100), 50)))
-                    }
-                    className="rounded border border-[#2B2F36] bg-[#16181D] px-2 py-0.5 font-mono-num text-[10px] text-[#B7BDC6] hover:border-[#00B578] hover:text-[#00B578]"
-                  >
-                    {pct === 100 ? '全現金' : `${pct}%`}
-                  </button>
-                ))}
+                {[25, 50, 100].map((pct) => {
+                  const effBuyCash = preview && tradeAction === 'BUY' ? preview.free_broker_cash_usd : freeCash
+                  return (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() =>
+                        setBudgetUsd(String(Math.max(Math.floor((effBuyCash * pct) / 100), 50)))
+                      }
+                      className="rounded border border-[#2B2F36] bg-[#16181D] px-2 py-0.5 font-mono-num text-[10px] text-[#B7BDC6] hover:border-[#00B578] hover:text-[#00B578]"
+                    >
+                      {pct === 100 ? '全現金' : `${pct}%`}
+                    </button>
+                  )
+                })}
               </div>
             </div>
           )}
@@ -711,6 +767,24 @@ export function CustomETFTradePanel({
               {!isPaper && (
                 <div className="mt-1 text-amber-300">
                   ⚠️ 實盤／模擬盤賣單非即時入帳，買單將嚴格檢查現有自由{isTw ? '台幣' : '美元'}，絕不預支未交割賣款。
+                </div>
+              )}
+              {Number(preview?.active_bots_reserve_usd ?? 0) > 0 && (
+                <div
+                  className={`mt-1.5 flex items-center justify-between rounded px-2 py-1 text-[10px] ${
+                    preview?.protect_active_bot_reserve !== false
+                      ? 'border border-emerald-500/25 bg-emerald-500/8 text-emerald-300'
+                      : 'border border-amber-500/25 bg-amber-500/8 text-amber-300'
+                  }`}
+                >
+                  <span>
+                    {preview?.protect_active_bot_reserve !== false
+                      ? '🛡️ 已預留運行中機器人網格資金'
+                      : '⚠️ 網格預備金保護已關閉（未鎖定）'}
+                  </span>
+                  <span className="font-mono-num font-semibold">
+                    {fmtMoney(Number(preview?.active_bots_reserve_usd ?? 0), ccy)}
+                  </span>
                 </div>
               )}
             </div>

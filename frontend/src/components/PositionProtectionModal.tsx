@@ -27,8 +27,11 @@ import {
   fmtSignedMoney,
   fmtSignedPct,
   getMarketColors,
+  isLiveAccount,
   isTwAccount,
 } from '../utils/format'
+import { accountShortLabel } from '../utils/marketCopy'
+import { useAppDialog } from './AppDialogProvider'
 
 export function summarizeProtectionPlan(plan?: PositionProtectionPlan | null): {
   activeTp: number
@@ -190,6 +193,7 @@ export function PositionProtectionModal({
   onNotify,
 }: PositionProtectionModalProps) {
   const isTw = isTwAccount(accountId)
+  const dialog = useAppDialog()
   const colors = getMarketColors(colorScheme)
   const [drafts, setDrafts] = useState<DraftRule[]>([])
   const [allowImmediate, setAllowImmediate] = useState(false)
@@ -198,6 +202,7 @@ export function PositionProtectionModal({
   const [errMsg, setErrMsg] = useState('')
   const loadedUpdatedAtRef = useRef<string | null>(null)
   const removedIdsRef = useRef<Set<string>>(new Set())
+  const actionInFlightRef = useRef(false)
 
   const effPrice = useMemo(() => {
     if (livePrice != null && Number.isFinite(livePrice) && livePrice > 0) return livePrice
@@ -403,6 +408,7 @@ export function PositionProtectionModal({
   }
 
   const handleSave = async (clearHistory = false) => {
+    if (actionInFlightRef.current || saving || deleting) return
     setErrMsg('')
     if (tpUsage.equivPct > 100.01) {
       setErrMsg(`止盈側合計賣出比例（${tpUsage.equivPct.toFixed(1)}%）超過 100%，請調整各批比例或股數`)
@@ -471,6 +477,7 @@ export function PositionProtectionModal({
       rules.push(item)
     }
 
+    actionInFlightRef.current = true
     setSaving(true)
     try {
       const saved = await api.savePositionProtections(
@@ -501,14 +508,34 @@ export function PositionProtectionModal({
         }
       }
     } finally {
+      actionInFlightRef.current = false
       setSaving(false)
     }
   }
 
   const handleClearAll = async (clearHistory = false) => {
-    setDeleting(true)
-    setErrMsg('')
+    if (actionInFlightRef.current || saving || deleting) return
+    actionInFlightRef.current = true
     try {
+      const activeSummary = summarizeProtectionPlan(plan)
+      const modeLbl = isLiveAccount(accountId)
+        ? isTw
+          ? '【🔴 永豐台股實盤 LIVE】'
+          : '【🔴 永豐美股實盤 LIVE】'
+        : `【${accountShortLabel(accountId)}】`
+      const ruleSummaryLine =
+        activeSummary.totalActive > 0
+          ? `目前伺服器待命規則：止損／移動止損 ${activeSummary.activeSl} 筆、止盈／移動止盈 ${activeSummary.activeTp} 筆（共 ${activeSummary.totalActive} 筆）。`
+          : '目前無已啟用之待命規則（將清除伺服器上殘餘待命計畫）。'
+      const ok = await dialog.confirm({
+        title: `${modeLbl} 確認停用 ${symbol} 全部待命保護規則`,
+        message: `${ruleSummaryLine}\n\n停用後，${symbol} 既有持倉將立即失去自動止損與移動止損保護（執行中委託不會被強制撤銷）。確定停用全部待命規則？`,
+        confirmText: '確認停用全部規則',
+        tone: isLiveAccount(accountId) ? 'danger' : 'warning',
+      })
+      if (!ok) return
+      setDeleting(true)
+      setErrMsg('')
       const res = await api.deletePositionProtections(symbol, accountId, clearHistory)
       await onSaved(res.plan ?? null)
       onNotify?.(
@@ -520,6 +547,7 @@ export function PositionProtectionModal({
     } catch (e) {
       setErrMsg((e as Error).message)
     } finally {
+      actionInFlightRef.current = false
       setDeleting(false)
     }
   }
@@ -1039,15 +1067,18 @@ export function PositionProtectionModal({
         </div>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#22252C] bg-[#0D0F13] px-4 py-3">
-          <button
-            type="button"
-            disabled={deleting || saving}
-            onClick={() => handleClearAll(false)}
-            className="rounded-lg border border-[#2B2F36] px-3 py-1.5 text-xs font-semibold text-[#848E9C] hover:border-[#F23645]/50 hover:text-[#F23645] disabled:opacity-40"
-          >
-            {deleting ? '清除中...' : '停用全部待命規則'}
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#22252C] bg-[#0D0F13] px-4 py-3">
+          <div className="border-r border-[#2B2F36]/70 pr-3">
+            <button
+              type="button"
+              disabled={deleting || saving}
+              onClick={() => handleClearAll(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#F23645]/45 bg-[#F23645]/10 px-3 py-1.5 text-xs font-semibold text-[#F23645] hover:bg-[#F23645]/20 disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {deleting ? '清除中...' : '停用全部待命規則'}
+            </button>
+          </div>
           <div className="flex items-center gap-2">
             <button
               type="button"

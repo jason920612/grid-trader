@@ -411,6 +411,9 @@ std::optional<storage::BotConfig> update_bot(EngineContext& ctx, const std::stri
         else refresh_tp_tiers(ctx, *bot);
     }
     *bot = ctx.db().save_bot(*bot, ctx.now_iso());
+    if ((req.paused && *req.paused) || (req.buy_paused && *req.buy_paused) || req.budget_usd) {
+        notify_local_buy_reservation_released(ctx);
+    }
     ctx.touch();
     ctx.emit(make_event("bot_updated", bot_json(*bot)));
     return bot;
@@ -443,6 +446,7 @@ std::optional<storage::BotConfig> set_bot_paused(EngineContext& ctx, const std::
         mark_user_paused(ctx, *bot, "user");
     }
     *bot = ctx.db().save_bot(*bot, ctx.now_iso());
+    if (target) notify_local_buy_reservation_released(ctx);
     ctx.touch();
     ctx.emit(make_event("bot_updated", bot_json(*bot)));
     return bot;
@@ -564,8 +568,8 @@ storage::BotConfig halt_bot_buys(EngineContext& ctx, const std::string& bot_id, 
     for (const auto& o : ctx.db().list_open_orders_safe().valid) {  // M5-Fix P2-11: one throwing order never stops the others
         if (o.bot_id.value_or("") == bot_id && o.action == core::Action::Buy && working(o.status)) (void)try_cancel_order(ctx, o.id, reason);
     }
-    const std::int64_t cancelled_comps = ctx.db().cancel_compensation_orders_for_bot(bot_id, reason, ctx.now_iso(), core::Action::Buy);
-    if (cancelled_comps > 0) notify_local_buy_reservation_released(ctx);
+    (void)ctx.db().cancel_compensation_orders_for_bot(bot_id, reason, ctx.now_iso(), core::Action::Buy);
+    notify_local_buy_reservation_released(ctx);
     etf::halt_baskets(ctx, bot_id, etf::kHaltBuyPaused, core::Action::Buy);  // audit P1-9
     ctx.touch();
     return ctx.db().get_bot(bot_id).value_or(*bot);
@@ -604,6 +608,7 @@ CloseBotResult close_bot(EngineContext& ctx, OrderGateway& gw, const std::string
     if (!bot) return r;
     mark_user_paused(ctx, *bot, "user");
     *bot = ctx.db().save_bot(*bot, ctx.now_iso());
+    notify_local_buy_reservation_released(ctx);
     ctx.touch();
     if (bot->custom_etf_id && req.mode != CloseMode::CancelOnly && bot->total_shares.is_positive()) {
         if (auto ev = etf::sell_all_etf_bot(ctx, gw, bot_id, "結束機器人清倉賣出", "")) {
@@ -670,7 +675,7 @@ bool delete_bot(EngineContext& ctx, const std::string& bot_id, bool transfer_sha
         }
         deleted = ctx.db().delete_bot(bot_id);
     });
-    if (cancelled_comps > 0) notify_local_buy_reservation_released(ctx);
+    if (deleted || cancelled_comps > 0) notify_local_buy_reservation_released(ctx);
     ctx.touch();
     if (deleted) {
         ctx.runtime().untradable_since_mono.erase(bot_id);

@@ -465,7 +465,12 @@ class P1IntentsMixin:
     @staticmethod
     def _bot_exit_active(bot: BotConfig) -> bool:
         """Tier 3 protective exit in progress (`exiting`): the bot is selling everything, it never buys meanwhile."""
-        return bool(len(bot.tp_tiers) >= 3 and bot.tp_tiers[2].exit_active and bot.tp_tiers[2].status != "filled")
+        if len(bot.tp_tiers) >= 3 and bot.tp_tiers[2].exit_active and bot.tp_tiers[2].status != "filled":
+            return True
+        if bot.custom_etf_id and len(bot.tp_tiers) >= 3 and bot.tp_tiers[2].tier == 3:
+            if getattr(bot.tp_tiers[2], "etf_fired_date", None) and bot.tp_tiers[2].status != "filled":
+                return True
+        return False
 
     def _cancel_bot_buys_for_exit(self, bot: BotConfig, reason: str) -> list[dict[str, Any]]:
         """Red-team P1-1: entering `exiting` pulls every working BUY of this bot (resting TW ROD tranche orders, US
@@ -1125,6 +1130,7 @@ class P1IntentsMixin:
                 symbol=o.symbol,
                 notify_on_block=False,
                 read_only=True,
+                reserve_active_bots=True,
             )
             if not gate["allowed"]:
                 bc = str(gate.get("block_code") or "")

@@ -161,29 +161,7 @@ std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std:
     return {r2(buy_net), r2(sell_net)};
 }
 
-// (US settlement helpers are in us_settlement.cpp.)
-
-bool has_unabsorbed_filled_post_snap(EngineContext& ctx) {
-    for (const auto& [oid, meta] : ctx.balance().post_snap) {
-        (void)meta;
-        const auto ord = ctx.db().get_order_by_id(oid);
-        if (!ord || ord->filled_quantity.is_positive()) return true;
-    }
-    return false;
-}
-
-Money buy_cash_reserve_net(EngineContext& ctx, Shares qty, Px unit_price, const std::string& symbol,
-                           const FeeArgs& fa, const storage::AppSettings& s, Money* out_gross) {
-    const FeeQuote f = ctx.calc_fees(core::Action::Buy, qty, unit_price, symbol, fa, &s);
-    if (out_gross != nullptr) *out_gross = f.gross;
-    if (ctx.market() == core::Market::TW && !ctx.profile().paper && !ctx.profile().simulated_cash) {
-        storage::AppSettings s_stat = s;
-        s_stat.tw_fee_discount = Ratio::from_units(1);
-        const FeeQuote stat = ctx.calc_fees(core::Action::Buy, qty, unit_price, symbol, fa, &s_stat);
-        return r2(max_money(f.net_settlement, stat.net_settlement));
-    }
-    return f.net_settlement;
-}
+// (US settlement helpers are in us_settlement.cpp; buy_cash_reserve_net & has_unabsorbed_filled_post_snap in reservations.cpp.)
 
 void note_settlement_verification(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                   bool fallback_active, const std::string& fallback_blocked_reason,
@@ -302,23 +280,8 @@ void seed_live_balance_cache(EngineContext& ctx, const broker::BrokerAccountBala
     const std::int64_t now_m = ctx.mono_ms();
     const bool recovered_from_unverified =
         c.unverified.has_value() || c.fail_until_mono_ms > 0 || c.settlement_fallback_active;
-    if (read_only) {
-        // D01-P1-02: never lock a potentially un-deducted balance into the 30s cache while post_snap is unabsorbed.
-        if (!c.post_snap.empty()) return;
-        c.verified = bal;
-        c.verified_mono_ms = now_m;
-        c.verified_utc_ms = ctx.now_ms();
-        c.unverified.reset();
-        c.settlement_fallback_active = false;
-        c.fallback_verified_mono_ms = 0;
-        c.fallback_fail_until_mono_ms = 0;
-        c.fail_until_mono_ms = 0;
-        if (recovered_from_unverified) {
-            c.cash_backoff_until.clear();
-            ++c.cash_epoch;
-        }
-        return;
-    }
+    // D01-P1-02: never lock a potentially un-deducted balance into the 30s cache while post_snap is unabsorbed.
+    if (read_only && !c.post_snap.empty()) return;
     c.verified = bal;
     c.verified_mono_ms = now_m;
     c.verified_utc_ms = ctx.now_ms();
@@ -331,7 +294,7 @@ void seed_live_balance_cache(EngineContext& ctx, const broker::BrokerAccountBala
         c.cash_backoff_until.clear();
         ++c.cash_epoch;
     }
-    absorb_post_snap_from_balance(ctx, bal);
+    if (!read_only) absorb_post_snap_from_balance(ctx, bal);
 }
 
 std::pair<std::optional<broker::BrokerAccountBalance>, std::string> live_balance_cached(EngineContext& ctx, bool force_refresh,
@@ -516,17 +479,34 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     const std::string cur(prof.cur());
     const std::string ccy_zh(prof.ccy_zh());
     const std::string settle(prof.settle_label());
+    Money bot_wait, bot_res;
     const auto local_reason = [&](Money all_res, Money local_free) {
+        const std::string bot_txt = bot_res > kCent ? (" 及運行中機器人預留 " + cur + fmt2(bot_res)) : "";
+        const std::string hint = bot_res > kCent ? "；若需動用請先暫停機器人或於設定關閉網格預備金保護" : "";
         return std::string(prof.pool_zh()) + "自由可用" + ccy_zh + "不足（需 " + cur + fmt2(req_net) + buf_text(prof, buf, eff_required) +
-               "，扣除圈存 " + cur + fmt2(all_res) + " 後僅剩 " + cur + fmt2(local_free) + "）";
+               "，扣除圈存 " + cur + fmt2(all_res) + bot_txt + " 後僅剩 " + cur + fmt2(local_free) + hint + "）";
     };
-    const auto block = [&](CashGateResult g, BlockCode code, std::string reason) {
+    const auto block = [&](CashGateResult g, BlockCode code, std::string reason, bool only_bot_res = false) {
         g.allowed = false;
         g.block_code = code;
         g.reason = std::move(reason);
-        if (opt.notify_on_block) emit_buy_cash_blocked_throttled(ctx, opt.symbol, g.reason, code, req_net);
+        g.blocked_only_by_bot_reserve = only_bot_res;
+        if (opt.notify_on_block && !only_bot_res) emit_buy_cash_blocked_throttled(ctx, opt.symbol, g.reason, code, req_net);
         return g;
     };
+    if (opt.reserve_active_bots && (s.protect_active_bot_reserve || opt.read_only)) {
+        try {
+            bot_wait = active_bots_waiting_reserve(ctx, s);
+            if (s.protect_active_bot_reserve) bot_res = bot_wait;
+        } catch (const std::exception&) {
+            if (s.protect_active_bot_reserve) {
+                CashGateResult g = base_result(req_net, eff_required, buf, Money{});
+                g.balance_source = "unavailable";
+                return block(g, BlockCode::BalanceUnavailable,
+                             "防違約安全閘門：無法讀取運行中機器人預留資金（帳本異常），已暫停手動買進");
+            }
+        }
+    }
     const auto unpriced = [&](const BuyReservations& res, Money local_free) {
         CashGateResult g = base_result(req_net, eff_required, buf, local_free);
         g.balance_source = "unavailable";
@@ -536,13 +516,17 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     if (prof.paper) {
         const BuyReservations res =
             opt.precomputed_reservations ? *opt.precomputed_reservations : buy_reservations(ctx, s, opt.ex, opt.read_only);
-        const Money local_free = r2(mmax(pools.broker_cash_usd - res.all, Money{}));
+        const Money raw_local = r2(mmax(pools.broker_cash_usd - res.all, Money{}));
+        const Money local_free = r2(mmax(raw_local - bot_res, Money{}));
         if (res.unpriced_buys > 0) return unpriced(res, local_free);  // M4-Fix-1 P0-1: never a NT$0 reservation
         CashGateResult g = base_result(req_net, eff_required, buf, local_free);
         g.effective_free = local_free;
+        g.active_bots_waiting = bot_wait;
+        g.active_bots_reserve = bot_res;
         g.balance_source = "paper";
         g.allowed = local_free >= eff_required;
-        if (!g.allowed) return block(g, BlockCode::InsufficientCash, local_reason(res.all, local_free));
+        const bool only_bot = bot_res > kCent && raw_local >= eff_required;
+        if (!g.allowed) return block(g, BlockCode::InsufficientCash, local_reason(res.all, local_free), only_bot);
         return g;
     }
     const bool need_force = opt.force_refresh_broker || (!opt.read_only && has_active_cash_deficit_mismatch(ctx));
@@ -555,10 +539,13 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     BuyReservations res = opt.precomputed_reservations && src != "live" ? *opt.precomputed_reservations
                                                                         : buy_reservations(ctx, s, opt.ex, opt.read_only);
     Money local_free = r2(mmax(pools.broker_cash_usd - res.all, Money{}));
-    if (res.unpriced_buys > 0) return unpriced(res, local_free);  // M4-Fix-1 P0-1: never a NT$0 reservation
+    Money prot_local = r2(mmax(local_free - bot_res, Money{}));
+    if (res.unpriced_buys > 0) return unpriced(res, prot_local);  // M4-Fix-1 P0-1: never a NT$0 reservation
     const bool strict = s.strict_live_balance_check && supports_live_balance_check(ctx);
     const auto unavailable = [&](const std::string& msg) {
-        CashGateResult g = base_result(req_net, eff_required, buf, local_free);
+        CashGateResult g = base_result(req_net, eff_required, buf, prot_local);
+        g.active_bots_waiting = bot_wait;
+        g.active_bots_reserve = bot_res;
         g.balance_source = "unavailable";
         return block(g, BlockCode::BalanceUnavailable, msg);
     };
@@ -567,11 +554,14 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             return unavailable("防違約安全閘門：目前無法即時向券商 API 驗證" + ccy_zh +
                                "可用餘額，為防止違約交割已暫停買進（待餘額查詢恢復後自動解除，賣出與停利不受影響）");
         }
-        CashGateResult g = base_result(req_net, eff_required, buf, local_free);
-        g.effective_free = local_free;
+        CashGateResult g = base_result(req_net, eff_required, buf, prot_local);
+        g.effective_free = prot_local;
+        g.active_bots_waiting = bot_wait;
+        g.active_bots_reserve = bot_res;
         g.balance_source = "local_only";
-        g.allowed = local_free >= eff_required;
-        if (!g.allowed) return block(g, BlockCode::InsufficientCash, local_reason(res.all, local_free));
+        g.allowed = prot_local >= eff_required;
+        const bool only_bot = bot_res > kCent && local_free >= eff_required;
+        if (!g.allowed) return block(g, BlockCode::InsufficientCash, local_reason(res.all, prot_local), only_bot);
         return g;
     }
     bool using_settlement_fallback = false;
@@ -625,12 +615,8 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
         return unavailable("防違約安全閘門：" + *err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
     }
     bool deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
-    if (!opt.read_only && src == "cached" &&
-        (deficit || (bnd.effective_free < eff_required && eff_required <= local_free))) {
-        // self-recovery: a new deposit / settlement must unlock buying immediately -> refresh ONCE from the broker
-        // (M5-Fix P1-A: engine-internal -> at most once per 10 s.  Throttled, it answers "cached" = the very same balance:
-        // the decision below stands - fail closed, the deficit / shortfall still blocks; inside a fail window it answers
-        // from the fail cache exactly as the forced call did before)
+    Money prot_eff = r2(mmax(bnd.effective_free - bot_res, Money{}));
+    if (!opt.read_only && src == "cached" && (deficit || (prot_eff < eff_required && eff_required <= prot_local))) {
         auto [fresh, fresh_src] = live_balance_cached(ctx, true, false, opt.respect_fail_cache, throttle_force);
         const bool same_cached = fresh_src == "cached";
         if (!fresh) {
@@ -655,7 +641,8 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             src = fresh_src;
             res = buy_reservations(ctx, s, opt.ex, false);
             local_free = r2(mmax(pools.broker_cash_usd - res.all, Money{}));
-            if (res.unpriced_buys > 0) return unpriced(res, local_free);
+            prot_local = r2(mmax(local_free - bot_res, Money{}));
+            if (res.unpriced_buys > 0) return unpriced(res, prot_local);
             try {
                 tw_p = compute_tw_p(*bal);
                 us_pf = compute_us_pf(*bal);
@@ -676,12 +663,15 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
                 return unavailable("防違約安全閘門：" + *err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
             }
             deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
+            prot_eff = r2(mmax(bnd.effective_free - bot_res, Money{}));
         }
     }
-    CashGateResult g = base_result(req_net, eff_required, buf, local_free);
+    CashGateResult g = base_result(req_net, eff_required, buf, prot_local);
     g.broker_available = bnd.broker_available;
     g.broker_earmark = bnd.broker_earmark;
-    g.effective_free = bnd.effective_free;
+    g.effective_free = prot_eff;
+    g.active_bots_waiting = bot_wait;
+    g.active_bots_reserve = bot_res;
     g.balance_source = using_settlement_fallback ? (src == "live" ? "live_ledger_fallback" : "cached_ledger_fallback") : src;
     if (deficit) {
         return block(g, BlockCode::CashMismatch,
@@ -689,7 +679,7 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
                          fmt2(bnd.broker_available) + "）低於本機帳本（" + cur + fmt2(local_expected_total) + "，短少 " +
                          signed2(bnd.cash_diff) + "），已暫停買進以防違約交割（待補足資金或對帳一致後自動恢復）");
     }
-    g.allowed = bnd.effective_free >= eff_required;
+    g.allowed = prot_eff >= eff_required;
     if (g.allowed) return g;
     std::vector<std::string> parts;
     if (bnd.effective_payable > kCent) {
@@ -698,12 +688,16 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
         parts.push_back("未交割款 " + cur + signed2(bnd.pending_settlement));
     }
     if (skimmed > kCent) parts.push_back("抽水保留 " + cur + fmt2(skimmed));
+    if (bot_res > kCent) parts.push_back("運行中機器人預留 " + cur + fmt2(bot_res));
     std::string extra;
     for (std::size_t i = 0; i < parts.size(); ++i) extra += (i == 0 ? "，" : "／") + parts[i];
+    const std::string bot_hint = bot_res > kCent ? "；若需動用請先暫停機器人或於設定關閉網格預備金保護" : "";
+    const bool only_bot = bot_res > kCent && bnd.effective_free >= eff_required;
     return block(g, BlockCode::InsufficientCash,
                  "防違約安全閘門攔截買進：自由" + ccy_zh + "不足（需 " + cur + fmt2(req_net) + buf_text(prof, buf, eff_required) +
-                     "，有效可用" + ccy_zh + "僅 " + cur + fmt2(bnd.effective_free) + "；本機扣除圈存 " + cur + fmt2(local_free) +
-                     "／券商即時可用 " + cur + fmt2(bnd.broker_available) + extra + "）");
+                     "，有效可用" + ccy_zh + "僅 " + cur + fmt2(prot_eff) + "；本機扣除圈存 " + cur + fmt2(prot_local) +
+                     "／券商即時可用 " + cur + fmt2(bnd.broker_available) + extra + bot_hint + "）",
+                 only_bot);
 }
 
 void emit_buy_cash_blocked_throttled(EngineContext& ctx, const std::string& symbol, const std::string& reason,

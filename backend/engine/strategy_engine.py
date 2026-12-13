@@ -3198,6 +3198,106 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
             eff_f = min(eff_f, round(max(local_free + c_diff, 0.0), 2))
         return b_avail, b_earmark, eff_f, eff_b_tot, c_diff, b_net_pend, effective_payable
 
+    def _get_active_bots_waiting_reserve(self, settings: Optional[AppSettings] = None) -> float:
+        """Untriggered buy reserve of active (non-paused, non-buy_paused, non-exiting) bots."""
+        s = settings or self.db.get_settings()
+        bots = self.db.list_bots()
+        open_orders = self.db.list_reserved_orders()
+        _resumable_halts = {"帳號急停", "機器人暫停", "已停止加碼", "停利賣出中，不反向買進"}
+        def _comp_amt(c: Any) -> float:
+            cap = float(getattr(c, "budget_cap_usd", 0.0) or 0.0)
+            if cap > 0:
+                return cap
+            trig = float(getattr(c, "original_trigger_price", 0.0) or 0.0)
+            qty = int(getattr(c, "quantity", 0) or 0)
+            if trig > 0 and qty > 0:
+                return float(self._calc_fees("BUY", qty, trig, symbol=c.symbol).net_settlement_usd)
+            return 0.0
+        comp_tranche_res: dict[tuple[str, int], float] = {}
+        deferred_comp_res: dict[tuple[str, int], float] = {}
+        for st in ("queued", "processing", "resting_limit"):
+            for c in self.db.list_compensation_orders(status=st):
+                if c.action != "BUY" or int(getattr(c, "quantity", 0) or 0) <= 0:
+                    continue
+                if c.source not in ("bot", "custom_etf") or not c.bot_id or c.leg_type != "tranche":
+                    continue
+                key = (str(c.bot_id), int(c.leg_index or 0))
+                amt = _comp_amt(c)
+                if c.status != "processing" and getattr(c, "cash_deferred", False):
+                    deferred_comp_res[key] = round(deferred_comp_res.get(key, 0.0) + amt, 2)
+                else:
+                    comp_tranche_res[key] = round(comp_tranche_res.get(key, 0.0) + amt, 2)
+        open_order_ids: set[str] = set()
+        open_tranche_res: dict[tuple[str, int], float] = {}
+        for o in open_orders:
+            open_order_ids.add(str(o.id))
+            if getattr(o, "broker_order_id", None):
+                open_order_ids.add(str(o.broker_order_id))
+            if o.action != "BUY" or not o.bot_id or o.leg_type != "tranche":
+                continue
+            rem = max(int(o.quantity) - int(o.filled_quantity or 0), 0)
+            if rem <= 0:
+                continue
+            unit = float(o.limit_price or 0.0)
+            if unit <= 0:
+                continue
+            net = float(self._calc_fees("BUY", rem, unit, symbol=o.symbol).net_settlement_usd)
+            key = (str(o.bot_id), int(o.leg_index or 0))
+            open_tranche_res[key] = round(open_tranche_res.get(key, 0.0) + net, 2)
+        reserve = 0.0
+        for b in bots:
+            if b.is_paused or b.buy_paused or b.status == "paused" or self._bot_exit_active(b):
+                continue
+            for tr in b.tranches:
+                key = (b.id, int(tr.index))
+                open_res = open_tranche_res.get(key, 0.0)
+                comp_res = comp_tranche_res.get(key, 0.0)
+                def_res = deferred_comp_res.get(key, 0.0)
+                need = 0.0
+                if b.custom_etf_id:
+                    if tr.status not in ("waiting", "submitted"):
+                        continue
+                    if tr.status == "submitted":
+                        legs = getattr(tr, "etf_legs", None) or []
+                        has_active_leg = any(
+                            int(getattr(lg, "filled_shares", 0) or 0) < int(getattr(lg, "planned_shares", 0) or 0)
+                            and ((getattr(lg, "halt_reason", "") or "") == "" or getattr(lg, "halt_reason", "") in _resumable_halts)
+                            for lg in legs
+                        )
+                        if not has_active_leg and def_res <= 0:
+                            continue
+                    already = round(
+                        sum(float(getattr(lg, "filled_value_usd", 0.0) or 0.0) for lg in (getattr(tr, "etf_legs", None) or []))
+                        + open_res + comp_res,
+                        2,
+                    )
+                    need = max(round(max(float(tr.allocated_usd or 0.0) - already, 0.0), 2), def_res)
+                elif tr.status == "waiting":
+                    rem = max(int(tr.planned_shares or 0) - int(tr.filled_shares or 0), 0)
+                    if rem <= 0 and def_res <= 0:
+                        continue
+                    res_net = (
+                        float(self._calc_fees("BUY", rem, float(tr.trigger_price), symbol=b.symbol).net_settlement_usd)
+                        if rem > 0 and float(tr.trigger_price or 0.0) > 0
+                        else 0.0
+                    )
+                    if int(tr.filled_shares or 0) > 0:
+                        need = res_net
+                    else:
+                        alloc = float(tr.allocated_usd or 0.0)
+                        need = max(alloc, res_net) if alloc > 0 else res_net
+                    need = max(round(max(need - open_res - comp_res, 0.0), 2), def_res)
+                elif tr.status == "submitted" and def_res > 0:
+                    tracked_open = bool(getattr(tr, "staged_order_id", None) and str(tr.staged_order_id) in open_order_ids)
+                    covered = (not tracked_open) and (int(tr.planned_shares or 0) - int(tr.filled_shares or 0) > 0)
+                    if not covered:
+                        need = def_res
+                else:
+                    continue
+                if need > 0:
+                    reserve = round(reserve + need, 2)
+        return round(reserve, 2)
+
     def _evaluate_buy_cash_gate(
         self,
         required_net_usd: float,
@@ -3211,6 +3311,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
         symbol: str = "",
         notify_on_block: bool = False,
         read_only: bool = False,
+        reserve_active_bots: bool = False,
     ) -> dict[str, Any]:
         """Conservative Anti-Default Buying Power Hard Gate:
         - Local bound = `pools.broker_cash_usd - all_reserved_usd`.
@@ -3235,6 +3336,12 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
         ccy_sym = "NT$" if self.currency == "TWD" else "$"
         ccy_zh = "台幣" if self.currency == "TWD" else "美元"
         settle_lbl = "T+2" if self.market == "TW" else "T+1"
+        bot_wait = 0.0
+        bot_res = 0.0
+        if reserve_active_bots and (settings.protect_active_bot_reserve or read_only):
+            bot_wait = self._get_active_bots_waiting_reserve(settings)
+            if settings.protect_active_bot_reserve:
+                bot_res = bot_wait
         if self._is_paper_broker():
             all_res, unconf_res, _ = self._get_buy_reservations(
                 exclude_order_id=exclude_order_id,
@@ -3243,14 +3350,16 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 exclude_staged_bot_leg=exclude_staged_bot_leg,
                 read_only=read_only,
             )
-            local_free = round(max(pools.broker_cash_usd - all_res, 0.0), 2)
+            local_free = round(max(pools.broker_cash_usd - all_res - bot_res, 0.0), 2)
             allowed = local_free + 1e-6 >= eff_required
             reason = ""
             if not allowed:
                 buf_txt = f"（含 {buf_pct:g}% 安全緩衝後需 {ccy_sym}{eff_required:,.2f}）" if buf_pct > 0 else ""
+                bot_txt = f" 及運行中機器人預留 {ccy_sym}{bot_res:,.2f}" if bot_res > 0.01 else ""
+                hint = "；若需動用請先暫停機器人或於設定關閉網格預備金保護" if bot_res > 0.01 else ""
                 reason = (
                     f"{self._pool_zh()}自由可用{ccy_zh}不足（需 {ccy_sym}{req_net:,.2f}{buf_txt}，"
-                    f"扣除圈存 {ccy_sym}{all_res:,.2f} 後僅剩 {ccy_sym}{local_free:,.2f}）"
+                    f"扣除圈存 {ccy_sym}{all_res:,.2f}{bot_txt} 後僅剩 {ccy_sym}{local_free:,.2f}{hint}）"
                 )
                 if notify_on_block:
                     self._emit_buy_cash_blocked_throttled(
@@ -3267,6 +3376,8 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 "broker_available_cash_usd": None,
                 "broker_earmark_usd": None,
                 "effective_free_cash_usd": local_free,
+                "active_bots_waiting_usd": bot_wait,
+                "active_bots_reserve_usd": bot_res,
                 "balance_source": "paper",
             }
 
@@ -3287,6 +3398,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
             read_only=read_only,
         )
         local_free = round(max(pools.broker_cash_usd - all_res, 0.0), 2)
+        prot_local = round(max(local_free - bot_res, 0.0), 2)
 
         def _fail_unavailable(msg: str) -> dict[str, Any]:
             if notify_on_block:
@@ -3300,10 +3412,12 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 "required_net_usd": req_net,
                 "effective_required_usd": eff_required,
                 "buy_cash_buffer_pct": buf_pct,
-                "local_free_cash_usd": local_free,
+                "local_free_cash_usd": prot_local,
                 "broker_available_cash_usd": None,
                 "broker_earmark_usd": None,
                 "effective_free_cash_usd": 0.0,
+                "active_bots_waiting_usd": bot_wait,
+                "active_bots_reserve_usd": bot_res,
                 "balance_source": "unavailable",
             }
 
@@ -3313,13 +3427,15 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                     f"防違約安全閘門：目前無法即時向券商 API 驗證{ccy_zh}可用餘額，"
                     "為防止違約交割已暫停買進（待餘額查詢恢復後自動解除，賣出與停利不受影響）"
                 )
-            allowed = local_free + 1e-6 >= eff_required
+            allowed = prot_local + 1e-6 >= eff_required
             reason = ""
             if not allowed:
                 buf_txt = f"（含 {buf_pct:g}% 安全緩衝後需 {ccy_sym}{eff_required:,.2f}）" if buf_pct > 0 else ""
+                bot_txt = f" 及運行中機器人預留 {ccy_sym}{bot_res:,.2f}" if bot_res > 0.01 else ""
+                hint = "；若需動用請先暫停機器人或於設定關閉網格預備金保護" if bot_res > 0.01 else ""
                 reason = (
                     f"{self._pool_zh()}自由可用{ccy_zh}不足（需 {ccy_sym}{req_net:,.2f}{buf_txt}，"
-                    f"扣除圈存 {ccy_sym}{all_res:,.2f} 後僅剩 {ccy_sym}{local_free:,.2f}）"
+                    f"扣除圈存 {ccy_sym}{all_res:,.2f}{bot_txt} 後僅剩 {ccy_sym}{prot_local:,.2f}{hint}）"
                 )
                 if notify_on_block:
                     self._emit_buy_cash_blocked_throttled(
@@ -3332,10 +3448,12 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 "required_net_usd": req_net,
                 "effective_required_usd": eff_required,
                 "buy_cash_buffer_pct": buf_pct,
-                "local_free_cash_usd": local_free,
+                "local_free_cash_usd": prot_local,
                 "broker_available_cash_usd": None,
                 "broker_earmark_usd": None,
-                "effective_free_cash_usd": local_free,
+                "effective_free_cash_usd": prot_local,
+                "active_bots_waiting_usd": bot_wait,
+                "active_bots_reserve_usd": bot_res,
                 "balance_source": "local_only",
             }
 
@@ -3379,13 +3497,14 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
 
         broker_avail, broker_earmark, eff_free, eff_broker_total, cash_diff, pend_settle, pend_payable = _compute_bounds(bal)
         deficit_blocked = settings.block_buy_on_cash_mismatch and (cash_diff < -hard_lock_tol)
+        prot_eff = round(max(eff_free - bot_res, 0.0), 2)
 
         # Self-recovery: if cached balance appears short or mismatched while local ledger thinks we have funds,
         # refresh ONCE directly from broker API so a brand-new deposit or T+1 settlement unlocks buying immediately!
         if (
             not read_only
             and bal_src == "cached"
-            and (deficit_blocked or (eff_free + 1e-6 < eff_required <= local_free + 1e-6))
+            and (deficit_blocked or (prot_eff + 1e-6 < eff_required <= prot_local + 1e-6))
         ):
             fresh_bal, fresh_src = self._get_live_broker_balance_cached(
                 force_refresh=True,
@@ -3420,10 +3539,12 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                     read_only=False,
                 )
                 local_free = round(max(pools.broker_cash_usd - all_res, 0.0), 2)
+                prot_local = round(max(local_free - bot_res, 0.0), 2)
                 broker_avail, broker_earmark, eff_free, eff_broker_total, cash_diff, pend_settle, pend_payable = _compute_bounds(bal)
                 deficit_blocked = settings.block_buy_on_cash_mismatch and (
                     cash_diff < -hard_lock_tol
                 )
+                prot_eff = round(max(eff_free - bot_res, 0.0), 2)
 
         if deficit_blocked:
             reason = (
@@ -3442,14 +3563,16 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 "required_net_usd": req_net,
                 "effective_required_usd": eff_required,
                 "buy_cash_buffer_pct": buf_pct,
-                "local_free_cash_usd": local_free,
+                "local_free_cash_usd": prot_local,
                 "broker_available_cash_usd": broker_avail,
                 "broker_earmark_usd": broker_earmark,
-                "effective_free_cash_usd": eff_free,
+                "effective_free_cash_usd": prot_eff,
+                "active_bots_waiting_usd": bot_wait,
+                "active_bots_reserve_usd": bot_res,
                 "balance_source": bal_src,
             }
 
-        allowed = eff_free + 1e-6 >= eff_required
+        allowed = prot_eff + 1e-6 >= eff_required
         reason = ""
         if not allowed:
             buf_txt = f"（含 {buf_pct:g}% 安全緩衝後需 {ccy_sym}{eff_required:,.2f}）" if buf_pct > 0 else ""
@@ -3460,10 +3583,13 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 settle_parts.append(f"未交割款 {ccy_sym}{pend_settle:+,.2f}")
             if skimmed_cash > 0.01:
                 settle_parts.append(f"抽水保留 {ccy_sym}{skimmed_cash:,.2f}")
+            if bot_res > 0.01:
+                settle_parts.append(f"運行中機器人預留 {ccy_sym}{bot_res:,.2f}")
             extra_txt = f"，{'／'.join(settle_parts)}" if settle_parts else ""
+            bot_hint = "；若需動用請先暫停機器人或於設定關閉網格預備金保護" if bot_res > 0.01 else ""
             reason = (
                 f"防違約安全閘門攔截買進：自由{ccy_zh}不足（需 {ccy_sym}{req_net:,.2f}{buf_txt}，"
-                f"有效可用{ccy_zh}僅 {ccy_sym}{eff_free:,.2f}；本機扣除圈存 {ccy_sym}{local_free:,.2f}／券商即時可用 {ccy_sym}{broker_avail:,.2f}{extra_txt}）"
+                f"有效可用{ccy_zh}僅 {ccy_sym}{prot_eff:,.2f}；本機扣除圈存 {ccy_sym}{prot_local:,.2f}／券商即時可用 {ccy_sym}{broker_avail:,.2f}{extra_txt}{bot_hint}）"
             )
             if notify_on_block:
                 self._emit_buy_cash_blocked_throttled(
@@ -3476,10 +3602,12 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
             "required_net_usd": req_net,
             "effective_required_usd": eff_required,
             "buy_cash_buffer_pct": buf_pct,
-            "local_free_cash_usd": local_free,
+            "local_free_cash_usd": prot_local,
             "broker_available_cash_usd": broker_avail,
             "broker_earmark_usd": broker_earmark,
-            "effective_free_cash_usd": eff_free,
+            "effective_free_cash_usd": prot_eff,
+            "active_bots_waiting_usd": bot_wait,
+            "active_bots_reserve_usd": bot_res,
             "balance_source": bal_src,
         }
 
@@ -10028,6 +10156,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 symbol=sym,
                 notify_on_block=False,
                 read_only=read_only,
+                reserve_active_bots=True,
             )
             eff_free_cash = float(buy_gate["effective_free_cash_usd"])
             sufficient_funds = bool(buy_gate["allowed"])
@@ -10074,7 +10203,9 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
             "quote": quote.model_dump(),
             "fees": fees.model_dump(),
             "broker_cash_usd": eff_free_cash,
-            "local_free_cash_usd": free_cash,
+            "local_free_cash_usd": (
+                float(buy_gate["local_free_cash_usd"]) if buy_gate is not None else free_cash
+            ),
             "effective_free_cash_usd": eff_free_cash,
             "broker_available_cash_usd": (
                 buy_gate.get("broker_available_cash_usd") if buy_gate is not None else None
@@ -10084,6 +10215,10 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 if buy_gate is not None
                 else fees.net_settlement_usd
             ),
+            "active_bots_reserve_usd": (
+                float(buy_gate.get("active_bots_waiting_usd", 0.0)) if buy_gate is not None else 0.0
+            ),
+            "protect_active_bot_reserve": bool(self.db.get_settings().protect_active_bot_reserve),
             "anti_default_block_code": (
                 buy_gate.get("block_code", "") if buy_gate is not None else ""
             ),
@@ -15334,6 +15469,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 symbol=etf.ticker,
                 notify_on_block=False,
                 read_only=read_only,
+                reserve_active_bots=True,
             )
             probe_eff_free = float(probe_gate["effective_free_cash_usd"])
             effective_budget = budget
@@ -15495,6 +15631,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 symbol=etf.ticker,
                 notify_on_block=False,
                 read_only=read_only,
+                reserve_active_bots=True,
             )
             eff_free_cash = float(buy_gate["effective_free_cash_usd"])
             sufficient_funds = bool(buy_gate["allowed"]) and within_budget
@@ -15547,6 +15684,8 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 "local_free_cash_usd": buy_gate["local_free_cash_usd"],
                 "broker_available_cash_usd": buy_gate["broker_available_cash_usd"],
                 "effective_required_usd": buy_gate["effective_required_usd"],
+                "active_bots_reserve_usd": float(buy_gate.get("active_bots_waiting_usd", 0.0)),
+                "protect_active_bot_reserve": bool(settings.protect_active_bot_reserve),
                 "anti_default_block_code": buy_gate["block_code"],
                 "anti_default_block_reason": buy_gate["reason"],
                 "sufficient_funds": sufficient_funds,
@@ -15841,7 +15980,10 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
 
         # Critical live safety: non-paper SELL legs are async -> NEVER count unsettled SELL proceeds as BUY cash!
         reb_gate: Optional[dict[str, Any]] = None
-        eff_free_cash = free_cash
+        bot_wait_r = self._get_active_bots_waiting_reserve(settings)
+        bot_res_r = bot_wait_r if settings.protect_active_bot_reserve else 0.0
+        prot_free_r = round(max(free_cash - bot_res_r, 0.0), 2)
+        eff_free_cash = prot_free_r
         ccy_sym_r = "NT$" if self.market == "TW" else "$"
         ccy_zh_r = "台幣" if self.market == "TW" else "美元"
         if not buy_legs:
@@ -15849,12 +15991,13 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
         elif is_paper:
             buf_pct = max(float(settings.buy_cash_buffer_pct or 0.0), 0.0)
             eff_buy_req = round(tot_buy_net * (1.0 + buf_pct / 100.0), 2)
-            avail_for_buy = round(free_cash + tot_sell_net, 2)
+            avail_for_buy = round(max(free_cash + tot_sell_net - bot_res_r, 0.0), 2)
             sufficient_funds = avail_for_buy + 1e-6 >= eff_buy_req
             if not sufficient_funds:
                 buf_txt = f"（含 {buf_pct:g}% 安全緩衝後需 {ccy_sym_r}{eff_buy_req:,.2f}）" if buf_pct > 0 else ""
+                bot_txt = f"，已扣除運行中機器人預留 {ccy_sym_r}{bot_res_r:,.2f}" if bot_res_r > 0.01 else ""
                 warnings.append(
-                    f"再平衡買進所需{ccy_zh_r}不足（需 {ccy_sym_r}{tot_buy_net:,.2f}{buf_txt}，賣出回補後可用 {ccy_sym_r}{avail_for_buy:,.2f}）。"
+                    f"再平衡買進所需{ccy_zh_r}不足（需 {ccy_sym_r}{tot_buy_net:,.2f}{buf_txt}，賣出回補後可用 {ccy_sym_r}{avail_for_buy:,.2f}{bot_txt}）。"
                 )
         else:
             reb_gate = self._evaluate_buy_cash_gate(
@@ -15864,8 +16007,11 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                 symbol=etf.ticker,
                 notify_on_block=False,
                 read_only=read_only,
+                reserve_active_bots=True,
             )
             eff_free_cash = float(reb_gate["effective_free_cash_usd"])
+            prot_free_r = float(reb_gate["local_free_cash_usd"])
+            bot_wait_r = float(reb_gate.get("active_bots_waiting_usd", bot_wait_r))
             sufficient_funds = bool(reb_gate["allowed"])
             if not sufficient_funds:
                 warnings.append(
@@ -15905,10 +16051,12 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
             "total_sell_net_usd": round(tot_sell_net, 2),
             "unallocated_cash_usd": 0.0,
             "free_broker_cash_usd": eff_free_cash,
-            "local_free_cash_usd": free_cash,
+            "local_free_cash_usd": prot_free_r,
             "broker_available_cash_usd": (
                 reb_gate.get("broker_available_cash_usd") if reb_gate is not None else None
             ),
+            "active_bots_reserve_usd": bot_wait_r,
+            "protect_active_bot_reserve": bool(settings.protect_active_bot_reserve),
             "anti_default_block_code": (
                 reb_gate.get("block_code", "") if reb_gate is not None else ""
             ),
@@ -16757,6 +16905,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin):
                         est_fees.net_settlement_usd,
                         symbol=sym,
                         notify_on_block=True,
+                        reserve_active_bots=True,
                     )
                     if not leg_gate["allowed"]:
                         b_code = str(leg_gate.get("block_code") or "insufficient_cash")

@@ -213,6 +213,7 @@ ACCOUNT_SETTING_FIELDS: tuple[str, ...] = (
     "auto_sync_broker_cash",
     "strict_live_balance_check",
     "block_buy_on_cash_mismatch",
+    "protect_active_bot_reserve",
     "buy_cash_buffer_pct",
     "shioaji_api_key",
     "shioaji_secret_key",

@@ -142,6 +142,9 @@ export function SettingsModal({
   const [blockBuyOnCashMismatch, setBlockBuyOnCashMismatch] = useState(
     settings.block_buy_on_cash_mismatch ?? true
   )
+  const [protectActiveBotReserve, setProtectActiveBotReserve] = useState(
+    settings.protect_active_bot_reserve ?? true
+  )
   const [buyCashBufferPct, setBuyCashBufferPct] = useState(settings.buy_cash_buffer_pct ?? 0.0)
 
   // P2-12: NEVER prefill masked "••••••••" bullets into secret inputs!
@@ -313,6 +316,8 @@ export function SettingsModal({
       patch.strict_live_balance_check = strictLiveBalanceCheck
     if (blockBuyOnCashMismatch !== (base.block_buy_on_cash_mismatch ?? true))
       patch.block_buy_on_cash_mismatch = blockBuyOnCashMismatch
+    if (protectActiveBotReserve !== (base.protect_active_bot_reserve ?? true))
+      patch.protect_active_bot_reserve = protectActiveBotReserve
     const safeBufPct = Number.isFinite(buyCashBufferPct)
       ? Math.min(Math.max(buyCashBufferPct, 0), 20)
       : 0
@@ -966,6 +971,17 @@ export function SettingsModal({
                   />
                   <span>
                     券商實盤{isTw ? '台幣' : '美元'}低於本機帳本（例如券商端匯出資金）時自動暫停新買單，待補足資金或對帳一致後自動恢復
+                  </span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={protectActiveBotReserve}
+                    onChange={(e) => setProtectActiveBotReserve(e.target.checked)}
+                    className="h-4 w-4 accent-[#F96A24]"
+                  />
+                  <span>
+                    手動現股與自組 ETF 買進時，預扣所有運行中機器人待買網格預備金（防止誤下單吃掉網格加碼資金；不影響機器人彼此運作與賣出）
                   </span>
                 </label>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

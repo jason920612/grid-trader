@@ -314,6 +314,7 @@ const SettingField kSettingFields[] = {
         {"auto_sync_broker_cash", SettingField::Bool, {}, {}, {}},
         {"strict_live_balance_check", SettingField::Bool, {}, {}, {}},
         {"block_buy_on_cash_mismatch", SettingField::Bool, {}, {}, {}},
+        {"protect_active_bot_reserve", SettingField::Bool, {}, {}, {}},
         {"buy_cash_buffer_pct", SettingField::Num, {"", "0", "", "20"}, {}, {}},
         {"shioaji_api_key", SettingField::Str, {}, {}, {}},
         {"shioaji_secret_key", SettingField::Str, {}, {}, {}},

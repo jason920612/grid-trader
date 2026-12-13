@@ -484,18 +484,25 @@ ClassicGridEditPreview build_edit_preview(EngineContext& ctx, const storage::Bot
         pv.warnings.push_back("部分新網格扣除手續費與交易稅後單格淨利潤率 <= 0%，建議放寬價格區間或減少格數");
     }
 
-    // Preview share remapping
+    // Preview share remapping (CRO-P1-03: block lowering upper_price <= ref_px while holding shares so apply never liquidates at market)
+    const bool upper_below_ref_with_shares = bot.total_shares.is_positive() && pv.upper_price <= ref_px;
     if (pv.new_per_grid_shares.is_positive() && bot.total_shares.is_positive()) {
         const RemapOutcome rm = remap_levels(pv.grid_prices, pv.new_per_grid_shares, bot.total_shares,
                                              bot.total_cost_basis, bot.avg_cost, ref_px);
         pv.mapped_holding_grids = rm.mapped_holding_grids;
         pv.overflow_shares = rm.overflow_shares;
-        if (pv.upper_price <= ref_px) {
-            pv.warnings.push_back("目前市價高於新網格上限，既有持倉將暫時待機不會掛賣，待價格回落至區間內或手動賣出");
+        if (upper_below_ref_with_shares) {
+            pv.warnings.push_back("目前仍持有 " + std::to_string(bot.total_shares.count()) + " 股，禁止將新網格上限（" +
+                                  std::string(ctx.profile().cur()) + fmt2(pv.upper_price) + "）設於目前市價（" +
+                                  std::string(ctx.profile().cur()) + fmt2(ref_px) +
+                                  "）以下，以免套用後觸發市價清倉；請先手動賣出持股或提高網格上限");
         } else if (pv.overflow_shares.is_positive()) {
             pv.warnings.push_back("既有 " + std::to_string(bot.total_shares.count()) + " 股已全數對應至新格位，其中超出單格股數之 " +
                                   std::to_string(pv.overflow_shares.count()) + " 股併入最接近現價之賣格（零孤兒股）");
         }
+    } else if (upper_below_ref_with_shares) {
+        pv.warnings.push_back("目前仍持有 " + std::to_string(bot.total_shares.count()) +
+                              " 股，禁止將新網格上限設於目前市價以下，請先手動賣出持股或提高網格上限");
     }
 
     if (pv.new_per_grid_shares.is_positive() && pv.required_cash_usd > pv.available_cash_usd) {
@@ -517,6 +524,7 @@ ClassicGridEditPreview build_edit_preview(EngineContext& ctx, const storage::Bot
     }
 
     pv.can_apply = !cg.exit_active && !open_snap.has_corrupt && !open_snap.any_unclear &&
+                   !upper_below_ref_with_shares &&
                    pv.new_per_grid_shares.is_positive() && pv.min_profit_pct.is_positive() &&
                    pv.required_cash_usd <= pv.available_cash_usd &&
                    !(req.top_up_initial_buy && bot.buy_paused);
@@ -698,6 +706,7 @@ Json edit_classic_grid_bot(EngineContext& ctx, OrderGateway& gw, const std::stri
             bot->pause_reason = kEditWaitCancelReason;
             bot->auto_resume_at.reset();
             bot = ctx.db().save_bot(*bot, ctx.now_iso());
+            notify_local_buy_reservation_released(ctx);
             ctx.touch();
         }
         return Json{{"applied", false}, {"pending_cancel", true},
@@ -762,6 +771,7 @@ Json edit_classic_grid_bot(EngineContext& ctx, OrderGateway& gw, const std::stri
             ctx.db(), "grid_edit:" + req.idempotency_key,
             Json{{"kind", "classic_grid_edit"}, {"bot_id", bot->id}}, now);
     });
+    notify_local_buy_reservation_released(ctx);
     ctx.touch();
 
     // Immediately re-evaluate if active; P1-4: surface SubmitKind::Unknown explicitly so UI keeps idempotency key.

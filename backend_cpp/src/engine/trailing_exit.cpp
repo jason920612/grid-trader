@@ -5,6 +5,7 @@
 #include "engine/bot_eval_sell.hpp"
 #include "engine/bot_legs.hpp"
 #include "engine/bot_rules.hpp"
+#include "engine/cash_gate.hpp"
 #include "engine/close_out.hpp"
 #include "engine/corp_action_check.hpp"
 #include "engine/disposition.hpp"
@@ -194,6 +195,7 @@ std::vector<EngineEvent> drive_trailing_exit(EngineContext& ctx, OrderGateway& g
         t3->reprice_cooldown_until.reset();
         t3->pending_reprice = false;
         ctx.db().save_bot(*bot, ctx.now_iso());
+        notify_local_buy_reservation_released(ctx);
         ctx.touch();
         Json p = bot_payload(*bot);
         p["reason"] = "移動停利觸發（波段高點 " + cur + fmt2(bot->trailing_high_price) + " 回跌 -" + fmt_g(bot->trailing_stop_pct) + "% 至 " + cur +

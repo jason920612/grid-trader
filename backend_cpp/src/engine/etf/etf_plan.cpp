@@ -143,6 +143,7 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
     probe_opt.respect_fail_cache = !force;
     probe_opt.symbol = c.etf.ticker;
     probe_opt.read_only = read_only;
+    probe_opt.reserve_active_bots = true;
     const CashGateResult probe = evaluate_buy_cash_gate(ctx, Money{}, probe_opt);
     Money eff = budget;
     bool trimmed = false;
@@ -241,6 +242,7 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
     CashGateOptions go;
     go.symbol = c.etf.ticker;
     go.read_only = read_only;
+    go.reserve_active_bots = true;
     const CashGateResult gate = evaluate_buy_cash_gate(ctx, tot_net, go);
     p.total_buy_notional = tot_notional;
     p.total_fees = tot_fees;
@@ -248,10 +250,13 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
     p.unallocated_cash = r2(max_money(budget - tot_net, Money{}));
     p.free_cash = gate.effective_free;
     p.local_free_cash = gate.local_free;
+    p.active_bots_reserve = gate.active_bots_waiting;
+    p.protect_active_bot_reserve = c.s.protect_active_bot_reserve;
     p.broker_available = gate.broker_available;
     p.effective_required = gate.effective_required;
     p.block_code = gate.block_code ? std::string(to_string(*gate.block_code)) : "";
     p.block_reason = gate.allowed ? "" : gate.reason;
+    p.blocked_only_by_bot_reserve = gate.blocked_only_by_bot_reserve;
     p.sufficient_funds = gate.allowed && within;
     const std::string cur(ctx.profile().cur());
     std::vector<std::string> bad;
@@ -388,20 +393,42 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
     p.total_buy_net = r2(p.total_buy_net);
     p.total_sell_net = r2(p.total_sell_net);
     const Money free_cash = free_local_cash(ctx, c.s);
-    p.free_cash = free_cash;
-    p.local_free_cash = free_cash;
+    Money bot_wait;
+    bool bot_wait_err = false;
+    try {
+        bot_wait = active_bots_waiting_reserve(ctx, c.s);
+    } catch (const std::exception&) {
+        bot_wait_err = true;
+    }
+    const Money bot_res = c.s.protect_active_bot_reserve ? bot_wait : Money{};
+    const Money prot_free = r2(max_money(free_cash - bot_res, Money{}));
+    p.free_cash = prot_free;
+    p.local_free_cash = prot_free;
+    p.active_bots_reserve = bot_wait;
+    p.protect_active_bot_reserve = c.s.protect_active_bot_reserve;
     const std::string cur(ctx.profile().cur());
     const std::string ccy(ctx.profile().ccy_zh());
     if (buys.empty()) {
         p.sufficient_funds = true;
     } else if (c.paper) {
-        const Ratio buf = core::max_of(c.s.buy_cash_buffer_pct, Ratio{});
-        const Money need = with_pct_2dp(p.total_buy_net, buf);
-        const Money avail = r2(free_cash + p.total_sell_net);
-        p.sufficient_funds = avail >= need;
-        if (!p.sufficient_funds) {
-            const std::string buf_txt = buf.is_positive() ? "（含 " + fmt_g(buf) + "% 安全緩衝後需 " + cur + fmt2(need) + "）" : "";
-            p.warnings.push_back("再平衡買進所需" + ccy + "不足（需 " + cur + fmt2(p.total_buy_net) + buf_txt + "，賣出回補後可用 " + cur + fmt2(avail) + "）。");
+        if (bot_wait_err && c.s.protect_active_bot_reserve) {
+            p.sufficient_funds = false;
+            p.block_code = "balance_unavailable";
+            p.block_reason = "防違約安全閘門：無法讀取運行中機器人預留資金（帳本異常），已暫停手動買進";
+            p.warnings.push_back(p.block_reason);
+        } else {
+            const Ratio buf = core::max_of(c.s.buy_cash_buffer_pct, Ratio{});
+            const Money need = with_pct_2dp(p.total_buy_net, buf);
+            const Money unprot_avail = r2(free_cash + p.total_sell_net);
+            const Money avail = r2(max_money(unprot_avail - bot_res, Money{}));
+            p.sufficient_funds = avail >= need;
+            p.blocked_only_by_bot_reserve = !p.sufficient_funds && bot_res > kCent && unprot_avail >= need;
+            if (!p.sufficient_funds) {
+                const std::string buf_txt = buf.is_positive() ? "（含 " + fmt_g(buf) + "% 安全緩衝後需 " + cur + fmt2(need) + "）" : "";
+                const std::string bot_txt = bot_res > kCent ? ("，已扣除運行中機器人預留 " + cur + fmt2(bot_res)) : "";
+                p.warnings.push_back("再平衡買進所需" + ccy + "不足（需 " + cur + fmt2(p.total_buy_net) + buf_txt + "，賣出回補後可用 " + cur + fmt2(avail) +
+                                     bot_txt + "）。");
+            }
         }
     } else {
         // live / SinoPac: sell legs settle asynchronously -> never count unsettled proceeds as buy cash
@@ -410,11 +437,15 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
         go.respect_fail_cache = !force;
         go.symbol = c.etf.ticker;
         go.read_only = read_only;
+        go.reserve_active_bots = true;
         const CashGateResult gate = evaluate_buy_cash_gate(ctx, p.total_buy_net, go);
         p.free_cash = gate.effective_free;
+        p.local_free_cash = gate.local_free;
+        p.active_bots_reserve = gate.active_bots_waiting;
         p.broker_available = gate.broker_available;
         p.block_code = gate.block_code ? std::string(to_string(*gate.block_code)) : "";
         p.block_reason = gate.allowed ? "" : gate.reason;
+        p.blocked_only_by_bot_reserve = gate.blocked_only_by_bot_reserve;
         p.sufficient_funds = gate.allowed;
         if (!gate.allowed) {
             p.warnings.push_back(!gate.reason.empty() ? gate.reason
@@ -516,6 +547,8 @@ Json TradePlan::to_json() const {
         j["local_free_cash_usd"] = money_json(local_free_cash);
         j["broker_available_cash_usd"] = broker_available ? money_json(*broker_available) : Json(nullptr);
         if (buy) j["effective_required_usd"] = money_json(effective_required);
+        j["active_bots_reserve_usd"] = money_json(active_bots_reserve);
+        j["protect_active_bot_reserve"] = protect_active_bot_reserve;
         j["anti_default_block_code"] = block_code;
         j["anti_default_block_reason"] = block_reason;
     }

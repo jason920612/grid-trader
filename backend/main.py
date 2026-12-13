@@ -4253,6 +4253,7 @@ class SettingsPatchRequest(StrictModel):
     auto_sync_broker_cash: Optional[bool] = None
     strict_live_balance_check: Optional[bool] = None
     block_buy_on_cash_mismatch: Optional[bool] = None
+    protect_active_bot_reserve: Optional[bool] = None
     buy_cash_buffer_pct: Optional[float] = Field(default=None, ge=0.0, le=20.0)
     shioaji_api_key: Optional[str] = None
     shioaji_secret_key: Optional[str] = None

@@ -215,6 +215,8 @@ export interface SpotPreviewResult {
   effective_free_cash_usd?: number
   broker_available_cash_usd?: number | null
   effective_required_usd?: number
+  active_bots_reserve_usd?: number
+  protect_active_bot_reserve?: boolean
   anti_default_block_code?: string
   anti_default_block_reason?: string
   remaining_cash_after_usd: number
@@ -386,6 +388,7 @@ export interface AppSettings {
   auto_sync_broker_cash?: boolean
   strict_live_balance_check?: boolean
   block_buy_on_cash_mismatch?: boolean
+  protect_active_bot_reserve?: boolean
   buy_cash_buffer_pct?: number
   shioaji_api_key: string
   shioaji_secret_key: string
@@ -950,6 +953,9 @@ export interface CustomETFTradePreview {
   total_sell_net_usd: number
   unallocated_cash_usd: number
   free_broker_cash_usd: number
+  local_free_cash_usd?: number
+  active_bots_reserve_usd?: number
+  protect_active_bot_reserve?: boolean
   sufficient_funds: boolean
   has_untradable_quotes?: boolean
   open_orders_count: number

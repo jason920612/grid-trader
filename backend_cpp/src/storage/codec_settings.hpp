@@ -23,7 +23,7 @@ namespace gt::storage::codec {
 
 inline constexpr std::array<std::string_view, 6> kGlobalSettingFields{
     "color_scheme", "default_currency", "telegram_bot_token", "telegram_chat_id", "access_pin", "access_pin_hash"};
-inline constexpr std::array<std::string_view, 40> kAccountSettingFields{
+inline constexpr std::array<std::string_view, 41> kAccountSettingFields{
     "broker_type", "account_label", "kill_switch", "fee_rate_pct", "monthly_fee_cap_usd", "overflow_fee_rate_pct",
     "overflow_min_fee_usd", "taf_fee_per_share_usd", "taf_max_fee_usd", "sec_fee_rate_per_million", "tw_fee_discount",
     "tw_odd_lot_min_fee_twd", "tw_common_lot_min_fee_twd", "tw_stock_tax_rate_pct", "tw_etf_tax_rate_pct",
@@ -31,8 +31,9 @@ inline constexpr std::array<std::string_view, 40> kAccountSettingFields{
     "enforce_rth_in_paper", "proximity_stage_pct", "proximity_withdraw_pct", "approach_alert_pct",
     "velocity_guard_enabled", "velocity_threshold_pct", "velocity_window_minutes", "velocity_reversal_pct",
     "velocity_cooldown_minutes", "reconcile_interval_minutes", "cash_reconcile_tolerance_usd", "auto_sync_broker_cash",
-    "strict_live_balance_check", "block_buy_on_cash_mismatch", "buy_cash_buffer_pct", "shioaji_api_key",
-    "shioaji_secret_key", "shioaji_ca_path", "shioaji_ca_password", "shioaji_person_id", "shioaji_simulation"};
+    "strict_live_balance_check", "block_buy_on_cash_mismatch", "protect_active_bot_reserve", "buy_cash_buffer_pct",
+    "shioaji_api_key", "shioaji_secret_key", "shioaji_ca_path", "shioaji_ca_password", "shioaji_person_id",
+    "shioaji_simulation"};
 inline constexpr std::array<std::string_view, 5> kBrokerSecretFields{
     "shioaji_api_key", "shioaji_secret_key", "shioaji_ca_path", "shioaji_ca_password", "shioaji_person_id"};
 inline constexpr std::array<std::string_view, 1> kGlobalSecretFields{"telegram_bot_token"};

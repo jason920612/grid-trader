@@ -750,6 +750,7 @@ class AppSettings(StrictModel):
     # Anti-Default Buy Hard Gate (Prevent Settlement Default / Insufficient Buying Power)
     strict_live_balance_check: bool = True  # Fail-closed block BUY on real Live broker if USD balance API cannot be verified
     block_buy_on_cash_mismatch: bool = True  # Block new BUY if broker real USD cash is below local ledger beyond tolerance
+    protect_active_bot_reserve: bool = True  # Reserve untriggered active bot grid budget against manual Spot / Custom ETF BUY
     buy_cash_buffer_pct: float = Field(default=0.0, ge=0.0, le=20.0)  # Extra cash safety buffer % above net BUY settlement cost
     # SinoPac Shioaji config (stored in encrypted SecretsStore outside SQLite, masked on read)
     shioaji_api_key: str = ""

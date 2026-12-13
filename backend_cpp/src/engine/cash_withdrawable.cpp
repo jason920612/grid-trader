@@ -61,38 +61,6 @@ std::string validate_deficit_reason(const std::string& raw) {
     return s;
 }
 
-Money active_bots_waiting_reserve(EngineContext& ctx, const storage::AppSettings& s, const std::vector<storage::BotConfig>& bots) {
-    std::set<std::pair<std::string, std::int64_t>> comp_tranches;
-    for (const char* st : {"queued", "processing"}) {
-        for (const auto& c : ctx.db().list_compensation_orders(std::string(st))) {
-            if (c.cash_deferred || c.action != core::Action::Buy) continue;
-            if ((c.source == storage::CompSource::Bot || c.source == storage::CompSource::CustomEtf) &&
-                c.bot_id && c.leg_type == storage::LegType::Tranche) {
-                comp_tranches.emplace(*c.bot_id, c.leg_index);
-            }
-        }
-    }
-    Money reserve;
-    for (const auto& b : bots) {
-        if (b.is_paused || b.buy_paused || b.status == core::BotStatus::Paused) continue;
-        if (b.strategy_type == storage::StrategyType::ClassicGrid) {
-            reserve += classic_grid_waiting_buy_reserve(ctx, s, b);
-            continue;
-        }
-        for (const auto& tr : b.tranches) {
-            if (tr.status != core::TrancheStatus::Waiting) continue;
-            if (comp_tranches.count(std::make_pair(b.id, tr.index)) != 0) continue;
-            Money need = tr.allocated_usd;
-            if (!b.custom_etf_id && tr.planned_shares.is_positive() && tr.trigger_price.is_positive()) {
-                const Money res_net = buy_cash_reserve_net(ctx, tr.planned_shares, tr.trigger_price, b.symbol, {}, s);
-                need = need.is_positive() ? max_money(need, res_net) : res_net;
-            }
-            if (need.is_positive()) reserve += need;
-        }
-    }
-    return r2(reserve);
-}
-
 bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out) {
     std::size_t open_buys = 0;
     for (const auto& o : ctx.db().list_open_orders()) {
@@ -144,7 +112,15 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     const auto open_orders = ctx.db().list_open_orders();
     const auto needs_review = ctx.db().list_needs_review_orders();
     const auto bots_safe = ctx.db().list_bots_safe();
-    const Money bot_reserve = active_bots_waiting_reserve(ctx, s, bots_safe.valid);
+    bool reserve_corrupt = !bots_safe.corrupt.empty();
+    Money bot_reserve;
+    if (!reserve_corrupt) {
+        try {
+            bot_reserve = active_bots_waiting_reserve(ctx, s);
+        } catch (const std::exception&) {
+            reserve_corrupt = true;
+        }
+    }
     const Money skimmed = r2(max_money(pools.skimmed_cash_pool_usd, Money{}));
     const Money local_broker = r2(pools.broker_cash_usd);
     const Money local_expected = r2(local_broker + skimmed);
@@ -180,7 +156,7 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
         out["note"] = note;
         return out;
     };
-    if (!bots_safe.corrupt.empty()) return fail_closed("偵測到異常機器人帳本紀錄，請先核對後再轉出資金");
+    if (reserve_corrupt) return fail_closed("偵測到異常機器人或委託帳本紀錄，請先核對後再轉出資金");
     if (!needs_review.empty()) {
         return fail_closed("尚有 " + std::to_string(needs_review.size()) + " 筆待核對委託，請先確認成交狀態再轉出資金");
     }
@@ -269,14 +245,11 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     if (bal->total_cash) {
         const Money raw_tot = r2(*bal->total_cash);
         if (bal->buy_settlements_prefunded) {
-            const Money confirmed_res = r2(max_money(res.all - res.unconfirmed, Money{}));
+            // CRO-P1-01: always deduct full unsettled_sell from raw_avail (never the algebraic shortcut
+            // raw_avail + confirmed_res - raw_tot, which cancels raw_avail and masks external holds).
             const Money unsettled_sell = us_sell ? us_sell->total_unsettled_sell : max_money(receivable, recent.second);
-            const Money sell_in_avail =
-                (!using_fallback && !payable.is_positive() && !recent.first.is_positive() && raw_avail + confirmed_res >= raw_tot)
-                    ? max_money(raw_avail + confirmed_res - raw_tot, Money{})
-                    : unsettled_sell;
             const Money unbooked_res = r2(max_money(res.unconfirmed, max_money(res.all - res.broker_open, Money{})));
-            const Money avail_bound = r2(max_money(raw_avail - sell_in_avail - unbooked_res, Money{}));
+            const Money avail_bound = r2(max_money(raw_avail - unsettled_sell - unbooked_res, Money{}));
             const Money tot_bound = r2(max_money(raw_tot - safe_payable - res.all, Money{}));
             bank_safe = min_money(avail_bound, tot_bound);
         } else {

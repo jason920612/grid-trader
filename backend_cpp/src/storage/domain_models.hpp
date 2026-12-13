@@ -526,6 +526,7 @@ struct AppSettings {
     bool auto_sync_broker_cash{false};
     bool strict_live_balance_check{true};
     bool block_buy_on_cash_mismatch{true};
+    bool protect_active_bot_reserve{true};
     Ratio buy_cash_buffer_pct;
     std::string shioaji_api_key;
     std::string shioaji_secret_key;

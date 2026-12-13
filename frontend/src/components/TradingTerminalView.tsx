@@ -590,6 +590,32 @@ export function TradingTerminalView({
         .join('|'),
     [compQueue]
   )
+  const activeBotsReserveSig = useMemo(
+    () =>
+      (dashboard.bots || [])
+        .map((b) => {
+          const t3 = b.tp_tiers?.[2]
+          const t3Sig = t3 ? `${t3.exit_active ? 1 : 0}/${t3.etf_fired_date ?? ''}/${t3.status}` : ''
+          const trSig = b.tranches
+            .map(
+              (t) =>
+                `${t.status}/${t.planned_shares}/${t.filled_shares}/${t.trigger_price}/${t.allocated_usd}/${(t.etf_legs || [])
+                  .map((l) => `${l.filled_shares}:${l.filled_value_usd}:${l.halt_reason || ''}`)
+                  .join(';')}`
+            )
+            .join(',')
+          const cgSig = b.classic_grid
+            ? `${b.classic_grid.exit_active ? 1 : 0}/${b.classic_grid.per_grid_shares}/${b.classic_grid.levels
+                .map((l) => `${l.buy_price}:${l.holding_shares}`)
+                .join(',')}`
+            : ''
+          return `${b.id}:${b.status}:${b.is_paused ? 1 : 0}:${b.buy_paused ? 1 : 0}:${b.budget_usd}:${b.total_cost_basis}:${t3Sig}:${trSig}:${cgSig}`
+        })
+        .sort()
+        .join('|'),
+    [dashboard.bots]
+  )
+  const riskSettingsSig = `${dashboard.settings.buy_cash_buffer_pct ?? 0}|${dashboard.settings.strict_live_balance_check ? 1 : 0}|${dashboard.settings.block_buy_on_cash_mismatch ? 1 : 0}`
   const queuedCompCount = compQueue.filter((c) => c.status === 'queued').length
   const activeCompCount = queuedCompCount
   const filteredComp = onlyCurrentSymbol
@@ -1938,6 +1964,9 @@ export function TradingTerminalView({
             maxSellGapDropPct={dashboard.settings.max_sell_gap_drop_pct ?? 2.0}
             stagedBuyReservedUsd={dashboard.summary.staged_buy_reserved_usd ?? 0}
             activeCompSig={activeCompSig}
+            activeBotsReserveSig={activeBotsReserveSig}
+            riskSettingsSig={riskSettingsSig}
+            protectActiveBotReserve={dashboard.settings.protect_active_bot_reserve ?? true}
             openOrdersCount={dashboard.summary.open_orders_count ?? 0}
             effectiveFreeCashUsd={
               dashboard.anti_default_guard?.effective_free_cash_usd ??

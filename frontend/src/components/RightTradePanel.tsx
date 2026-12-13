@@ -90,6 +90,9 @@ interface RightTradePanelProps {
   maxSellGapDropPct?: number
   stagedBuyReservedUsd?: number
   activeCompSig?: string
+  activeBotsReserveSig?: string
+  riskSettingsSig?: string
+  protectActiveBotReserve?: boolean
   openOrdersCount?: number
   effectiveFreeCashUsd?: number
   cashBlockActive?: boolean
@@ -130,6 +133,9 @@ export function RightTradePanel({
   maxBuyGapChasePct = 2.0,
   stagedBuyReservedUsd = 0,
   activeCompSig = '',
+  activeBotsReserveSig = '',
+  riskSettingsSig = '',
+  protectActiveBotReserve = true,
   openOrdersCount = 0,
   effectiveFreeCashUsd,
   cashBlockActive = false,
@@ -468,6 +474,9 @@ export function RightTradePanel({
     stagedBuyReservedUsd,
     heldPos?.shares,
     activeCompSig,
+    activeBotsReserveSig,
+    riskSettingsSig,
+    protectActiveBotReserve,
     openOrdersCount,
     effectiveFreeCashUsd,
     cashBlockActive,
@@ -1693,6 +1702,24 @@ export function RightTradePanel({
                     : `${(spotPreview?.held_shares ?? 0).toLocaleString()} 股`}
                 </span>
               </div>
+              {spotAction === 'BUY' && Number(spotPreview?.active_bots_reserve_usd ?? 0) > 0 && (
+                <div
+                  className={`flex items-center justify-between rounded px-2 py-1 text-[10px] ${
+                    spotPreview?.protect_active_bot_reserve !== false
+                      ? 'border border-emerald-500/25 bg-emerald-500/8 text-emerald-300'
+                      : 'border border-amber-500/25 bg-amber-500/8 text-amber-300'
+                  }`}
+                >
+                  <span>
+                    {spotPreview?.protect_active_bot_reserve !== false
+                      ? '🛡️ 已預留運行中機器人網格資金'
+                      : '⚠️ 網格預備金保護已關閉（未鎖定）'}
+                  </span>
+                  <span className="font-mono-num font-semibold">
+                    {fmtMoney(Number(spotPreview?.active_bots_reserve_usd ?? 0), ccy)}
+                  </span>
+                </div>
+              )}
 
               {/* Full Pre-Trade Value + Fees + Minimum-Cost TW Lot Combination Card */}
               <div className="rounded-lg border border-[#22252C] bg-[#0E1013] p-2.5 space-y-1.5">

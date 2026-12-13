@@ -138,6 +138,9 @@ ApplySettingsResult apply_settings(EngineContext& ctx, storage::DataStore& store
     } catch (const storage::SecretsDecryptError& e) {
         throw EngineError(e.what());  // main.py maps SecretsDecryptError to HTTP 400 with its message
     }
+    if (cur.protect_active_bot_reserve && !updated.protect_active_bot_reserve) {
+        notify_local_buy_reservation_released(ctx);
+    }
     ctx.touch();
     ApplySettingsResult r;
     r.broker_changed = broker_changed;

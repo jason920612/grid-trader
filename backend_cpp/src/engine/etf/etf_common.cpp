@@ -143,23 +143,31 @@ Shares free_sell_shares(EngineContext& ctx, const storage::CustomEtf& etf, const
     const std::string sym = upper_strip(symbol);
     const auto* c = find_constituent(etf, sym);
     if (c == nullptr || !c->shares.is_positive()) return Shares{};
-    Shares reserved;
+    const bool tw = ctx.market() == core::Market::TW;
+    const std::string today_str = tw ? tw_today(ctx) : std::string();
+    Shares today_res, future_res;
     for (const auto& o : reserved_orders(ctx, etf.id, sym)) {
-        if (o.action == core::Action::Sell && reserved_status(o.status)) reserved = reserved + remaining(o);
+        if (o.action == core::Action::Sell && reserved_status(o.status)) today_res = today_res + remaining(o);
     }
     for (const auto& comp : active_comps(ctx, etf.id, sym)) {
         if (!exclude_comp_id.empty() && comp.id == exclude_comp_id) continue;
-        if (comp.action == core::Action::Sell) reserved = reserved + max_shares(comp.quantity, Shares{});
+        if (comp.action == core::Action::Sell) {
+            const Shares q = max_shares(comp.quantity, Shares{});
+            const bool is_future_tw = tw && comp.status == core::CompStatus::Queued && comp.target_et_date &&
+                                      comp.target_et_date->size() >= 10 && comp.target_et_date->substr(0, 10) > today_str;
+            if (is_future_tw) future_res = future_res + q;
+            else today_res = today_res + q;
+        }
     }
-    if (ctx.market() == core::Market::TW) {
-        // Wave 2 (A3): constituent shares bought today are T+0 locked until the next trading day
+    if (tw) {
+        // Wave 2 (A3) + CRO-P1-02: future TW sell comps consume T+0-locked shares first (max(future, t0_locked)).
         T0Owner owner;
         owner.custom_etf_id = etf.id;
         owner.symbol = sym;
-        const Shares free_t1 = max_shares(c->shares - reserved - t0_locked(ctx, owner), Shares{});
+        const Shares free_t1 = max_shares(c->shares - today_res - max_shares(future_res, t0_locked(ctx, owner)), Shares{});
         return t1_cap(ctx, free_t1, sym);
     }
-    return max_shares(c->shares - reserved, Shares{});
+    return max_shares(c->shares - today_res - future_res, Shares{});
 }
 
 QuoteMap fetch_quotes(EngineContext& ctx, const std::vector<std::string>& symbols) {

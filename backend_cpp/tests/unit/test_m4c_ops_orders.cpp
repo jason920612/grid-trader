@@ -237,9 +237,11 @@ TEST_SUITE("m4c.ops_orders") {
         e.md->set_override("SMH", px("100"));
         e.set_cash(money("10000"));
         auto j = engine::preview_spot_order(*e.ctx, spot("SMH", Action::Buy, 10, "100.004"));
-        REQUIRE(j.size() == 23);  // the Python dict keys
+        REQUIRE(j.size() == 25);  // the Python dict keys (+ active_bots_reserve_usd, protect_active_bot_reserve)
         CHECK(j.begin().key() == "symbol");
         CHECK(std::prev(j.end()).key() == "max_buyable_shares");
+        CHECK(jm(j["active_bots_reserve_usd"]).is_zero());
+        CHECK(j["protect_active_bot_reserve"] == true);
         CHECK(j["quote"]["symbol"] == "SMH");
         CHECK(j["quote"].size() == 19);
         const auto& f = j["fees"];

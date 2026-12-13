@@ -54,7 +54,18 @@ Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSet
                                        bool include_fill_limit_spread = false);
 // _get_free_broker_cash_usd: max(pools.broker_cash - all reservations, 0), 2 dp.
 Money free_local_cash(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex = {});
+// Untriggered buy reserve of active (non-paused, non-buy_paused, non-exiting) bots (WideGrid / CoreDCA / CustomEtf
+// waiting tranches + ClassicGrid unplaced buy levels capped by remaining bot budget). Throws CodecError on corrupt DB rows.
+Money active_bots_waiting_reserve(EngineContext& ctx, const storage::AppSettings& s);
 
+struct BotSellReservations {
+    Shares total;
+    Shares today;   // open orders + untracked in-flight tiers + today/processing comps
+    Shares future;  // TW queued comps with target_et_date > today (consume T+0-locked shares first)
+};
+BotSellReservations reserved_bot_sell_split(EngineContext& ctx, const std::string& bot_id,
+                                            const std::string& exclude_order_id = {},
+                                            const std::string& exclude_comp_id = {});
 Shares reserved_bot_sell_shares(EngineContext& ctx, const std::string& bot_id, const std::string& exclude_order_id = {},
                                 const std::string& exclude_comp_id = {});
 // TW (t1): the T+0 lock and the broker yd cap apply.  M5-Fix P1-B: a prior-day vanished Tier-3 exit row (needs

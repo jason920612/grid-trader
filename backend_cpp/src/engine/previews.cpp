@@ -417,6 +417,7 @@ Json preview_spot_order(EngineContext& ctx, const ManualOrderRequest& req) {
         go.symbol = sym;
         go.notify_on_block = false;
         go.read_only = true;
+        go.reserve_active_bots = true;
         const Money gate_req = buy_cash_reserve_net(ctx, req.quantity, unit, sym, fa, s);
         gate = evaluate_buy_cash_gate(ctx, gate_req, go);
         eff_free = gate->effective_free;
@@ -442,10 +443,12 @@ Json preview_spot_order(EngineContext& ctx, const ManualOrderRequest& req) {
     j["quote"] = quote_json(quote);
     j["fees"] = fees.json;
     j["broker_cash_usd"] = money_json(eff_free);
-    j["local_free_cash_usd"] = money_json(free_cash);
+    j["local_free_cash_usd"] = money_json(gate ? gate->local_free : free_cash);
     j["effective_free_cash_usd"] = money_json(eff_free);
     j["broker_available_cash_usd"] = (gate && gate->broker_available) ? money_json(*gate->broker_available) : Json(nullptr);
     j["effective_required_usd"] = money_json(gate ? gate->effective_required : fees.net_settlement);
+    j["active_bots_reserve_usd"] = money_json(gate ? gate->active_bots_waiting : Money{});
+    j["protect_active_bot_reserve"] = s.protect_active_bot_reserve;
     j["anti_default_block_code"] = (gate && gate->block_code) ? std::string(to_string(*gate->block_code)) : std::string();
     j["anti_default_block_reason"] = gate ? gate->reason : std::string();
     j["total_broker_cash_usd"] = money_json(pools.broker_cash_usd);

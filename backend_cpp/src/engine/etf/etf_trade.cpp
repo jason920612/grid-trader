@@ -297,8 +297,11 @@ Json trade_custom_etf(EngineContext& ctx, OrderGateway& gw, const std::string& e
     if (!plan.sufficient_funds) {
         std::string msg = plan.block_reason;
         if (msg.empty()) msg = plan.warnings.empty() ? "交割戶自由可用" + std::string(ctx.profile().ccy_zh()) + "不足，無法執行此自組 ETF 交易" : plan.warnings.back();
-        if (!plan.block_code.empty()) {
-            emit_buy_cash_blocked_throttled(ctx, etf.ticker, msg, BlockCode::InsufficientCash, plan.total_buy_net);
+        if (!plan.block_code.empty() && !plan.blocked_only_by_bot_reserve) {
+            const BlockCode bc = plan.block_code == "balance_unavailable" ? BlockCode::BalanceUnavailable
+                               : plan.block_code == "cash_mismatch"       ? BlockCode::CashMismatch
+                                                                          : BlockCode::InsufficientCash;
+            emit_buy_cash_blocked_throttled(ctx, etf.ticker, msg, bc, plan.total_buy_net);
         }
         throw EngineError(msg);
     }

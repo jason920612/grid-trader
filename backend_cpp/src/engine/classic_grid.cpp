@@ -654,17 +654,36 @@ Money classic_grid_waiting_buy_reserve(EngineContext& ctx, const storage::AppSet
     if (bot.strategy_type != storage::StrategyType::ClassicGrid || !bot.classic_grid) return Money{};
     const auto& cg = *bot.classic_grid;
     if (cg.exit_active || !cg.per_grid_shares.is_positive()) return Money{};
-    // Exclude levels that already have active resting buy orders (already counted in open_buy_reservations).
+    const auto safe_orders = ctx.db().list_reserved_orders_safe();
+    if (!safe_orders.corrupt.empty()) {
+        throw storage::codec::CodecError("orders 資料表存在損毀列（" + safe_orders.corrupt.front().id + "），無法安全計算普通網格預留資金");
+    }
+    const std::optional<Money> monthly =
+        ctx.market() == core::Market::US ? std::optional<Money>(ctx.monthly_volume()) : std::nullopt;
+    // Exclude levels with active resting buy orders and cap by remaining bot budget so in-flight initial buys never double-count.
     std::set<std::int64_t> open_buy_levels;
-    for (const auto& o : ctx.db().list_reserved_orders_safe().valid) {
-        if (o.bot_id.value_or("") == bot.id && o.action == core::Action::Buy && o.leg_type == storage::LegType::Tranche) {
-            open_buy_levels.insert(o.leg_index);
+    Money bot_open_buy_res;
+    for (const auto& o : safe_orders.valid) {
+        if (o.bot_id.value_or("") != bot.id || o.action != core::Action::Buy) continue;
+        if (o.leg_type == storage::LegType::Tranche) open_buy_levels.insert(o.leg_index);
+        const Shares rem = remaining(o);
+        if (!rem.is_positive()) continue;
+        if (const auto unit = buy_reserve_unit_price(ctx, o)) {
+            FeeArgs fa;
+            fa.monthly_base = monthly;
+            bot_open_buy_res = r2(bot_open_buy_res + buy_cash_reserve_net(ctx, rem, *unit, o.symbol, fa, s));
         }
     }
     Money total;
     for (const auto& lv : cg.levels) {
         if (lv.holding_shares.is_positive() || open_buy_levels.count(lv.index) != 0) continue;
-        total = r2(total + buy_cash_reserve_net(ctx, cg.per_grid_shares, lv.buy_price, bot.symbol, {}, s));
+        FeeArgs fa;
+        fa.monthly_base = monthly;
+        total = r2(total + buy_cash_reserve_net(ctx, cg.per_grid_shares, lv.buy_price, bot.symbol, fa, s));
+    }
+    if (bot.budget_usd.is_positive()) {
+        const Money rem_budget = r2(max_money(bot.budget_usd - bot.total_cost_basis - bot_open_buy_res, Money{}));
+        total = min_money(total, rem_budget);
     }
     return total;
 }
@@ -697,6 +716,7 @@ Json arm_classic_grid_manual_exit(EngineContext& ctx, OrderGateway& gw, const st
         fresh->classic_grid->exit_reason = "classic_grid_manual_exit";
         (void)ctx.db().save_bot(*fresh, now);
     });
+    notify_local_buy_reservation_released(ctx);
     ctx.touch();
 
     // Immediately step the persistent exit state machine (liquidates synchronously in RTH if shares are free;

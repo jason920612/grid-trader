@@ -219,6 +219,7 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
             go.notify_on_block = true;
             go.read_only = true;
             go.precomputed_reservations = pre_res;
+            go.reserve_active_bots = true;
             const CashGateResult g = evaluate_buy_cash_gate(ctx, reserve_net, go);
             if (!g.allowed) throw GateBlocked(g.block_code.value_or(BlockCode::InsufficientCash), g.reason);
         }
@@ -336,6 +337,7 @@ Json execute_queued_spot(EngineContext& ctx, OrderGateway& gw, const std::string
             go.notify_on_block = false;
             go.read_only = true;
             go.precomputed_reservations = pre_res;
+            go.reserve_active_bots = true;
             const CashGateResult gate = evaluate_buy_cash_gate(ctx, reserve_net, go);
             if (!gate.allowed && gate.block_code == BlockCode::InsufficientCash) {
                 const Shares max_aff = max_buyable_shares(ctx, limit, gate.effective_free, gate.buffer_pct, open_buy_gross, c->symbol, s);

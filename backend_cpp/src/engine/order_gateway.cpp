@@ -256,6 +256,7 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
             go.force_refresh_broker = is_user_initiated(in.origin);
             go.user_initiated = is_user_initiated(in.origin) || in.user_action;  // M5-Fix P1-A: never throttled
             go.precomputed_reservations = other;
+            go.reserve_active_bots = o.leg_type == LegType::Spot || o.leg_type == LegType::CustomEtf;
             gate = evaluate_buy_cash_gate(ctx, required_for_gate, go);
             if (!gate.allowed) return blocked(in, gate.block_code.value_or(BlockCode::InsufficientCash), gate.reason);
             maybe_emit_buy_cash_recovered(ctx, gate, o.symbol);

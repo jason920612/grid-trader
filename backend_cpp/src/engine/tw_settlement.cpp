@@ -13,7 +13,7 @@ namespace gt::engine {
 
 TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable) {
     if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash) {
-        return {broker_payable, broker_payable, {}, {}, {}, false};
+        return {broker_payable, broker_payable, {}, {}, {}, false, false, broker_payable, false};
     }
     const std::int64_t now = ctx.now_ms();
     const auto taipei = core::to_taipei(now).local;
@@ -81,10 +81,47 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
         return before_posting || loc_rec.is_positive() || loc_sell.is_positive();
     };
 
-    Money t0_broker_pay, t0_broker_recv, non_t0_broker_pay, non_t0_broker_recv, non_t0_broker_net;
+    static constexpr const char* kT0ConfirmedDatesKv = "tw_t0_confirmed_dates";
+    std::set<std::string> confirmed_dates;
+    try {
+        if (const auto raw_cd = ctx.db().get_kv(kT0ConfirmedDatesKv)) {
+            const Json arr = Json::parse(*raw_cd, nullptr, false);
+            if (arr.is_array()) {
+                for (const auto& v : arr) {
+                    if (v.is_string()) confirmed_dates.insert(v.get<std::string>());
+                }
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    const auto record_confirmed_date = [&](const std::string& d_iso) {
+        if (ctx.db().read_only() || d_iso.size() < 10) return;
+        if (confirmed_dates.count(d_iso) != 0) return;
+        confirmed_dates.insert(d_iso);
+        while (confirmed_dates.size() > 14) confirmed_dates.erase(confirmed_dates.begin());
+        Json arr = Json::array();
+        for (const auto& d : confirmed_dates) arr.push_back(d);
+        try {
+            ctx.db().set_kv(kT0ConfirmedDatesKv, arr.dump(), ctx.now_iso());
+        } catch (const std::exception&) {
+        }
+    };
+    const auto is_confirmed_past_row = [&](const broker::BrokerSettlement& row) -> bool {
+        const std::string key = row_date_key(row);
+        return !key.empty() && key < today_iso && confirmed_dates.count(key) != 0;
+    };
+    const auto is_t0_row = [&](const broker::BrokerSettlement& row) -> bool {
+        const std::string key = row_date_key(row);
+        if (!key.empty()) return key == today_iso;
+        return row.t_day && *row.t_day == 0;
+    };
+
+    Money t0_broker_pay, t0_broker_recv, confirmed_past_pay, non_t0_broker_pay, non_t0_broker_recv, non_t0_broker_net;
     std::set<std::string> non_t0_posted_dates;
     for (const auto& row : bal.settlement_rows) {
-        if (row.t_day && *row.t_day == 0) {
+        if (is_confirmed_past_row(row)) {
+            if (row.amount.is_negative()) confirmed_past_pay += -row.amount;
+        } else if (is_t0_row(row)) {
             if (row.amount.is_negative()) t0_broker_pay += -row.amount;
             else if (row.amount.is_positive()) t0_broker_recv += row.amount;
         } else {
@@ -99,7 +136,8 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
 
     // V-P0-01 + V-P1-01: persisted Taipei-day T=0 settlement watch (`tw_t0_settlement_watch`) tracks both bank drop AND
     // pre-10:00 surplus so pre-10 skimmed withdrawals / excess transfers can NEVER fake an observed T=0 bank debit.
-    bool include_t0 = before_10 || (t0_broker_pay.is_positive() && broker_payable > non_t0_broker_pay + kCent);
+    bool include_t0 =
+        before_10 || (t0_broker_pay.is_positive() && broker_payable > non_t0_broker_pay + confirmed_past_pay + kCent);
     bool t0_debit_unconfirmed = false;
     const Money t0_net_local_pay = max_money(t0_local_stat - t0_local_sell, Money{});
     const Money t0_need = max_money(t0_broker_pay, t0_net_local_pay);
@@ -170,19 +208,30 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
                                 abs_money(cur_surplus - watch_pre_surplus) <= surplus_tol &&
                                 post_no_t0 >= local_expected - surplus_tol;
         if (before_10) {
-            include_t0 = true;
-            t0_debit_unconfirmed = true;
-            if (!exact_drop) {
-                const Money post_with_t0 = r2(post_no_t0 - t0_need);
-                const bool pre_def = pools.broker_cash_usd.is_negative() || raw_bank < t0_need ||
-                                     post_with_t0 < local_expected - surplus_tol;
-                save_watch(raw_bank, t0_need, t0_drop_tol, r2(post_with_t0 - local_expected), pre_def, false);
+            if (exact_drop && !pools.broker_cash_usd.is_negative()) {
+                // SinoPac Bank debits acc_balance overnight (~01:39 CST on settlement day) while Shioaji
+                // settlements() still retains the T=0 row until the next day. Bank drop == exact t0_pay already
+                // occurred -> exclude T=0 from reconciliation & payable to prevent 8+ hours of double deduction,
+                // while keeping t0_debit_unconfirmed = true until 10:00 CST (V-01 blocks deficit ack / auto-sync).
+                include_t0 = false;
+                t0_debit_unconfirmed = true;
+            } else {
+                include_t0 = true;
+                t0_debit_unconfirmed = true;
+                if (!exact_drop) {
+                    const Money post_with_t0 = r2(post_no_t0 - t0_need);
+                    const bool pre_def = pools.broker_cash_usd.is_negative() || raw_bank < t0_need ||
+                                         post_with_t0 < local_expected - surplus_tol;
+                    save_watch(raw_bank, t0_need, t0_drop_tol, r2(post_with_t0 - local_expected), pre_def, false);
+                }
             }
         } else if (!include_t0 && watch_ok && watch_confirmed && t0_need <= watch_t0_pay + eff_drop_tol) {
             include_t0 = false;
+            record_confirmed_date(today_iso);
         } else if (!include_t0 && exact_drop && !pools.broker_cash_usd.is_negative()) {
             include_t0 = false;
             save_watch(watch_pre_bank, watch_t0_pay, eff_drop_tol, watch_pre_surplus, false, true);
+            record_confirmed_date(today_iso);
         } else {
             include_t0 = true;
             t0_debit_unconfirmed = true;
@@ -196,6 +245,11 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
         if (t0_local_sell.is_positive()) local_sell_by_date[today_iso] += t0_local_sell;
     }
 
+    const Money excl_broker_pay = (!include_t0 ? t0_broker_pay : Money{}) + confirmed_past_pay;
+    const Money adj_broker_pay = excl_broker_pay.is_positive() && broker_payable > non_t0_broker_pay + kCent
+                                     ? r2(max_money(non_t0_broker_pay, broker_payable - excl_broker_pay))
+                                     : broker_payable;
+    const bool has_adj_pay = adj_broker_pay < broker_payable;
     const Money pend = r2(bal.pending_settlement);
     const Money broker_recv = r2(max_money(bal.pending_receivable, max_money(pend, Money{})));
     if (bal.settlement_rows.empty()) {
@@ -203,14 +257,16 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
         for (const auto& [d, amt] : local_rec_by_date) sum_rec += amt;
         for (const auto& [d, amt] : local_stat_by_date) sum_stat += amt;
         for (const auto& [d, amt] : local_sell_by_date) sum_sell += amt;
-        const bool pure_unposted = broker_payable.is_zero() && broker_recv.is_zero();
-        return {r2(max_money(broker_payable, sum_stat)),
-                r2(max_money(broker_payable, sum_rec)),
+        const bool pure_unposted = adj_broker_pay.is_zero() && broker_recv.is_zero();
+        return {r2(max_money(adj_broker_pay, sum_stat)),
+                r2(max_money(adj_broker_pay, sum_rec)),
                 pure_unposted ? r2(sum_sell - sum_rec) : Money{},
                 pure_unposted ? r2(sum_sell - sum_stat) : Money{},
                 pure_unposted ? r2(sum_sell) : r2(max_money(sum_sell - broker_recv, Money{})),
                 pure_unposted,
-                t0_debit_unconfirmed};
+                t0_debit_unconfirmed,
+                adj_broker_pay,
+                has_adj_pay};
     }
 
     // V-P1-03 + V-P0-1: track posted settlement dates (skipping intraday T=2 placeholder row `{T:2, amount:0}`).
@@ -218,7 +274,7 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
     Money unkeyed_broker_pay, unkeyed_broker_net;
     bool any_keyed = false;
     for (const auto& row : bal.settlement_rows) {
-        if (row.t_day && *row.t_day == 0 && !include_t0) continue;
+        if (is_confirmed_past_row(row) || (is_t0_row(row) && !include_t0)) continue;
         const std::string key = row_date_key(row);
         if (is_intraday_t2_placeholder(row, key)) continue;
         if (!key.empty()) {
@@ -264,14 +320,16 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
             unposted_sell += sell_amt;
         }
     }
-    const bool has_net = any_keyed || !unkeyed_broker_net.is_zero() || (broker_payable.is_zero() && broker_recv.is_zero());
-    return {r2(max_money(combined_stat, broker_payable)),
-            r2(max_money(combined_rec, broker_payable)),
+    const bool has_net = any_keyed || !unkeyed_broker_net.is_zero() || (adj_broker_pay.is_zero() && broker_recv.is_zero());
+    return {r2(max_money(combined_stat, adj_broker_pay)),
+            r2(max_money(combined_rec, adj_broker_pay)),
             r2(net_reconcile),
             r2(net_reconcile_stat),
             r2(unposted_sell),
             has_net,
-            t0_debit_unconfirmed};
+            t0_debit_unconfirmed,
+            adj_broker_pay,
+            has_adj_pay};
 }
 
 namespace {

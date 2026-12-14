@@ -385,9 +385,14 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
             // distinct settlement dates (T=0, T=1, T=2). Never cap unposted buys by `adjusted_excess` (which masks
             // external withdrawals); reserve statutory 0.1425% payable for free buying power while comparing
             // recorded-fee per-date union against local_expected_total for cash_diff.
-            const Money safe_statutory = r2(mmax(payable, tw_payable->statutory));
-            const Money safe_recorded = r2(mmax(payable, tw_payable->recorded));
-            o.effective_broker_total = r2(raw_tot + receivable - payable);
+            const Money tw_bp = tw_payable->has_adjusted_broker_payable
+                                    ? mmin(payable, tw_payable->adjusted_broker_payable)
+                                    : payable;
+            const Money safe_statutory = r2(mmax(tw_bp, tw_payable->statutory));
+            const Money safe_recorded = r2(mmax(tw_bp, tw_payable->recorded));
+            o.effective_broker_total = tw_payable->has_reconcile_net
+                                           ? r2(raw_tot + tw_payable->net_for_reconcile)
+                                           : r2(raw_tot + receivable - safe_statutory);
             o.effective_payable = safe_statutory;
             const Money payable_for_avail = r2(mmax(safe_statutory - unexplained_hold, Money{}));
             const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - payable_for_avail, Money{}));
@@ -430,12 +435,17 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
             }
         }
     } else if (use_tw_union) {
-        const Money safe_statutory = r2(mmax(payable, tw_payable->statutory));
-        const Money safe_recorded = r2(mmax(payable, tw_payable->recorded));
+        const Money tw_bp = tw_payable->has_adjusted_broker_payable
+                                ? mmin(payable, tw_payable->adjusted_broker_payable)
+                                : payable;
+        const Money safe_statutory = r2(mmax(tw_bp, tw_payable->statutory));
+        const Money safe_recorded = r2(mmax(tw_bp, tw_payable->recorded));
         o.effective_payable = safe_statutory;
         const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - safe_statutory, Money{}));
         o.effective_free = mmin(local_free, avail_bound);
-        o.effective_broker_total = r2(raw_avail + confirmed_res + receivable - payable);
+        o.effective_broker_total = tw_payable->has_reconcile_net
+                                       ? r2(raw_avail + confirmed_res + tw_payable->net_for_reconcile)
+                                       : r2(raw_avail + confirmed_res + receivable - safe_statutory);
         for_mismatch = tw_payable->has_reconcile_net
                            ? r2(raw_avail + confirmed_res + tw_payable->net_for_reconcile)
                            : r2(raw_avail + confirmed_res + receivable + unposted_sell_credit - safe_recorded);

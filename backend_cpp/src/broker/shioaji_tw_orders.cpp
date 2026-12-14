@@ -181,7 +181,9 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const 
         b.settlement_payload_malformed = true;
         b.settlement_error = "券商回傳非陣列格式（" + wire_keys_summary(*settlements) + "）";
     } else {
-        const bool past = core::to_taipei(now_utc_ms).local.time.hour >= 10;  // T+0 nominal debit cutoff 10:00
+        const auto now_tp = core::to_taipei(now_utc_ms).local;
+        const std::string today_iso = core::to_iso(now_tp.date);
+        const bool past = now_tp.time.hour >= 10;  // T+0 nominal debit cutoff 10:00
         std::size_t row_idx = 0;
         for (const FeedJson& row : *settlements) {
             ++row_idx;
@@ -194,8 +196,10 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const 
                 }
                 continue;
             }
+            const std::string bs_date = norm_date(wire_str(field(row, "date")));
             const auto t = wire_int(field(row, "T"));
-            const bool is_past_t0 = t && *t == 0 && past;
+            // Treat row as T=0 when T==0 OR date equals today's Taipei date (Shioaji can leave T=1 overnight).
+            const bool is_past_t0 = past && ((t && *t == 0) || (!bs_date.empty() && bs_date == today_iso));
             if (!is_past_t0) {
                 if (amt->is_negative()) pay += -*amt;
                 else if (amt->is_positive()) recv += *amt;
@@ -203,7 +207,7 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const 
             // P1-01 + V-P1-03: always retain T=0 rows (tagged with t_day=0) and amt==0 rows in settlement_rows so
             // tw_combined_payable can verify after 10:00 whether the T=0 bank debit actually succeeded.
             BrokerSettlement bs;
-            bs.date = norm_date(wire_str(field(row, "date")));
+            bs.date = bs_date;
             bs.amount = core::round_to(*amt, 2, core::Round::HalfEven);
             bs.t_day = t;
             bs.currency = "TWD";

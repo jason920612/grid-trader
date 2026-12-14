@@ -149,6 +149,9 @@ SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfil
         const LiveBalanceBounds bnd = compute_live_balance_bounds(
             bal, local_free, local_expected, skimmed, res.all, res.unconfirmed, pf_buy, ev.gate_sell, ev.tw_p, us_unposted,
             bp_headroom, res.broker_open, pf_pay);
+        if (ev.tw_p && ev.tw_p->has_adjusted_broker_payable) {
+            ev.payable = min_money(ev.payable, ev.tw_p->adjusted_broker_payable);
+        }
         ev.effective_payable = bnd.effective_payable;
         ev.adjusted = bnd.cash_diff;
         ev.eff_total = r2(local_expected + ev.adjusted);

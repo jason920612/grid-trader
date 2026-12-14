@@ -742,11 +742,16 @@ HttpResponse manual_order(AppContext& ctx, const HttpRequest& req, const RoutePa
             throw HttpError(400, std::string(g.what()));
         }
         if (res.is_object() && res.contains("event")) {
-            // main.py enqueue_telegram_events tags the returned event dict in place
-            if (!res.contains("account_id")) res["account_id"] = std::string(core::to_string(a));
-            if (!res.contains("account_label")) res["account_label"] = ctx.label(a);
-            if (!res.value("idempotent_replay", false)) res["_notified"] = true;
-            ctx.notify_json(a, res);
+            const std::string ev = res.value("event", std::string());
+            // D11-P3-5: manual HTTP click blocked by BrokerUnhealthy returns HTTP 503 directly to the UI;
+            // let monitor's broker_health.cpp own throttled Telegram broker_unhealthy_alert pushes.
+            if (ev != "broker_unhealthy_alert" && ev != "broker_unhealthy_suppressed") {
+                // main.py enqueue_telegram_events tags the returned event dict in place
+                if (!res.contains("account_id")) res["account_id"] = std::string(core::to_string(a));
+                if (!res.contains("account_label")) res["account_label"] = ctx.label(a);
+                if (!res.value("idempotent_replay", false)) res["_notified"] = true;
+                ctx.notify_json(a, res);
+            }
         }
         ctx.refresh(a);
         if (res.is_object()) {

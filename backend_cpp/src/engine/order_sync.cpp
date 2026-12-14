@@ -65,6 +65,7 @@ std::vector<EngineEvent> sync_broker_orders(EngineContext& ctx, bool periodic, b
     } catch (const std::exception&) {
         mark_err();
         if (throw_on_sync_error) throw;
+        return evs;
     }
     const std::string cutoff = core::format_iso_utc(ctx.now_ms() - 5 * core::kMsPerDay);
     // P1-20: isolate corrupt order rows so one damaged row NEVER freezes broker sync & fill settlement for healthy orders
@@ -75,9 +76,16 @@ std::vector<EngineEvent> sync_broker_orders(EngineContext& ctx, bool periodic, b
                   {{"order_id", c.id}, {"symbol", c.label}, {"status", c.status}, {"error", c.error}});
     }
     const auto& to_sync = to_sync_safe.valid;
+    const std::string& today = ctx.session().et_date_str;
     std::vector<std::string> ids;
     for (const auto& o : to_sync) {
-        if (!o.broker_order_id.empty()) ids.push_back(o.broker_order_id);
+        const std::string& bid = o.broker_order_id;
+        if (bid.empty() || bid.rfind("MANUAL-", 0) == 0 || bid.rfind("REJ-", 0) == 0) continue;
+        if (periodic && core::is_terminal(o.status) && !o.tentative_fill_price) {
+            const std::string ord_date = o.effective_et_date.value_or(o.submitted_et_date.value_or(""));
+            if (!today.empty() && !ord_date.empty() && ord_date < today) continue;
+        }
+        ids.push_back(bid);
     }
     std::map<std::string, broker::BrokerTradeStatus> updates;
     if (!ids.empty()) {
@@ -85,7 +93,18 @@ std::vector<EngineEvent> sync_broker_orders(EngineContext& ctx, bool periodic, b
             updates = ctx.broker().sync_open_orders(ids, !periodic);
         } catch (const std::exception& e) {
             mark_err();
-            log_event(core::LogLevel::Error, "sync_open_orders_failed", {{"error", std::string(e.what())}});
+            bool broker_connected = false;
+            try {
+                broker_connected = ctx.broker().get_status().connected;
+            } catch (const std::exception&) {
+                broker_connected = false;
+            }
+            // P3-2: periodic transient glitches log Warn; when throw_on_sync_error && broker_connected, caller logs
+            // the single authoritative Error (avoids double Error log with monitor_stage_failed / startup_sync_failed).
+            const auto level = ((periodic || throw_on_sync_error) && broker_connected) ? core::LogLevel::Warn
+                                                                                       : core::LogLevel::Error;
+            log_event(level, "sync_open_orders_failed",
+                      {{"error", std::string(e.what())}, {"periodic", periodic}, {"broker_connected", broker_connected}});
             if (throw_on_sync_error) throw;
             return evs;  // no evidence either way: nothing is expired / reviewed on a failed poll
         }

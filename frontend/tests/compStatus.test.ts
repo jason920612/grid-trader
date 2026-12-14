@@ -6,7 +6,7 @@ import { compStatusLabel, intentDaysLabel, waitCodeLabel } from '../src/utils/co
 test('wait codes map to the Wave 2 continuation states', () => {
   assert.match(waitCodeLabel('gap_wait'), /等待回落補進/)
   assert.match(waitCodeLabel('disposition_buy_hold'), /處置股暫停買進/)
-  assert.match(waitCodeLabel('t1_locked'), /T\+1 隔日 08:30 出場/)
+  assert.match(waitCodeLabel('t1_locked'), /次一交易日 08:30 出場/)
   assert.match(waitCodeLabel('band_wait'), /跨日排隊/)
   assert.match(waitCodeLabel('cash_wait'), /順延/)
   assert.equal(waitCodeLabel(''), '')

@@ -336,7 +336,10 @@ struct SidecarRpc::Impl : std::enable_shared_from_this<SidecarRpc::Impl> {
             self->n_timeout.fetch_add(1);
             RpcError e;
             e.timeout = true;
-            e.message = timed_out.method + " timed out (no reply; outcome unknown for a mutation - never re-sent)";
+            e.message = timed_out.method +
+                        (is_mutation_method(timed_out.method)
+                             ? " timed out (no reply; outcome unknown for a mutation - never re-sent)"
+                             : " timed out (no reply)");
             e.method = timed_out.method;
             if (timed_out.done) timed_out.done(tl::unexpected(e));
         });
@@ -427,7 +430,9 @@ RpcResult SidecarRpc::call(const std::string& method, FeedJson params, int timeo
         std::future_status::ready) {  // P2-2: never an unbounded wait (a stuck net thread cannot hang a caller)
         RpcError e;
         e.timeout = true;
-        e.message = method + " did not complete within its deadline + grace (outcome unknown for a mutation)";
+        e.message = method +
+                    (is_mutation_method(method) ? " did not complete within its deadline + grace (outcome unknown for a mutation)"
+                                                : " did not complete within its deadline + grace");
         e.method = method;
         return tl::unexpected(e);
     }

@@ -397,6 +397,14 @@ export function AccountSwitcher({
             )}
             {acct.is_paper ? (
               <span className="text-[#00B578]">本機就緒</span>
+            ) : acct.connected && acct.broker_healthy === false ? (
+              <span
+                className="inline-flex items-center gap-1 text-amber-300"
+                title="券商連線降級（系統自動重對帳恢復中，暫停新單）"
+              >
+                <AlertTriangle className="h-3 w-3" />
+                連線確認中{acct.broker_account_id ? ` · ${acct.broker_account_id}` : ''}
+              </span>
             ) : acct.connected ? (
               <span className="inline-flex items-center gap-1 text-[#00B578]">
                 <Activity className="h-3 w-3" />

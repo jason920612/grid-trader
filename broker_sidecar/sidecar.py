@@ -776,6 +776,7 @@ class Sidecar:
         self.lanes = {}
         self.lane_state = {}
         self.lane_state_lock = threading.Lock()
+        self._lane_seq = 0
         self.broker = broker_factory(self)
         self.methods = dict(self.broker.methods())
 
@@ -997,22 +998,26 @@ class Sidecar:
 
     def _lane_worker(self, name, q):
         while True:
-            item = q.get()
-            rid, method, fn, params, enqueued_mono = item
+            raw = q.get()
+            rid, method, fn, params, enqueued_mono = raw[2] if name == "order" else raw
             queued_ms = int(max(0.0, (time.monotonic() - enqueued_mono) * 1000.0))
-            if method in MUTATION_METHODS and isinstance(params, dict):
+            if (method in MUTATION_METHODS or method == "order.sync") and isinstance(params, dict):
+                is_mut = method in MUTATION_METHODS
+                qdata = lambda extra: mutation_error_data(QUEUE_EXPIRED, extra) if is_mut else dict(
+                    extra, retryable=True, outcome_unknown=False)
                 max_q = params.get("max_queue_ms")
                 if isinstance(max_q, int) and not isinstance(max_q, bool) and max_q > 0 and queued_ms > max_q:
-                    data = mutation_error_data(QUEUE_EXPIRED, {"queued_ms": queued_ms, "max_queue_ms": max_q})
+                    data = qdata({"queued_ms": queued_ms, "max_queue_ms": max_q})
                     self._reply_error(rid, QUEUE_EXPIRED,
                                       "%s expired in sidecar queue (%dms > %dms, never sent to SDK)"
                                       % (method, queued_ms, max_q), data)
                     continue
                 req_to = params.get("timeout_ms")
+                min_rem = 1000 if method == "order.sync" else 500
                 if isinstance(req_to, int) and not isinstance(req_to, bool) and req_to > 0 and queued_ms > 0:
                     rem_to = req_to - queued_ms
-                    if rem_to < 500:
-                        data = mutation_error_data(QUEUE_EXPIRED, {"queued_ms": queued_ms, "remaining_ms": rem_to})
+                    if rem_to < min_rem:
+                        data = qdata({"queued_ms": queued_ms, "remaining_ms": rem_to})
                         self._reply_error(rid, QUEUE_EXPIRED,
                                           "%s budget exhausted in sidecar queue (%dms queued, never sent to SDK)"
                                           % (method, queued_ms), data)
@@ -1040,7 +1045,7 @@ class Sidecar:
     def _lane(self, name):
         q = self.lanes.get(name)
         if q is None:
-            q = queue.Queue()
+            q = queue.PriorityQueue() if name == "order" else queue.Queue()
             self.lanes[name] = q
             threading.Thread(target=self._lane_worker, args=(name, q), name="lane-" + name, daemon=True).start()
         return q
@@ -1115,7 +1120,13 @@ class Sidecar:
                 self._reply_error(rid, METHOD_NOT_FOUND, "unknown method '%s'" % method)
                 return
             lane, fn = entry
-            self._lane(lane).put((rid, method, fn, params, time.monotonic()))
+            item = (rid, method, fn, params, time.monotonic())
+            if lane == "order":
+                self._lane_seq += 1
+                prio = 0 if method in MUTATION_METHODS else 1
+                self._lane(lane).put((prio, self._lane_seq, item))
+            else:
+                self._lane(lane).put(item)
 
     # ---- main -----------------------------------------------------------------------------------------------
     def serve(self):

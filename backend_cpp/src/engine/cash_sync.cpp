@@ -259,7 +259,11 @@ bool confirm_large_auto_sync_probe(EngineContext& ctx, const AccountProfile& pro
 broker::BrokerAccountBalance fetch_and_recheck_balance(EngineContext& ctx, std::uint64_t& out_gen,
                                                        const char* sync_err_msg, const std::string& no_bal_msg) {
     bool sync_had_err = false;
-    (void)sync_broker_orders(ctx, false, true, &sync_had_err);
+    try {
+        (void)sync_broker_orders(ctx, false, true, &sync_had_err);
+    } catch (const std::exception&) {
+        sync_had_err = true;
+    }
     if (sync_had_err) throw EngineError(sync_err_msg);
     out_gen = ctx.balance().gen;
     const auto bal = ctx.broker().get_account_balance();

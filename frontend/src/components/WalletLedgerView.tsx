@@ -619,13 +619,17 @@ export function WalletLedgerView({
             {isLiveAccount ? (
               <button
                 type="button"
-                disabled={syncingBankBalance}
+                disabled={syncingBankBalance || Boolean(broker.degraded)}
                 onClick={() => void handleSyncBankBalance(false)}
                 className="inline-flex items-center gap-1 rounded bg-[#00B578]/20 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[#00B578] hover:bg-[#00B578]/35 disabled:opacity-50"
-                title="即時向永豐 API 讀取銀行交割戶可用現金並寫入本帳本"
+                title={
+                  broker.degraded
+                    ? '券商連線確認中（系統約 10 秒自動重對帳，期間暫停覆寫餘額）'
+                    : '即時向永豐 API 讀取銀行交割戶可用現金並寫入本帳本'
+                }
               >
                 <RefreshCw className={`h-3 w-3 ${syncingBankBalance ? 'animate-spin' : ''}`} />
-                {syncingBankBalance ? '同步中...' : '同步永豐銀行'}
+                {syncingBankBalance ? '同步中...' : broker.degraded ? '重對帳中' : '同步永豐銀行'}
               </button>
             ) : (
               <span className="font-mono-num text-[10px]">{isSimAccount ? acctLabel : '立即可下單'}</span>
@@ -639,19 +643,24 @@ export function WalletLedgerView({
           </div>
           {isLiveAccount && (
             <div className="mt-1.5 border-t border-[#1F2229] pt-1.5 text-[10px]">
+              {broker.connected && broker.degraded && (
+                <div className="mb-1 rounded bg-amber-500/12 px-2 py-1 text-amber-200">
+                  ⚠️ {broker.message || '券商連線確認中（系統約 10 秒自動重對帳恢復，期間暫停新單與餘額覆寫）'}
+                </div>
+              )}
               {brokerBankCash != null ? (
                 <span className="font-mono-num text-sky-300">
                   永豐銀行即時餘額：{hideBalance ? '••••' : fmtMoney(brokerBankCash, ccy)}
                 </span>
-              ) : broker.connected ? (
+              ) : broker.connected && !broker.degraded ? (
                 <span className="text-amber-300/90">
                   尚未取得永豐銀行餘額，點上方「同步永豐銀行」查詢
                 </span>
-              ) : (
+              ) : !broker.connected ? (
                 <span className="text-amber-300/90">
                   {broker.message || '尚未設定實盤 API 憑證或未連線'}
                 </span>
-              )}
+              ) : null}
               {isTw &&
                 reconCash?.tw_t0_debit_unconfirmed &&
                 (reconCash.tw_t0_manual_confirm_recommended || reconCash.status === 'mismatch') && (

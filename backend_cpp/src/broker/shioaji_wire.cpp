@@ -504,4 +504,184 @@ ShioajiBrokerBase::SettlementFetch ShioajiBrokerBase::fetch_settlements(FeedJson
     return out;
 }
 
+std::pair<bool, std::vector<FeedJson>> ShioajiBrokerBase::refresh_trades(std::int64_t* out_used_gen,
+                                                                         std::string* out_err) {
+    FeedJson p;
+    std::int64_t gen0 = 0;
+    std::string sid0;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (!connected_ || session_id_.empty()) {
+            if (out_err != nullptr) *out_err = label() + " 連線已中斷，無法查詢委託狀態";
+            return {false, {}};
+        }
+        gen0 = gen_.load();
+        if (out_used_gen != nullptr) *out_used_gen = gen0;
+        sid0 = session_id_;
+        trades_dirty_ = false;  // a callback during the RPC re-dirties it
+        p = session_params();
+        p["account"] = account_kind();
+        p["timeout_ms"] = 14'000;
+        p["max_queue_ms"] = 5'000;
+    }
+    auto r = rpc("order.sync", std::move(p), kRpcSyncTimeoutMs);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    // P1-18: discard responses from an older session generation so reconnect never applies stale trades or clears degraded_
+    if (gen_.load() != gen0 || session_id_ != sid0 || !connected_) {
+        if (out_err != nullptr) {
+            *out_err = connected_ ? label() + " 重新連線進行中，將重試委託同步" : label() + " 連線已中斷，無法查詢委託狀態";
+        }
+        return {false, {}};
+    }
+    if (!r) {
+        const std::string why =
+            r.error().code == -32025
+                ? "委託查詢排隊逾時，系統仍保持連線並將於下個週期自動重對帳"
+                : ((r.error().timeout || r.error().code == -32005)
+                       ? "券商委託查詢逾時，系統仍保持連線並將於下個週期自動重對帳"
+                       : r.error().message);
+        note_sync_failure(why);
+        if (out_err != nullptr) *out_err = last_error_;
+        return {false, {}};
+    }
+    const std::string want_type = account_kind() == "us" ? "H" : "S";
+    std::vector<FeedJson> ours;
+    std::map<std::string, BrokerTradeStatus> fresh;
+    for (const FeedJson& t : field(*r, "trades")) {
+        const FeedJson& acct_obj = field(field(field(t, "trade"), "order"), "account");
+        const std::string acct = wire_str(field(acct_obj, "account_id"));
+        const std::string atype = core::text::ascii_upper(wire_str(field(acct_obj, "account_type")));
+        if (!atype.empty() && atype != want_type) continue;  // D05-P2: cross S/H isolation on shared session
+        if (!broker_account_id_.empty() && !acct.empty() && acct != broker_account_id_) continue;  // other account
+        ours.push_back(t);
+        if (auto st = parse_trade(t)) {
+            if (is_terminal(st->status) && !st->price_is_tentative) active_ids_.erase(st->broker_order_id);
+            else active_ids_.insert(st->broker_order_id);
+            fresh[st->broker_order_id] = *st;
+        }
+    }
+    for (auto it = active_ids_.begin(); it != active_ids_.end();) {
+        if (fresh.count(*it) == 0) it = active_ids_.erase(it);
+        else ++it;
+    }
+    cached_updates_ = std::move(fresh);
+    last_trade_poll_mono_ = deps_.clock.now_mono_ms();
+    mark_healthy();
+    return {true, std::move(ours)};
+}
+
+void ShioajiBrokerBase::ensure_trades_fresh_or_throw(const char* action_zh) {
+    std::int64_t used_gen = 0;
+    std::string err_msg;
+    if (refresh_trades(&used_gen, &err_msg).first) return;
+    bool still_conn = false;
+    std::int64_t gen_after = 0;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        still_conn = connected_;
+        gen_after = gen_.load();
+    }
+    if (still_conn && used_gen > 0 && gen_after != used_gen) {
+        err_msg.clear();
+        if (refresh_trades(&used_gen, &err_msg).first) return;
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        still_conn = connected_;
+        gen_after = gen_.load();
+    }
+    if (!err_msg.empty()) throw std::runtime_error(err_msg);
+    if (!still_conn) throw std::runtime_error(label() + " 連線已中斷，無法" + action_zh);
+    throw std::runtime_error(label() + " 暫時無法" + action_zh + "，將於下個週期自動重對帳");
+}
+
+std::map<std::string, BrokerTradeStatus> ShioajiBrokerBase::sync_open_orders(const std::vector<std::string>& ids,
+                                                                               bool force) {
+    std::map<std::string, BrokerTradeStatus> out;
+    if (ids.empty()) return out;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        // V-P1-15: NEVER return an empty map when disconnected or sync fails — silent {} triggers false vanished-order
+        // NeedsReview and premature tentative-fill finalization when reconnect_thread_ restores connected_=true!
+        if (!connected_ || session_id_.empty()) throw std::runtime_error(label() + " 尚未連線，無法同步在途委託狀態");
+        const bool fresh_enough =
+            !force && !trades_dirty_ && deps_.clock.now_mono_ms() - last_trade_poll_mono_ < 25'000;
+        if (fresh_enough) {
+            bool all = true;
+            for (const auto& id : ids) {
+                const auto it = cached_updates_.find(id);
+                if (it == cached_updates_.end() || it->second.price_is_tentative) all = false;
+                else out[id] = it->second;
+            }
+            if (all) return out;
+            out.clear();
+        }
+    }
+    ensure_trades_fresh_or_throw("同步在途委託狀態");
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!connected_ || session_id_.empty()) throw std::runtime_error(label() + " 連線已中斷，無法同步在途委託狀態");
+    for (const auto& id : ids) {
+        if (const auto it = cached_updates_.find(id); it != cached_updates_.end()) out[id] = it->second;
+    }
+    return out;
+}
+
+std::optional<BrokerTradeStatus> ShioajiBrokerBase::get_order_status(const std::string& id) {
+    try {
+        auto m = sync_open_orders({id}, true);
+        const auto it = m.find(id);
+        return it == m.end() ? std::nullopt : std::optional<BrokerTradeStatus>(it->second);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::vector<BrokerTradeStatus> ShioajiBrokerBase::list_all_trades() {
+    ensure_trades_fresh_or_throw("取得券商委託清單");
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!connected_ || session_id_.empty()) throw std::runtime_error(label() + " 連線已中斷，無法取得券商委託清單");
+    std::vector<BrokerTradeStatus> out;
+    for (const auto& [id, st] : cached_updates_) out.push_back(st);
+    return out;
+}
+
+std::pair<bool, std::string> ShioajiBrokerBase::cancel_order(const std::string& id) {
+    {
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (!connected_ || session_id_.empty()) return {false, label() + " Shioaji 尚未連線，無法撤單"};
+    }
+    if (const auto cur = get_order_status(id)) {
+        if (cur->status == TradeStatus::Filled) return {false, "委託 " + id + " 已全部成交，無法撤單"};
+        if (cur->status == TradeStatus::Cancelled || cur->status == TradeStatus::Rejected) {
+            const std::lock_guard<std::recursive_mutex> lock(mutex_);
+            active_ids_.erase(id);
+            return {true, label() + "委託 " + id + " 已處於撤單／拒單終態"};
+        }
+    }
+    FeedJson p;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        trades_dirty_ = true;
+        p = session_params();
+        p["order_id"] = id;
+        p["account"] = account_kind();
+        p["timeout_ms"] = 22'000;     // V-P1-14: strictly < kRpcCancelTimeoutMs (25s) so C++ never times out early
+        p["max_queue_ms"] = 12'000;   // survive queued behind order.sync while leaving >= 10s for SDK cancel
+    }
+    auto r = rpc("order.cancel", std::move(p), kRpcCancelTimeoutMs);
+    if (!r) {
+        if (r.error().code == -32021) return {false, "找不到" + label() + "委託單 " + id};
+        return {false, label() + "撤單失敗：" + r.error().message};
+    }
+    const auto [resp_ok, resp_msg] = inspect_cancel_response(*r);
+    if (const auto after = get_order_status(id)) {  // second verification against a fresh broker snapshot
+        if (after->status == TradeStatus::Filled) return {false, "撤單瞬間委託 " + id + " 已成交，將改以成交入帳"};
+        if (after->status == TradeStatus::Cancelled || after->status == TradeStatus::Rejected) {
+            const std::lock_guard<std::recursive_mutex> lock(mutex_);
+            active_ids_.erase(id);
+            return {true, label() + "已確認撤銷委託單 " + id};
+        }
+    }
+    if (resp_ok == false) return {false, label() + "撤單遭拒：" + (resp_msg.empty() ? std::string("券商回報撤單失敗") : resp_msg)};
+    return {true, "已向" + label() + "送出撤單請求 " + id + "（等待交易所確認撤銷）"};
+}
+
 }  // namespace gt::broker

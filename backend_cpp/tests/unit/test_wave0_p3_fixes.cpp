@@ -4,10 +4,12 @@
 #include "broker/shioaji_us.hpp"
 #include "broker/sidecar_supervisor.hpp"
 #include "core/crypto.hpp"
+#include "core/log.hpp"
 #include "engine/cash_gate.hpp"
 #include "engine/cash_sync.hpp"
 #include "engine/etf/etf_bot_plan.hpp"
 #include "engine/etf/etf_bot_queue.hpp"
+#include "engine/order_sync.hpp"
 #include "engine/order_updates.hpp"
 #include "market/calendar_twse.hpp"
 #include "market/feeds/market_data_provider.hpp"
@@ -422,5 +424,191 @@ TEST_SUITE("wave0.p3_fixes") {
         // Cross-account POST /api/kill-switch on healthy paper MUST also succeed (HTTP 200)!
         const auto ks = m2test::request(rig.port, "POST", "/api/kill-switch", pin_hdrs, R"({"enabled":true})");
         CHECK(ks.status == 200);
+    }
+
+    TEST_CASE("order.sync timeout: surfaces real error without fake gen-change claim, auto-recovers softly, and avoids false ERROR alert on transient periodic poll") {
+        // 1) ShioajiTWBroker over fake sidecar: transient sdk_timeout keeps connected_=true, reports actual cause, soft-probes back to healthy
+        {
+            SidecarEnv e(5'000);
+            broker::ShioajiTWBroker tw(e.tw_deps(), e.creds);
+            REQUIRE(tw.connect().connected);
+            const std::string sid = tw.session_id();
+            const std::int64_t gen0 = tw.session_generation();
+            e.configure(obj({{"order_sync_failures", broker::FeedJson::array({"sdk_timeout", "sdk_timeout"})}}));
+
+            std::string msg1;
+            try {
+                (void)tw.sync_open_orders({"BRK-TW-1"}, true);
+            } catch (const std::exception& ex) {
+                msg1 = ex.what();
+            }
+            CHECK(msg1.find("券商委託查詢逾時") != std::string::npos);
+            CHECK(msg1.find("自動重對帳") != std::string::npos);
+            CHECK(msg1.find("Timeout Topic") == std::string::npos);
+            CHECK(msg1.find("連線世代已變更") == std::string::npos);
+            CHECK(tw.get_status().connected);
+            CHECK(tw.get_status().degraded);
+            CHECK(tw.session_generation() == gen0);
+
+            std::string msg2;
+            try {
+                (void)tw.list_all_trades();
+            } catch (const std::exception& ex) {
+                msg2 = ex.what();
+            }
+            CHECK(msg2.find("券商委託查詢逾時") != std::string::npos);
+            CHECK(msg2.find("Timeout Topic") == std::string::npos);
+            CHECK(msg2.find("世代變更") == std::string::npos);
+            CHECK(tw.ensure_connected());
+            CHECK(tw.is_healthy());
+            CHECK_FALSE(tw.get_status().degraded);
+            CHECK(e.state()["logins"][sid] == 1);
+
+            // Strike 3 in a row still escalates cleanly to disconnected.
+            e.configure(obj({{"order_sync_failures", broker::FeedJson::array({"sdk_timeout", "sdk_timeout", "sdk_timeout"})}}));
+            for (int i = 0; i < 3; ++i) CHECK_THROWS_AS((void)tw.list_all_trades(), std::runtime_error);
+            CHECK_FALSE(tw.get_status().connected);
+        }
+
+        // 2) sync_broker_orders log level: periodic + connected -> warn; forced/reconcile OR disconnected -> error
+        {
+            auto sink = std::make_shared<core::MemoryLogSink>();
+            engine::set_engine_logger(std::make_shared<core::Logger>(sink, core::LogLevel::Debug));
+            struct Reset { ~Reset() { engine::set_engine_logger(nullptr); } } reset;
+
+            m4a::Env e(core::BrokerType::ShioajiTwLive, tpe("2026-12-14", 13, 40), false);
+            storage::OrderRecord ord;
+            ord.id = "ord-sync-warn-1";
+            ord.broker_order_id = "BRK-SYNC-1";
+            ord.broker_type = core::BrokerType::ShioajiTwLive;
+            ord.leg_type = storage::LegType::Spot;
+            ord.symbol = "0050";
+            ord.action = core::Action::Buy;
+            ord.order_type = storage::OrderKind::Lmt;
+            ord.tif = storage::TifType::Rod;
+            ord.quantity = Shares::of(100);
+            ord.limit_price = px("60");
+            ord.status = core::OrderStatus::Expired;
+            ord.created_at = e.ctx->now_iso();
+            ord.updated_at = ord.created_at;
+            e.ledger->save_order(ord);
+            e.mock->healthy = true;
+            e.mock->sync_throws = true;
+
+            bool had_err = false;
+            (void)engine::sync_broker_orders(*e.ctx, true, false, &had_err);
+            CHECK(had_err);
+            // Non-periodic (!periodic) forced sync MUST still log error even if healthy=true (D02-P3-2).
+            (void)engine::sync_broker_orders(*e.ctx, false, false, &had_err);
+            CHECK_THROWS_AS((void)engine::sync_broker_orders(*e.ctx, false, true, &had_err), std::runtime_error);
+            e.mock->healthy = false;
+            (void)engine::sync_broker_orders(*e.ctx, true, false, &had_err);
+
+            const auto lines = sink->lines();
+            REQUIRE(lines.size() >= 4U);
+            CHECK(lines[0].find("\"level\":\"warn\"") != std::string::npos);
+            CHECK(lines[0].find("\"event\":\"sync_open_orders_failed\"") != std::string::npos);
+            CHECK(lines[1].find("\"level\":\"error\"") != std::string::npos);
+            CHECK(lines[2].find("\"level\":\"warn\"") != std::string::npos);  // caller logs single Error on throw
+            CHECK(lines[3].find("\"level\":\"error\"") != std::string::npos);
+        }
+
+        // 3) D12-P2-1 / D02-P2-1 / D11-P2-1 / D05-P2-3 regressions
+        {
+            m4a::Env e(core::BrokerType::ShioajiTwLive, tpe("2026-12-14", 13, 40), false);
+            e.mock->balance = tw_bal(money("50000"), {});
+            auto make_term = [&](std::string id, std::string bid, std::string date, core::OrderStatus st) {
+                storage::OrderRecord r;
+                r.id = std::move(id); r.broker_order_id = std::move(bid);
+                r.broker_type = core::BrokerType::ShioajiTwLive; r.leg_type = storage::LegType::Spot;
+                r.symbol = "0050"; r.action = core::Action::Buy; r.order_type = storage::OrderKind::Lmt;
+                r.tif = storage::TifType::Rod; r.quantity = Shares::of(10); r.limit_price = px("60");
+                r.status = st; r.effective_et_date = date; r.created_at = "2026-12-11T02:00:00Z";
+                return r;
+            };
+            // Synthetic REJ-/MANUAL- IDs and prior-day expired IDs MUST NOT hit order.sync on periodic=true!
+            e.ledger->save_order(make_term("ord-syn-rej", "REJ-1", "2026-12-14", core::OrderStatus::Rejected));
+            e.ledger->save_order(make_term("ord-syn-man", "MANUAL-1", "2026-12-14", core::OrderStatus::Cancelled));
+            e.ledger->save_order(make_term("ord-old-exp", "BRK-OLD-1", "2026-12-11", core::OrderStatus::Expired));
+            e.mock->healthy = true;
+            e.mock->sync_throws = true;
+            bool had_err = false;
+            (void)engine::sync_broker_orders(*e.ctx, true, false, &had_err);
+            CHECK_FALSE(had_err);  // skipped synthetic + prior-day expired on periodic!
+            // Forced / manual / due_reconcile (!periodic) MUST still sync the prior-day expired order & throw EngineError in cash_sync!
+            CHECK_THROWS_AS((void)engine::sync_broker_balance_to_pools(*e.ctx), engine::EngineError);
+
+            // Unknown reconciliation failure on !throw_on_sync_error exits early without calling sync_open_orders!
+            e.mock->healthy = true;
+            e.mock->sync_throws = false;
+            e.mock->list_trades_throws = true;
+            auto unk = make_term("ord-unk-1", "", "2026-12-14", core::OrderStatus::Unknown);
+            e.ledger->save_order(unk);
+            e.ledger->save_order(make_term("ord-open-1", "BRK-OPEN-1", "2026-12-14", core::OrderStatus::Submitted));
+            const auto syncs_before = e.mock->sync_calls;
+            had_err = false;
+            (void)engine::sync_broker_orders(*e.ctx, true, false, &had_err);
+            CHECK(had_err);
+            CHECK(e.mock->sync_calls == syncs_before);
+        }
+
+        // 4) D05-P2-2 / D05-P2-3: check_session_health skips 0ms double-strike; order.sync enforces max_queue_ms
+        {
+            core::ManualClock clock(tpe("2026-12-14", 13, 40), 1'000'000);
+            m3test::MockHttp http;
+            market::TwseCalendarRegistry cal;
+            market::QuoteBoard board;
+            broker::SessionPool pool;
+            feeds::MarketDataProvider md_tw{feeds::MdpOptions{core::Market::TW, 60'000, true, false}, http, clock, cal};
+            auto sup = std::make_shared<broker::SidecarSupervisor>(m3test::sim_supervisor(5'000), clock);
+            REQUIRE(sup->start().has_value());
+            broker::ShioajiCredentials creds{"key-p3-clk", "sec-p3-clk", "", "", "", true};
+            broker::ShioajiTWBroker tw({sup, md_tw, board, clock, cal, pool}, creds, {});
+            REQUIRE(tw.connect().connected);
+            const std::string sid = tw.session_id();
+            clock.advance_ms(400'000);  // past kHealthProbeMs (300s)
+            REQUIRE(sup->call("fake.configure", obj({{"order_sync_failures", broker::FeedJson::array({"sdk_timeout", "sdk_timeout"})}})).has_value());
+            CHECK_FALSE(tw.check_session_health());          // consumes 1st sdk_timeout
+            CHECK_FALSE(tw.ensure_connected_nonblocking());  // skips 0ms double-strike; stays connected!
+            CHECK(tw.get_status().connected);
+            REQUIRE(sup->call("fake.configure", obj({{"order_sync_failures", broker::FeedJson::array({})}})).has_value());
+            CHECK(tw.ensure_connected_nonblocking());        // next cycle probes softly & recovers!
+            CHECK(tw.is_healthy());
+
+            // order.sync respects max_queue_ms when queued behind slow order-lane work
+            REQUIRE(sup->call("fake.configure", obj({{"order_sync_delay_ms", 250}})).has_value());
+            auto slow = std::async(std::launch::async, [&] {
+                return sup->call("order.sync", obj({{"session_id", sid}, {"account", "stock"}}), 5'000);
+            });
+            std::this_thread::sleep_for(40ms);
+            auto qexp = sup->call("order.sync", obj({{"session_id", sid}, {"account", "stock"}, {"max_queue_ms", 20}}), 5'000);
+            REQUIRE(slow.get().has_value());
+            REQUIRE_FALSE(qexp.has_value());
+            CHECK(qexp.error().code == -32025);
+            CHECK_FALSE(qexp.error().outcome_unknown());
+
+            // P3-3: queued mutation (order.place) jumps ahead of queued order.sync behind a running call
+            REQUIRE(sup->call("fake.configure", obj({{"order_sync_delay_ms", 180}})).has_value());
+            auto hold = std::async(std::launch::async, [&] {
+                return sup->call("order.sync", obj({{"session_id", sid}, {"account", "stock"}}), 5'000);
+            });
+            std::this_thread::sleep_for(40ms);
+            auto queued_sync = std::async(std::launch::async, [&] {
+                return sup->call("order.sync", obj({{"session_id", sid}, {"account", "stock"}}), 5'000);
+            });
+            std::this_thread::sleep_for(20ms);
+            auto urgent_place = std::async(std::launch::async, [&] {
+                return sup->call(
+                    "order.place",
+                    obj({{"session_id", sid}, {"account", "stock"}, {"code", "2330"}, {"action", "Buy"},
+                         {"price_type", "LMT"}, {"time_in_force", "ROD"}, {"order_lot", "Odd"}, {"order_cond", "Cash"},
+                         {"price", "1000"}, {"quantity", 1}, {"timeout_ms", 8000}, {"max_queue_ms", 250}}),
+                    5'000);
+            });
+            CHECK(hold.get().has_value());
+            CHECK(urgent_place.get().has_value());  // would have expired (>360ms) if stuck behind queued_sync!
+            CHECK(queued_sync.get().has_value());
+            sup->stop();
+        }
     }
 }

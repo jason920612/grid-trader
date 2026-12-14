@@ -432,12 +432,18 @@ export function SettingsModal({
               </h3>
               <span
                 className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                  broker.connected
+                  broker.connected && broker.degraded
+                    ? 'bg-amber-500/15 text-amber-300'
+                    : broker.connected
                     ? 'bg-emerald-500/15 text-emerald-300'
                     : 'bg-rose-500/15 text-rose-300'
                 }`}
               >
-                {broker.connected ? `已連線 · ${broker.account_id}` : '未連線'}
+                {broker.connected && broker.degraded
+                  ? `⚠️ 連線降級（自動重對帳中）· ${broker.account_id}`
+                  : broker.connected
+                  ? `已連線 · ${broker.account_id}`
+                  : '未連線'}
               </span>
             </div>
 

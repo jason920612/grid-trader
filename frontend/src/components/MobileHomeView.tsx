@@ -630,7 +630,15 @@ export function MobileHomeView({
 
         {isLiveAccount && (
           <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
-            {dashboard.broker.connected ? (
+            {dashboard.broker.connected && dashboard.broker.degraded ? (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/45 bg-amber-500/12 px-3 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20"
+              >
+                ⚠️ 券商連線確認中（自動重對帳中，暫停新單）
+              </button>
+            ) : dashboard.broker.connected ? (
               <button
                 type="button"
                 disabled={syncingBank}

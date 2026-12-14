@@ -171,6 +171,7 @@ class FakeBroker:
                        "balance_status": "Fetched", "positions_share_bug": False, "disposition": {},
                        "foreign_trade": False, "settlements_none": False, "us_snapshot_ts_ns": 0,
                        "settlements_failures": [], "settlements_calls": 0, "balance_delay_ms": 0,
+                       "order_sync_failures": [],
                        "us_account_absent": False, "fractional_us_trade": False, "order_sync_delay_ms": 0}
         self.place_calls = 0  # every order.place that reached the fake (proves "never re-sent")
         self.login_seq = 0
@@ -565,6 +566,14 @@ class FakeBroker:
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
         with self.lock:
+            failures = self.config.get("order_sync_failures") or []
+            mode = failures.pop(0) if failures else None
+        if mode == "sdk_timeout":
+            raise sidecar.sdk_error(
+                ShioajiTimeoutError("Timeout Topic: api/v1/order/update_status, Corr: c405, Timeout: 15000ms"), False)
+        if mode is not None:
+            raise RpcError(sidecar.SDK_ERROR, mode, {"retryable": True, "outcome_unknown": False})
+        with self.lock:
             trades = [dict(t) for t in sess["orders"].values()]
             if self.config["fractional_us_trade"]:
                 trades.append({"order_id": "frac-us-1", "seqno": "888881", "ordno": "F001", "status": "Filled",
@@ -712,6 +721,11 @@ class FakeBroker:
                 if not isinstance(sf, list) or not all(isinstance(x, str) for x in sf):
                     raise RpcError(INVALID_PARAMS, "settlements_failures must be a list of strings")
                 self.config["settlements_failures"] = list(sf)
+            osf = params.get("order_sync_failures")
+            if osf is not None:
+                if not isinstance(osf, list) or not all(isinstance(x, str) for x in osf):
+                    raise RpcError(INVALID_PARAMS, "order_sync_failures must be a list of strings")
+                self.config["order_sync_failures"] = list(osf)
             if p_bool(params, "reset_settlements_calls", False):
                 self.config["settlements_calls"] = 0
             bd = p_int(params, "balance_delay_ms", required=False, minimum=0, maximum=10000)

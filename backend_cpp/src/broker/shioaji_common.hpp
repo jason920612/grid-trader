@@ -175,7 +175,9 @@ protected:
     static constexpr int kBalanceRpcTimeoutMs = 7'000;
     SettlementFetch fetch_settlements(FeedJson base_params, int remaining_budget_ms = kBalanceTotalBudgetMs);
     FeedJson session_params() const;
-    std::pair<bool, std::vector<FeedJson>> refresh_trades();
+    std::pair<bool, std::vector<FeedJson>> refresh_trades(std::int64_t* out_used_gen = nullptr,
+                                                          std::string* out_err = nullptr);
+    void ensure_trades_fresh_or_throw(const char* action_zh);
     void mark_healthy();
     void mark_query_ok();  // P1-18: updates last_ok_mono_ only; never washes away order.sync degraded_ or sync_errors_
     void note_sync_failure(const std::string& what);
@@ -232,9 +234,10 @@ protected:
     bool force_next_open_{false};   // the next connect() re-logs in (force:true [+ expect_login_id])
     bool manual_relogin_{false};    // explicit user/reload relogin omits stale expect_login_id CAS
     bool resync_pending_{false};    // a restart re-open was deferred by the back-off: full sync on reconnect
+    bool skip_next_nonblocking_soft_probe_{false};
 
 private:
-    bool try_soft_probe_reconnect();
+    bool try_soft_probe_reconnect(bool nonblocking);
     bool ensure_connected_impl(bool nonblocking);
     void prepare_reopen_locked();
     void launch_reconnect_worker();

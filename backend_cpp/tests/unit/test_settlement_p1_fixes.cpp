@@ -341,7 +341,7 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         tw.clock.set_utc_ms(tpe("2026-12-15", 10, 5));
         auto bal_d2 = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 46602}}, rows_d2, tw.ctx->now_ms());
         REQUIRE(bal_d2.has_value());
-        CHECK(bal_d2->pending_payable == money("25964.00"));  // T:-1 passed parse_tw_balance, T:0 skipped!
+        CHECK(bal_d2->pending_payable == Money{});  // CRO-P1-01: expired past-dated T:-1 (2026/12/14 < 2026-12-15) excluded in parse_tw_balance!
         tw.mock->balance = *bal_d2;
         engine::invalidate_live_balance_cache(*tw.ctx);
         const auto rep_d2 = engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
@@ -352,8 +352,8 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         CHECK(engine::evaluate_buy_cash_gate(*tw.ctx, money("30000")).allowed);
     }
 
-    // Part B: Negative safety test — an UNCONFIRMED past-dated settlement row (never debited/confirmed) fails CLOSED!
-    // Also checks CRO-P3-01: effective_broker_total in CashMismatch message deducts unconfirmed T=0 payable!
+    // Part B: CRO-P1-01 + CRO-P3-01 — expired past-dated T=0 row (< today) is isolated (no double-deduction),
+    // while same-day un-debited T=0 (2026/12/15 10:05) STILL fails CLOSED with exact effective_broker_total!
     {
         m4a::Env tw_fail(BrokerType::ShioajiTwLive, tpe("2026-12-15", 0, 10), false);
         tw_fail.settings.strict_live_balance_check = true;
@@ -365,10 +365,10 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
             broker::FeedJson::array({broker::FeedJson{{"date", "2026/12/14"}, {"amount", -25964}, {"T", 0}}}),
             tw_fail.ctx->now_ms());
         REQUIRE(bal.has_value());
+        CHECK(bal->pending_payable == Money{});
         tw_fail.mock->balance = *bal;
         const auto gate = engine::evaluate_buy_cash_gate(*tw_fail.ctx, money("10000"));
-        CHECK_FALSE(gate.allowed);
-        CHECK(gate.block_code == engine::BlockCode::CashMismatch);
+        CHECK(gate.allowed);  // Expired 2026-12-14 row on 2026-12-15 is isolated!
 
         // CRO-P3-01 check: after 10:00 CST with un-debited T=0 (`25,964` skipped by parse_tw_balance -> pending_payable=0),
         // local_expected = 35,730 while bank = 56,596 (un-debited `-25,964` -> net = 30,632, cash_diff = -5,098).
@@ -464,7 +464,8 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         CHECK(ok_pf["ok"].get<bool>());
         CHECK(tw_s.ctx->pools().broker_cash_usd == money("86596.00"));
 
-        // 5) US prefunded live account with resting Submitted order MUST still block sync!
+        // 5) CRO-P1-05: US prefunded live resting Submitted BUY blocks when payable > 0 or unverified,
+        //    and SUCCEEDS when total_cash + settlement_verified + payable==0 + recent_buy_fills==0!
         m4a::Env us_s(BrokerType::ShioajiLive, ny("2026-12-14", 10, 0), false);
         us_s.mock->live_balance_check = true;
         us_s.ctx->set_recovery_complete(true);
@@ -475,13 +476,21 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         us_bal.buy_settlements_prefunded = true;
         us_bal.total_cash = money("22000.00");
         us_bal.available_cash = money("17000.00");
+        us_bal.pending_payable = money("1000.00");
         us_s.mock->balance = us_bal;
         auto uso = mk_ord("ord-us-rest", "b-us", core::OrderStatus::Submitted);
         uso.broker_type = BrokerType::ShioajiLive;
         uso.symbol = "AAPL";
         us_s.ctx->db().save_order(uso);
+        // With pending_payable > 0, resting US BUY MUST block sync (bp earmark spread affects implied_unapplied).
         CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*us_s.ctx, us_bal, std::nullopt, true, true),
                         engine::EngineError);
+        // With payable == 0 and no unsettled buy fills, resting US BUY is safe (settled_total = total_cash + recv).
+        us_bal.pending_payable = Money{};
+        us_s.mock->balance = us_bal;
+        const auto us_ok = engine::apply_verified_balance_sync(*us_s.ctx, us_bal, std::nullopt, true, true);
+        CHECK(us_ok["ok"].get<bool>());
+        CHECK(us_s.ctx->pools().broker_cash_usd == money("22000.00"));
     }
 }
 
@@ -608,7 +617,7 @@ TEST_CASE("CRO-P1-01..06: TW T=0 SELL credit watch, monthly-rebate netting, T-1 
         // Verify post-10:00 wording does NOT claim "上午 10:00 前自動確認"
         tw.clock.set_utc_ms(tpe("2026-12-14", 10, 30));
         const std::string msg_post10 = engine::tw_t0_unconfirmed_message(*tw.ctx, false);
-        CHECK(msg_post10.find("已逾 10:00") != std::string::npos);
+        CHECK(msg_post10.find("確認今日交割已完成並同步") != std::string::npos);
         CHECK(msg_post10.find("上午 10:00 前自動確認") == std::string::npos);
     }
 
@@ -681,7 +690,7 @@ TEST_CASE("CRO-P1-01..06: TW T=0 SELL credit watch, monthly-rebate netting, T-1 
         intent.user_action = true;
         const auto sub = tw.gw->submit(intent);
         REQUIRE(sub.kind == engine::SubmitKind::Submitted);
-        REQUIRE_FALSE(tw.ctx->balance().post_snap.empty());  // Real post_snap written by OrderGateway!
+        CHECK(tw.ctx->balance().post_snap.empty());  // CRO-P2-01: TW T+2 never writes US prefunded post_snap earmarks!
 
         tw.mock->set_status("b-gw-1", broker::TradeStatus::Submitted, 36, 0, std::nullopt, "0050", core::Action::Buy);
         tw.mock->all_trades = {tw.mock->statuses["b-gw-1"]};

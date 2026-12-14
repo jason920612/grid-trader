@@ -667,9 +667,10 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
         open_price = ref.is_positive() ? ref : (quote->prev_close.is_positive() ? quote->prev_close : quote->price);
         if (!open_price.is_positive() || quote->is_halted) return;
     } else {
-        // V-P1-13 + P1-02: sell comps may use quote_exit_tradable on TW limit-down; live US requires us_trigger_grade.
-        const bool tradable = (item.action == core::Action::Sell ? quote_exit_tradable(ctx, *quote, x.sess) : quote_tradable(ctx, *quote, true)) &&
-                              us_trigger_grade(ctx, *quote, x.sess);
+        // V-P1-13 + P1-02 + CRO-P1-03: sell comps allow quote_exit_tradable + us_exit_trigger_grade on thin/limit-down symbols.
+        const bool tradable = item.action == core::Action::Sell
+                                  ? (quote_exit_tradable(ctx, *quote, x.sess) && us_exit_trigger_grade(ctx, *quote, x.sess))
+                                  : (quote_tradable(ctx, *quote, true) && us_trigger_grade(ctx, *quote, x.sess));
         if (!tradable) return;
         open_price = quote->price;
     }

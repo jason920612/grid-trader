@@ -50,6 +50,9 @@ struct Ctx {
 
     Px ref(const std::string& sym) const {
         const feeds::Quote& q = quotes.at(sym);
+        if (ctx.profile().tw() && session.is_preopen_auction && !will_queue) {
+            if (const auto pre = tw_preopen_lmt_reference(ctx, sym, q, session)) return r2(*pre);
+        }
         if (will_queue && !session.is_rth && !q.is_override && q.extended_price && q.extended_price->is_positive()) return r2(*q.extended_price);
         return r2(q.price);
     }
@@ -58,7 +61,13 @@ struct Ctx {
         if (q.is_halted) return false;
         if (paper) return ref(sym).is_positive();
         if (will_queue && !session.is_rth) return quote_usable_for_offhours(ctx, q) && ref(sym).is_positive();
+        // CRO-P1-02: TW 08:30-09:00 pre-open auction accepts LMT+ROD using today's fresh contract reference price.
+        if (ctx.profile().tw() && session.is_preopen_auction && !will_queue) {
+            return tw_preopen_lmt_reference(ctx, sym, q, session).has_value();
+        }
         const bool live_rth = session.is_rth && !will_queue;
+        // CRO-P1-03: thin US RTH symbols with verified broker quote_liveness remain tradable up to 15 min between prints.
+        if (live_rth && ctx.market() == core::Market::US && us_thin_rth_tradable(ctx, q, session)) return true;
         return quote_tradable(ctx, q, live_rth) && (!live_rth || us_trigger_grade(ctx, q, session));
     }
     Px buy_limit(const std::string& sym) const {

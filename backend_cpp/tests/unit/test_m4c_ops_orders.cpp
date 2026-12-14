@@ -131,26 +131,37 @@ TEST_SUITE("m4c.ops_orders") {
         CHECK(e.events.empty());  // read only
     }
 
-    TEST_CASE("preview_bot broker account: a non-live 52W high is refused unless a reference high is given") {
+    TEST_CASE("preview_bot broker account: DeepDip ignores non-live 52W high; SwingHigh requires live 52W or reference_high") {
         Env e(core::BrokerType::ShioajiSim, ny("2026-12-07", 11), false);
         set_quote(e, "SMH", "100");
         e.mock->full_quotes["SMH"].high_52w_is_live = false;
+        // CRO-P1-04: DeepDip anchors to current_price and must NOT be blocked by a missing 52W high (never uses static fallback 200).
+        const auto dd = engine::preview_bot(*e.ctx, bot_req("SMH", "10000"));
+        CHECK(jp(dd["current_price"]) == px("100"));
+        CHECK(jp(dd["reference_high"]) == px("100"));
+        CHECK(jp(dd["tranches"][0]["trigger_price"]) == px("100"));
+        // SwingHigh DOES require a real 52W high unless the user supplies reference_high explicitly, with plain Chinese guidance.
+        auto sw = bot_req("SMH", "10000");
+        sw.anchor_mode = storage::AnchorMode::SwingHigh;
         try {
-            (void)engine::preview_bot(*e.ctx, bot_req("SMH", "10000"));
+            (void)engine::preview_bot(*e.ctx, sw);
             FAIL("expected EngineError");
         } catch (const engine::EngineError& ex) {
             const std::string m = ex.what();
-            CHECK(m == "無法取得 SMH 真實 52 週高點（source=shioaji_us, high_52w_is_live=False），券商模擬盤試算禁止使用靜態備援高點");
+            CHECK(m.find("52 週高點") != std::string::npos);
+            CHECK(m.find("high_52w_is_live") == std::string::npos);
+            CHECK(m.find("source=") == std::string::npos);
         }
-        auto r = bot_req("SMH", "10000");
-        r.reference_high = px("150");
-        r.current_price = px("95");
-        const auto j = engine::preview_bot(*e.ctx, r);
+        sw.reference_high = px("150");
+        sw.current_price = px("95");
+        const auto j = engine::preview_bot(*e.ctx, sw);
         CHECK(jp(j["current_price"]) == px("95"));
         CHECK(jp(j["reference_high"]) == px("150"));
-        CHECK(jp(j["tranches"][0]["trigger_price"]) == px("95"));
+        CHECK(jp(j["tranches"][0]["trigger_price"]) == px("150"));
         e.mock->full_quotes["SMH"].high_52w_is_live = true;
-        CHECK(jp(engine::preview_bot(*e.ctx, bot_req("SMH", "10000"))["reference_high"]) == px("200"));
+        auto sw_live = bot_req("SMH", "10000");
+        sw_live.anchor_mode = storage::AnchorMode::SwingHigh;
+        CHECK(jp(engine::preview_bot(*e.ctx, sw_live)["reference_high"]) == px("200"));
     }
 
     TEST_CASE("preview_bot TW paper: tick-ladder triggers, TW fee rate, TW wording") {

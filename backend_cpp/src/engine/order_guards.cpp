@@ -244,6 +244,22 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
         } catch (const std::exception&) {
         }
         Px indep_ref = bbo_mid;
+        // CRO-P1-03: decouple US channel liveness from per-symbol last-trade timestamp (thin US stocks > 60s between
+        // prints remain tradable up to 15 min when broker quote_liveness or fresh L1 BBO confirms channel health).
+        bool us_thin_live = false;
+        if (us_shioaji && session.is_rth && !non_market_quote && source_ok && q.rth_session_ready &&
+            q.ts_utc_ms > 0 && now_utc - q.ts_utc_ms <= 900'000 && q.ts_utc_ms - now_utc <= 60'000) {
+            if (bbo_mid.is_positive()) {
+                us_thin_live = true;
+            } else {
+                try {
+                    const auto live = ctx.broker().quote_liveness(req.symbol);
+                    us_thin_live = live && live->stream_alive && live->symbol_session_today;
+                } catch (const std::exception&) {
+                }
+            }
+        }
+        const bool q_fresh = (!q.is_stale && ts_fresh) || us_thin_live;
         if (!indep_ref.is_positive() && prof.tw()) {
             try {
                 if (const auto rp = ctx.broker().get_reference_price(req.symbol); rp && rp->is_positive()) indep_ref = *rp;
@@ -297,7 +313,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
         };
         if (lmt) {
             Px collar_ref;
-            if (!non_market_quote && q.price.is_positive() && !q.is_stale && source_ok && ts_fresh) {
+            if (!non_market_quote && q.price.is_positive() && source_ok && q_fresh) {
                 collar_ref = q.price;
             } else if (!non_market_quote && q.prev_close.is_positive()) {
                 collar_ref = q.prev_close;
@@ -323,7 +339,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
                        req.symbol + " 即時報價無法取得或無有效市場基準（合成／過期／缺參考價），無法驗證防胖手指上限，委託未送出（Fail-Closed）");
             }
         } else {
-            if (non_market_quote || q.is_stale || !source_ok || !ts_fresh || !q.price.is_positive()) {
+            if (non_market_quote || !source_ok || !q_fresh || !q.price.is_positive()) {
                 refuse(BlockCode::BrokerUnhealthy,
                        req.symbol + " 缺乏有效即時市場報價（過期、備援或合成報價），市價單已攔截（未送出，Fail-Closed）");
             }

@@ -133,27 +133,33 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
     } catch (const std::exception&) {
         quote = feeds::Quote{};
     }
-    // P1-04: intraday live/sim orders MUST NOT bypass freshness or fat-finger collar with stale quotes.
-    const bool quote_fresh_ok = will_queue ? (!quote.is_stale || !sess.is_rth) : !quote.is_stale;
-    const bool quote_ok = quote.price.is_positive() && !quote.is_halted &&
-                          (prof.paper || (feeds::is_tradable_source(quote.source) && quote_fresh_ok));
+    // P1-04 + CRO-P1-02 + CRO-P1-03: intraday live/sim orders enforce freshness, while TW 08:30-09:00 pre-open LMT+ROD
+    // uses today's fresh contract reference price (like comp_exec) and thin US RTH stocks allow verified live quotes <= 15m.
+    const auto preopen_ref = (preopen_spot && req.order_type == OrderKind::Lmt && !will_queue)
+                                 ? tw_preopen_lmt_reference(ctx, sym, quote, sess)
+                                 : std::nullopt;
+    const bool us_thin_ok = !prof.tw() && !will_queue && sess.is_rth && us_thin_rth_tradable(ctx, quote, sess);
+    const bool quote_fresh_ok =
+        will_queue ? (!quote.is_stale || !sess.is_rth) : (!quote.is_stale || preopen_ref.has_value() || us_thin_ok);
+    const bool quote_ok = preopen_ref.has_value() ||
+                          (quote.price.is_positive() && !quote.is_halted &&
+                           (prof.paper || (feeds::is_tradable_source(quote.source) && quote_fresh_ok)));
     if (!quote_ok && (req.order_type == OrderKind::Mkt || !prof.paper)) {
         throw EngineError(will_queue ? "無法取得有效真實報價或標的暫停交易，" + std::string(prof.strict_acct_zh()) + "禁止預約下單"
                                      : "即時報價暫時無法取得、尚未開盤成交或標的暫停交易，" + std::string(prof.strict_acct_zh()) + "禁止送單");
     }
-    if (prof.tw() && req.order_type == OrderKind::Mkt && !will_queue &&
-        (!whole || sess.is_closing_auction || sess.is_preopen_auction)) {
-        throw EngineError("台股零股或集合競價期間的市價委託不會無保護送出，請改用限價 ROD（未送出）");
-    }
     const bool offhours_spot_queue = will_queue && !sess.is_rth;
-    const Px collar_ref = (offhours_spot_queue && !quote.is_override && quote.extended_price && quote.extended_price->is_positive())
-                              ? *quote.extended_price
-                              : quote.price;
+    const Px collar_ref =
+        preopen_ref.has_value()
+            ? *preopen_ref
+            : ((offhours_spot_queue && !quote.is_override && quote.extended_price && quote.extended_price->is_positive())
+                   ? *quote.extended_price
+                   : quote.price);
     Px unit;
     if (req.order_type == OrderKind::Lmt) {
         const Px raw = *req.limit_price;
         const bool real_offhours_quote = offhours_spot_queue && feeds::is_tradable_source(quote.source) && !quote.is_override && !quote.is_halted;
-        if (collar_ref.is_positive() && (!quote.is_stale || real_offhours_quote)) {
+        if (collar_ref.is_positive() && (!quote.is_stale || real_offhours_quote || preopen_ref.has_value() || us_thin_ok)) {
             const Px diff = raw > collar_ref ? raw - collar_ref : collar_ref - raw;
             if (core::checked_mul(diff.raw(), 4) > collar_ref.raw()) {  // |raw - ref| / ref > 25 %
                 const std::int64_t tenths = core::mul_div_or_throw(diff.raw(), 1000, collar_ref.raw(), core::Round::HalfEven);
@@ -273,13 +279,33 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
         ctx.emit(make_event("compensation_queued", result["compensation"]));
         return result;
     }
+    // CRO-P2-04: honor frontend/preview contract by converting TW odd/mixed-lot & closing-auction MKT orders into
+    // protective marketable LMT+ROD (aligned with BestOpen + tw_odd_lot_adjusted_limit) instead of blanket-rejecting.
+    const bool tw_protective_mkt =
+        prof.tw() && req.order_type == OrderKind::Mkt && (!whole || sess.is_closing_auction);
+    OrderKind submit_kind = req.order_type;
+    TifType submit_tif = tif;
+    Px submit_limit = req.order_type == OrderKind::Lmt ? unit : Px{};
+    if (tw_protective_mkt) {
+        const Px prot_lmt = best_open_marketable_price(ctx, sym, req.action, req.quantity, quote.price, 0, quote.price);
+        if (!prot_lmt.is_positive()) {
+            throw EngineError("無法計算台股零股／收盤集合競價之保護限價，請改用限價 ROD（未送出）");
+        }
+        submit_kind = OrderKind::Lmt;
+        submit_tif = TifType::Rod;
+        submit_limit = prot_lmt;
+    }
     storage::OrderRecord base;
     base.leg_type = storage::LegType::Spot;
     base.bot_name = "手動現股交易";
     base.symbol = sym;
     base.action = req.action;
-    base.order_type = req.order_type;
-    base.tif = tif;
+    base.order_type = submit_kind;
+    base.tif = submit_tif;
+    if (tw_protective_mkt) {
+        base.mkt_reprice_anchor_price = quote.price;
+        base.reprice_attempts = 0;
+    }
     base.note = std::string(core::text::py_strip(req.note));
     if (prof.tw() && req.action == core::Action::Sell) {
         // M4-Fix-2 P1-21 (red-team P1-5): a disposition stock reserves the stock (圈券) BEFORE the manual SELL; a failed
@@ -287,7 +313,8 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
         const ReserveResult rr = ensure_disposition_sell_reserve(ctx, sym, req.quantity);
         if (!rr.ok) throw EngineError(disposition_reserve_failed_text(sym, rr.message));
     }
-    const auto legs = plan_legs(ctx, req.action, req.quantity, sym, req.order_type == OrderKind::Lmt ? unit : Px{}, quote.price);
+    const auto legs =
+        plan_legs(ctx, req.action, req.quantity, sym, submit_limit, quote.price, tw_protective_mkt);
     Json result = submit_split_order(ctx, gw, base, legs, OrderOrigin::Spot, req.idempotency_key);
     if (legs.size() == 1) annotate_single_spot_note(ctx, result, base.note);
     return result;

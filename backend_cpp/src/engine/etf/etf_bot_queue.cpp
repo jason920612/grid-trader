@@ -301,8 +301,8 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
             if (ld && ld->is_positive()) px = *ld;
         }
     } else {
-        const bool tradable = (sell ? quote_exit_tradable(ctx, *quote, session) : quote_tradable(ctx, *quote, true)) &&
-                              us_trigger_grade(ctx, *quote, session);
+        const bool tradable = sell ? (quote_exit_tradable(ctx, *quote, session) && us_exit_trigger_grade(ctx, *quote, session))
+                                   : (quote_tradable(ctx, *quote, true) && us_trigger_grade(ctx, *quote, session));
         if (!tradable) return std::nullopt;
         px = quote->price;
     }

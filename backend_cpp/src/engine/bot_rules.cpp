@@ -227,6 +227,7 @@ bool quote_exit_tradable(EngineContext& ctx, const feeds::Quote& q, const market
     if (q.ts_utc_ms > 0 && q.ts_utc_ms - ctx.now_ms() > 60'000) return false;
     if (ctx.market() == core::Market::US) {
         if (q.source != feeds::QuoteSource::ShioajiUs || !feeds::origin_trigger_grade(q.origin)) return false;
+        if (q.ts_utc_ms <= 0 || (!s.et_date_str.empty() && quote_market_date(ctx, q.ts_utc_ms) != s.et_date_str)) return false;
     } else if (q.source != feeds::QuoteSource::ShioajiTw) {
         return false;
     }
@@ -283,6 +284,43 @@ bool us_live_trigger_gated(EngineContext& ctx) { return ctx.market() == core::Ma
 
 bool us_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
     return !us_live_trigger_gated(ctx) || us_rth_trigger_ok(ctx, q, s);
+}
+
+bool us_exit_trigger_ok(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
+    if (us_rth_trigger_ok(ctx, q, s)) return true;
+    const storage::AppSettings st = ctx.settings();
+    if (ctx.must_queue_for_rth(s, st)) return false;
+    if (!s.is_rth || !s.can_execute_rth_now) return false;
+    return quote_exit_tradable(ctx, q, s);
+}
+
+bool us_exit_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
+    return !us_live_trigger_gated(ctx) || us_exit_trigger_ok(ctx, q, s);
+}
+
+bool us_thin_rth_tradable(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
+    if (ctx.market() != core::Market::US || !s.is_rth || !s.can_execute_rth_now) return false;
+    if (quote_tradable(ctx, q, true)) return true;
+    if (q.ts_utc_ms <= 0 || ctx.now_ms() - q.ts_utc_ms > 15 * core::kMsPerMinute || q.ts_utc_ms - ctx.now_ms() > 60'000) {
+        return false;
+    }
+    return quote_exit_tradable(ctx, q, s);
+}
+
+std::optional<Px> tw_preopen_lmt_reference(EngineContext& ctx, const std::string& sym, const feeds::Quote& q,
+                                           const market::MarketSessionInfo& s) {
+    if (ctx.market() != core::Market::TW || !s.is_preopen_auction || q.is_halted || q.is_override) return std::nullopt;
+    if (ctx.profile().paper) {
+        if (q.price.is_positive()) return q.price;
+        if (q.prev_close.is_positive()) return q.prev_close;
+        return std::nullopt;
+    }
+    if (q.display_only || !ctx.broker().is_healthy()) return std::nullopt;
+    try {
+        if (const auto rp = ctx.broker().get_reference_price(sym); rp && rp->is_positive()) return *rp;
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
 }
 
 std::string leg_name(storage::LegType t, std::int64_t index) {

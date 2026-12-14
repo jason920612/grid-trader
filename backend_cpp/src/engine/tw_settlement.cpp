@@ -2,6 +2,7 @@
 #include "engine/cash_gate.hpp"
 #include "engine/cash_sync.hpp"
 #include "engine/order_sync.hpp"
+#include "engine/us_settlement.hpp"
 
 #include "core/civil_time.hpp"
 #include "core/log.hpp"
@@ -16,7 +17,7 @@ namespace gt::engine {
 TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable) {
     if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash) {
         const Money raw_recv = r2(max_money(bal.pending_receivable, max_money(r2(bal.pending_settlement), Money{})));
-        return {broker_payable, broker_payable, {}, {}, {}, false, false, broker_payable, false, raw_recv, false};
+        return {broker_payable, broker_payable, {}, {}, {}, false, false, broker_payable, false, raw_recv, false, {}, "", false};
     }
     const std::int64_t now = ctx.now_ms();
     const auto taipei = core::to_taipei(now).local;
@@ -130,9 +131,10 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
             return false;
         }
     };
+    // CRO-P1-01: any row dated strictly before today_iso is a dirty Shioaji lingering row (never a future payable).
     const auto is_confirmed_past_row = [&](const broker::BrokerSettlement& row) -> bool {
         const std::string key = row_date_key(row);
-        return !key.empty() && key < today_iso && confirmed_dates.count(key) != 0;
+        return !key.empty() && key < today_iso;
     };
     const auto is_t0_row = [&](const broker::BrokerSettlement& row) -> bool {
         const std::string key = row_date_key(row);
@@ -251,7 +253,13 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
         const bool exact_drop = watch_ok && !watch_pre_def && watch_has_surplus && watch_pre_bank >= watch_t0_pay && drop_ok &&
                                 abs_money(cur_surplus - watch_pre_surplus) <= surplus_tol &&
                                 post_no_t0 >= local_expected - surplus_tol;
-        const bool confirmed_match = watch_ok && watch_confirmed && t0_need <= watch_t0_pay + eff_drop_tol;
+        const bool confirmed_match =
+            confirmed_dates.count(today_iso) != 0 || (watch_ok && watch_confirmed && t0_need <= watch_t0_pay + eff_drop_tol);
+        // CRO-P1-01: post-10:00 cold-start/restart recovery when bank >= t0_need (cannot bounce) & post_no_t0 == local.
+        const bool cold_post_debit_ok = !before_10 && !include_t0 && (!watch_ok || watch_pre_def) &&
+                                        !pools.broker_cash_usd.is_negative() && raw_bank >= t0_need &&
+                                        t0_need > r2(surplus_tol + surplus_tol) &&
+                                        abs_money(post_no_t0 - local_expected) <= surplus_tol;
         if (before_10) {
             if (confirmed_match && persist_tw_watch(std::nullopt, today_iso)) {
                 include_t0 = false;
@@ -284,6 +292,11 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
                                                     watch_pre_surplus, false, true),
                                     today_iso)) {
             include_t0 = false;
+        } else if (cold_post_debit_ok &&
+                   persist_tw_watch(make_watch_json(today_iso, "pay", r2(raw_bank + t0_need), t0_need, t0_drop_tol,
+                                                    cur_surplus, false, true),
+                                    today_iso)) {
+            include_t0 = false;
         } else {
             include_t0 = true;
             t0_debit_unconfirmed = true;
@@ -310,7 +323,8 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
         const bool exact_credit = watch_ok && !watch_pre_def && watch_has_surplus && rise_ok &&
                                   abs_money(cur_surplus - watch_pre_surplus) <= surplus_tol &&
                                   post_no_t0 >= local_expected - surplus_tol;
-        const bool confirmed_match = watch_ok && watch_confirmed && t0_recv_need <= watch_t0_recv + eff_rise_tol;
+        const bool confirmed_match =
+            confirmed_dates.count(today_iso) != 0 || (watch_ok && watch_confirmed && t0_recv_need <= watch_t0_recv + eff_rise_tol);
         if (before_10) {
             if (confirmed_match && persist_tw_watch(std::nullopt, today_iso)) {
                 include_t0 = false;
@@ -359,9 +373,9 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
             t0_debit_unconfirmed = true;
         }
     }
-    // CRO-P1-03: pre-record healthy T-1 cross-day baseline for next business day (`t1_iso`) so an overnight outage or
-    // VPS restart during 00:00–01:39 CST never loses the pre-debit/pre-credit bank baseline on settlement morning.
-    if (!t0_debit_unconfirmed && !t1_broker_net.is_zero() && !pools.broker_cash_usd.is_negative()) {
+    // CRO-P1-03 + CRO-P1-01: pre-record healthy T-1 cross-day baseline for next business day (`t1_iso`); after 10:00 CST
+    // save even if today's T=0 had an ambiguous deposit/restart so tomorrow never suffers a cross-day domino lock!
+    if ((!t0_debit_unconfirmed || !before_10) && !t1_broker_net.is_zero() && !pools.broker_cash_usd.is_negative()) {
         const std::string t1_side = t1_broker_net.is_negative() ? "pay" : "recv";
         const Money t1_amt = t1_broker_net.is_negative() ? -t1_broker_net : t1_broker_net;
         const Money t1_tol = max_money(r2(Money::from_units(5) + posted_fee_diff), Money::from_units(5));
@@ -397,6 +411,10 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
         for (const auto& [d, amt] : local_stat_by_date) sum_stat += amt;
         for (const auto& [d, amt] : local_sell_by_date) sum_sell += amt;
         const bool pure_unposted = adj_broker_pay.is_zero() && broker_recv.is_zero();
+        const Money t0_p_amt = t0_need.is_positive()
+                                   ? (t0_broker_pay.is_positive() ? t0_broker_pay : t0_need)
+                                   : (t0_broker_recv.is_positive() ? t0_broker_recv : t0_recv_need);
+        const std::string t0_p_side = t0_need.is_positive() ? "pay" : (t0_recv_need.is_positive() ? "recv" : "");
         return {r2(max_money(adj_broker_pay, sum_stat)),
                 r2(max_money(adj_broker_pay, sum_rec)),
                 pure_unposted ? r2(sum_sell - sum_rec) : Money{},
@@ -407,7 +425,10 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
                 adj_broker_pay,
                 has_adj_pay,
                 broker_recv,
-                has_adj_recv};
+                has_adj_recv,
+                t0_p_amt,
+                t0_p_side,
+                before_10};
     }
 
     // V-P1-03 + V-P0-1: track posted settlement dates (skipping intraday T=2 placeholder row `{T:2, amount:0}`).
@@ -462,6 +483,10 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
         }
     }
     const bool has_net = any_keyed || !unkeyed_broker_net.is_zero() || (adj_broker_pay.is_zero() && broker_recv.is_zero());
+    const Money t0_p_amt = t0_need.is_positive()
+                               ? (t0_broker_pay.is_positive() ? t0_broker_pay : t0_need)
+                               : (t0_broker_recv.is_positive() ? t0_broker_recv : t0_recv_need);
+    const std::string t0_p_side = t0_need.is_positive() ? "pay" : (t0_recv_need.is_positive() ? "recv" : "");
     return {r2(max_money(combined_stat, adj_broker_pay)),
             r2(max_money(combined_rec, adj_broker_pay)),
             r2(net_reconcile),
@@ -472,7 +497,10 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
             adj_broker_pay,
             has_adj_pay,
             broker_recv,
-            has_adj_recv};
+            has_adj_recv,
+            t0_p_amt,
+            t0_p_side,
+            before_10};
 }
 
 namespace {
@@ -610,9 +638,36 @@ void mark_tw_fee_rebate_absorbed_up_to(EngineContext& ctx, const storage::AppSet
     if (take > kCent) (void)consume_tw_fee_rebate_budget(ctx, take, st);
 }
 
+Money tw_unabsorbed_fee_rebate_headroom(EngineContext& ctx, const storage::AppSettings& s,
+                                        const broker::BrokerAccountBalance* bal) {
+    if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash) return Money{};
+    const TwFeeRebateState st = load_tw_fee_rebate_state(ctx, s, bal);
+    if (st.kv_corrupt || st.budget_by_date.empty()) return Money{};
+    Money rem_total;
+    for (const auto& [d, cap] : st.budget_by_date) {
+        const auto it = st.absorbed_by_date.find(d);
+        const Money used = it == st.absorbed_by_date.end() ? Money{} : it->second;
+        rem_total = r2(rem_total + max_money(cap - used, Money{}));
+    }
+    return rem_total;
+}
+
 bool tw_resting_sync_allowed(const EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
     return ctx.market() == core::Market::TW && !ctx.profile().paper && !ctx.profile().simulated_cash &&
            !bal.buy_settlements_prefunded && bal.total_cash.has_value();
+}
+
+// CRO-P1-05: safe resting SELL orders (e.g. US TP1/TP2 take-profit sells) reserve $0 cash and never block bank sync;
+// US safe resting BUY orders also unlock sync when total_cash + verified settlements + zero unsettled buy payables.
+RestingSyncPolicy resting_sync_policy(EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
+    if (ctx.profile().paper || ctx.profile().simulated_cash || !bal.total_cash.has_value()) return {};
+    if (tw_resting_sync_allowed(ctx, bal)) return {true, true};
+    if (bal.buy_settlements_prefunded) {
+        const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, bal);
+        const bool buy_ok = bal.settlement_verified && pf.payable.is_zero() && pf.recent_buy_fills.is_zero();
+        return {true, buy_ok};
+    }
+    return {};
 }
 
 bool is_tw_resting_order_safe(const storage::OrderRecord& o) {
@@ -642,7 +697,8 @@ bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting,
 
 bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                              std::uint64_t gen_before, std::string* out_err) {
-    if (!tw_resting_sync_allowed(ctx, bal)) return true;
+    const RestingSyncPolicy pol = resting_sync_policy(ctx, bal);
+    if (!pol.allow_safe_sell && !pol.allow_safe_buy) return true;
     const auto open_s = ctx.db().list_open_orders_safe();
     if (!open_s.corrupt.empty()) {
         if (out_err) *out_err = "帳本存在損毀資料列，禁止覆寫本機交割戶餘額";
@@ -666,14 +722,60 @@ bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::B
     return true;
 }
 
+bool confirm_tw_t0_settlement_manually(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                       std::string* out_err) {
+    if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash ||
+        bal.buy_settlements_prefunded) {
+        return true;
+    }
+    if (!bal.settlement_verified) {
+        if (out_err) *out_err = "券商未交割明細查詢異常，暫無法確認今日交割狀態，請待恢復後再試";
+        return false;
+    }
+    const Money raw_bank = bal.total_cash ? r2(*bal.total_cash) : r2(bal.available_cash);
+    const storage::AccountPools p = ctx.pools();
+    const Money loc = r2(max_money(p.broker_cash_usd, Money{}) + max_money(p.skimmed_cash_pool_usd, Money{}));
+    if (raw_bank.is_zero() && loc > Money::from_units(500)) {
+        if (out_err) *out_err = "永豐交割戶目前回傳餘額為 NT$0.00（疑似夜間維護），禁止確認今日交割並覆寫餘額";
+        return false;
+    }
+    const std::string today_iso = core::to_iso(core::to_taipei(ctx.now_ms()).local.date);
+    std::set<std::string> dates;
+    try {
+        if (const auto raw_cd = ctx.db().get_kv("tw_t0_confirmed_dates")) {
+            const Json arr = Json::parse(*raw_cd, nullptr, false);
+            if (arr.is_array()) {
+                for (const auto& v : arr) {
+                    if (v.is_string()) dates.insert(v.get<std::string>());
+                }
+            }
+        }
+        dates.insert(today_iso);
+        while (dates.size() > 14) dates.erase(dates.begin());
+        Json out_arr = Json::array();
+        for (const auto& d : dates) out_arr.push_back(d);
+        const std::string now_s = ctx.now_iso();
+        ctx.db().atomic([&] {
+            ctx.db().set_kv("tw_t0_confirmed_dates", out_arr.dump(), now_s);
+            ctx.db().delete_kv("tw_t0_settlement_watch");
+        });
+        log_event(core::LogLevel::Info, "tw_t0_operator_confirmed",
+                  {{"date", today_iso}, {"bank_balance", fmt2(raw_bank)}, {"local_expected", fmt2(loc)}});
+        return true;
+    } catch (const std::exception& ex) {
+        if (out_err) *out_err = "寫入今日交割確認狀態失敗：" + std::string(ex.what());
+        return false;
+    }
+}
+
 std::string tw_t0_unconfirmed_message(const EngineContext& ctx, bool for_deficit_ack) {
     const bool before_10 = core::to_taipei(ctx.now_ms()).local.time.hour < 10;
     const char* action = for_deficit_ack ? "登記短少原因" : "同步交割戶餘額";
     if (before_10) {
-        return std::string("今日台股到期交割款尚未確認由銀行完成交割，為避免重複計算，請待銀行完成扣款／入帳（通常於上午 10:00 前自動確認）後再") +
+        return std::string("今日台股 T+2 到期交割款尚待確認銀行是否已扣款／入帳（通常於上午 10:00 前自動確認；若您已核對永豐網銀確認已完成交割，可點選「確認今日交割已完成並同步」立即解除）後再") +
                action;
     }
-    return std::string("今日台股到期交割款已逾 10:00 仍未偵測到銀行完成扣款／入帳紀錄，請先確認永豐交割戶實際交割情形；待券商與銀行餘額更新一致後系統將自動解除，屆時即可") +
+    return std::string("今日台股 T+2 交割款因同時有其他出入金或缺少扣款前基準，系統無法自動判斷銀行是否已交割；請核對永豐網銀確認今日交割已完成後，點選「確認今日交割已完成並同步」即可立即解除並") +
            action;
 }
 

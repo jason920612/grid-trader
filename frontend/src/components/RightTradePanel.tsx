@@ -176,6 +176,7 @@ export function RightTradePanel({
   const [trailingStop, setTrailingStop] = useState(9)
   const [skimRatio, setSkimRatio] = useState(70)
   const [immediateT1, setImmediateT1] = useState(true)
+  const [manualRefHigh, setManualRefHigh] = useState('')
   const [botPreview, setBotPreview] = useState<PreviewResult | null>(null)
   const [botPreviewSig, setBotPreviewSig] = useState('')
   const [botPreviewErr, setBotPreviewErr] = useState('')
@@ -218,6 +219,7 @@ export function RightTradePanel({
       prevSymbolRef.current = symbol
       lastPriceInitSymbolRef.current = ''
       setLimitPrice('')
+      setManualRefHigh('')
       setSpotPreview(null)
       setSpotPreviewErr('')
       setTargetUsd('')
@@ -285,11 +287,15 @@ export function RightTradePanel({
     }
   }, [isTw, isTwCommonMultiple, isUsShioaji, spotAction, orderType, tif, willQueueForOpen])
 
+  const parsedManualRefHigh = anchorMode === 'swing_high' && !isEtf ? Number(manualRefHigh) : NaN
   const botParams = {
     symbol,
     ...(customEtfId ? { custom_etf_id: customEtfId } : {}),
     strategy_type: strategyType,
     anchor_mode: anchorMode,
+    ...(Number.isFinite(parsedManualRefHigh) && parsedManualRefHigh > 0
+      ? { reference_high: parsedManualRefHigh }
+      : {}),
     budget_usd: budgetUsd,
     tranche_weights: [w1, w2, w3],
     buy_drops_pct: [d1, d2, d3],
@@ -350,6 +356,7 @@ export function RightTradePanel({
     symbol,
     strategyType,
     anchorMode,
+    manualRefHigh,
     budgetUsd,
     w1,
     w2,
@@ -647,6 +654,7 @@ export function RightTradePanel({
       strategyType,
       'full_auto',
       anchorMode,
+      ...(Number.isFinite(parsedManualRefHigh) && parsedManualRefHigh > 0 ? [parsedManualRefHigh] : []),
       budgetUsd,
       w1,
       w2,
@@ -1300,6 +1308,36 @@ export function RightTradePanel({
                     52W 高點回檔
                   </button>
                 </div>
+
+                {anchorMode === 'swing_high' && !isEtf && (
+                  <div className="rounded-lg bg-[#0E1013] p-2">
+                    <div className="mb-1 flex items-center justify-between text-[10px]">
+                      <span className="text-[#848E9C]">參考高點（選填，留空自動抓 52W 高點）</span>
+                      {manualRefHigh && (
+                        <button
+                          type="button"
+                          onClick={() => setManualRefHigh('')}
+                          className="text-[#F96A24] hover:underline"
+                        >
+                          清除
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      placeholder={
+                        priceReady && currentPrice > 0
+                          ? `留空自動抓 52W（現價 ${fmtPrice(currentPrice, ccy)}）`
+                          : '留空自動抓 52W 高點'
+                      }
+                      value={manualRefHigh}
+                      onChange={(e) => setManualRefHigh(e.target.value)}
+                      className="w-full rounded border border-[#2B2F36] bg-[#1B1D22] px-2 py-1 font-mono-num text-[11px] text-white placeholder:text-[#5E6673] focus:border-[#00B578] focus:outline-none"
+                    />
+                  </div>
+                )}
 
                 {/* 3 Tranches Compact Grid */}
                 <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-[#0E1013] p-2">

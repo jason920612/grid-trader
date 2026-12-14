@@ -28,9 +28,10 @@ void fill_broker_side(EngineContext& ctx, SellLockReport& r) {
         return;
     }
     if (!it->second) return;
-    r.broker_yd = it->second;
+    const Shares eff_yd = tw_verified_odd_lot_yd_override(ctx, r.symbol, *it->second).value_or(*it->second);
+    r.broker_yd = eff_yd;
     r.committed_today = committed_sells_today(ctx, r.symbol);
-    r.broker_cap = max_shares(*it->second - r.committed_today, Shares{});
+    r.broker_cap = max_shares(eff_yd - r.committed_today, Shares{});
 }
 
 }  // namespace
@@ -94,7 +95,62 @@ std::optional<Shares> broker_sell_cap(EngineContext& ctx, const std::string& sym
     // (never return nullopt to grant unlimited T+0 selling). A present row with nullopt yd remains unknown (unit guard).
     if (it == m->end()) return Shares{};
     if (!it->second) return std::nullopt;
-    return max_shares(*it->second - committed_sells_today(ctx, symbol), Shares{});
+    const Shares eff_yd = tw_verified_odd_lot_yd_override(ctx, symbol, *it->second).value_or(*it->second);
+    return max_shares(eff_yd - committed_sells_today(ctx, symbol), Shares{});
+}
+
+// CRO-P2-02: Shioaji TW list_positions(Unit.Share) truncates yd_quantity down to a 1,000-share multiple (yd % 1000 == 0)
+// on odd-lot or mixed-lot holdings (e.g. yesterday 300 + today 100 -> yd=0; yesterday 1,500 -> yd=1,000). Recover the
+// odd-lot remainder ONLY when the full local ledger (all bots + manual + custom ETFs, zero corrupt rows) positively
+// proves the odd remainder came from yesterday's ledger (preventing day-trading of externally bought intraday odd lots).
+std::optional<Shares> tw_verified_odd_lot_yd_override(EngineContext& ctx, const std::string& symbol_in,
+                                                      Shares broker_yd) {
+    if (ctx.market() != core::Market::TW || ctx.profile().paper) return std::nullopt;
+    const std::string sym = core::text::ascii_upper(symbol_in);
+    if (broker_yd.count() < 0 || broker_yd.count() % Shares::kTwLot != 0) return std::nullopt;
+    const auto& c = ctx.yd();
+    const auto qit = c.qty.find(sym);
+    if (qit == c.qty.end() || !qit->second.is_positive()) return std::nullopt;
+    const Shares broker_qty = qit->second;
+    const Shares total_t0 = t0_locked(ctx, T0Owner{std::nullopt, false, std::nullopt, sym});
+    Shares filled_sells_today;
+    try {
+        for (const auto& r : ctx.db().list_fills_since(core::format_iso_utc(start_of_tw_day_ms(ctx)), std::string("SELL"))) {
+            if (core::text::ascii_upper(r.symbol) == sym) filled_sells_today = filled_sells_today + r.qty;
+        }
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    const auto bots_s = ctx.db().list_bots_safe();
+    const auto etfs_s = ctx.db().list_custom_etfs_safe();
+    const auto man_s = ctx.db().list_manual_positions_safe();
+    if (!bots_s.corrupt.empty() || !etfs_s.corrupt.empty() || !man_s.corrupt.empty()) return std::nullopt;
+    Shares local_total;
+    for (const auto& b : bots_s.valid) {
+        if (b.custom_etf_id) {
+            for (const auto& ec : b.etf_constituents) {
+                if (core::text::ascii_upper(ec.symbol) == sym) local_total = local_total + max_shares(ec.shares, Shares{});
+            }
+        } else if (core::text::ascii_upper(b.symbol) == sym) {
+            local_total = local_total + max_shares(b.total_shares, Shares{});
+        }
+    }
+    for (const auto& e : etfs_s.valid) {
+        for (const auto& ec : e.constituents) {
+            if (core::text::ascii_upper(ec.symbol) == sym) local_total = local_total + max_shares(ec.shares, Shares{});
+        }
+    }
+    for (const auto& mp : man_s.valid) {
+        if (core::text::ascii_upper(mp.symbol) == sym) local_total = local_total + max_shares(mp.shares, Shares{});
+    }
+    // Positive proof: broker_qty must match current local_total (post-sell) or pre-sell morning local_total + filled_sells.
+    if (broker_qty != local_total && broker_qty != (local_total + filled_sells_today)) return std::nullopt;
+    const Shares local_start_plus_t0 = local_total + filled_sells_today;
+    if (local_start_plus_t0 <= total_t0) return std::nullopt;
+    const Shares local_start_yd = local_start_plus_t0 - total_t0;
+    if (local_start_yd.count() % Shares::kTwLot <= 0) return std::nullopt;
+    if ((local_start_yd.count() / Shares::kTwLot) * Shares::kTwLot != broker_yd.count()) return std::nullopt;
+    return local_start_yd;
 }
 
 bool odd_lot_yd_truncation_suspect(EngineContext& ctx, const std::string& symbol_in, Shares local_free) {
@@ -103,11 +159,31 @@ bool odd_lot_yd_truncation_suspect(EngineContext& ctx, const std::string& symbol
     if (!c.map || !local_free.is_positive()) return false;
     const auto it = c.map->find(symbol);
     const auto q = c.qty.find(symbol);
+    // CRO-V-P2-01: when tw_verified_odd_lot_yd_override already applied, broker_sell_cap reflects exact
+    // (verified_yd - committed_sells_today) so cap == 0 MUST NOT be erased by the pure-odd-lot fallback!
+    if (it != c.map->end() && it->second && tw_verified_odd_lot_yd_override(ctx, symbol, *it->second).has_value()) {
+        return false;
+    }
     const bool yd_zero = it != c.map->end() && it->second && !it->second->is_positive();
     const std::int64_t qty = q == c.qty.end() ? 0 : q->second.count();
     if (!yd_zero || qty <= 0 || qty >= Shares::kTwLot) return false;
     return !t0_locked(ctx, T0Owner{std::nullopt, false, std::nullopt, symbol}).is_positive();
 }
+
+namespace {
+
+bool odd_lot_truncation_flag(EngineContext& ctx, const SellLockReport& r) {
+    if (ctx.market() != core::Market::TW) return false;
+    if (const auto& m = ctx.yd().map) {
+        if (const auto it = m->find(r.symbol); it != m->end() && it->second &&
+            tw_verified_odd_lot_yd_override(ctx, r.symbol, *it->second).has_value()) {
+            return true;
+        }
+    }
+    return r.broker_cap && !r.broker_cap->is_positive() && odd_lot_yd_truncation_suspect(ctx, r.symbol, r.local_free);
+}
+
+}  // namespace
 
 SellLockReport bot_sell_lock(EngineContext& ctx, const storage::BotConfig& bot, const std::string& exclude_comp_id) {
     SellLockReport r;
@@ -121,7 +197,7 @@ SellLockReport bot_sell_lock(EngineContext& ctx, const storage::BotConfig& bot, 
                       : max_shares(r.held - bsr.total, Shares{});
     r.sellable = free_bot_sell_shares(ctx, bot, {}, exclude_comp_id, true);
     fill_broker_side(ctx, r);
-    r.odd_lot_truncation = tw && r.broker_cap && !r.broker_cap->is_positive() && odd_lot_yd_truncation_suspect(ctx, r.symbol, r.local_free);
+    r.odd_lot_truncation = odd_lot_truncation_flag(ctx, r);
     return r;
 }
 
@@ -138,14 +214,16 @@ SellLockReport manual_sell_lock(EngineContext& ctx, const std::string& symbol, c
                       : max_shares(r.held - msr.total, Shares{});
     r.sellable = free_manual_sell_shares(ctx, symbol, exclude_comp_id);
     fill_broker_side(ctx, r);
-    r.odd_lot_truncation = tw && r.broker_cap && !r.broker_cap->is_positive() && odd_lot_yd_truncation_suspect(ctx, r.symbol, r.local_free);
+    r.odd_lot_truncation = odd_lot_truncation_flag(ctx, r);
     return r;
 }
 
 bool sell_waits_for_next_session(const AccountProfile& p, const SellLockReport& r, Shares requested) {
     if (!p.tw() || requested <= r.sellable) return false;
     // the shortfall is today's buys (local T+0) or yesterday's broker-held shares already used today
-    return r.t0_locked.is_positive() || (r.broker_cap && *r.broker_cap < r.local_free && !r.odd_lot_truncation);
+    const bool unrecovered_trunc =
+        r.odd_lot_truncation && r.broker_cap && !r.broker_cap->is_positive() && !r.committed_today.is_positive();
+    return r.t0_locked.is_positive() || (r.broker_cap && *r.broker_cap < r.local_free && !unrecovered_trunc);
 }
 
 std::string sell_lock_reason(const AccountProfile& p, const SellLockReport& r, Shares requested) {

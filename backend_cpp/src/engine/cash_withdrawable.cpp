@@ -61,7 +61,7 @@ std::string validate_deficit_reason(const std::string& raw) {
     return s;
 }
 
-bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out, bool allow_tw_resting) {
+bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out, bool allow_safe_buy, bool prefunded) {
     const auto open_s = ctx.db().list_open_orders_safe();
     if (!open_s.corrupt.empty()) {
         reason_out = "偵測到 " + std::to_string(open_s.corrupt.size()) + " 筆委託帳本異常列，無法確認在途買進狀態，已拒絕登記資金短少";
@@ -69,7 +69,7 @@ bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out, boo
     }
     std::size_t open_buys = 0;
     for (const auto& o : open_s.valid) {
-        if (o.action == core::Action::Buy && (!allow_tw_resting || !is_tw_resting_order_safe(o))) ++open_buys;
+        if (o.action == core::Action::Buy && (!allow_safe_buy || !is_tw_resting_order_safe(o))) ++open_buys;
     }
     if (open_buys > 0) {
         reason_out = "尚有 " + std::to_string(open_buys) +
@@ -98,13 +98,13 @@ bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out, boo
         for (const auto& tr : b.tranches) {
             if (tr.status == core::TrancheStatus::Staged || tr.status == core::TrancheStatus::CancelPending ||
                 tr.status == core::TrancheStatus::Unknown ||
-                (!allow_tw_resting && tr.status == core::TrancheStatus::Submitted)) {
+                (!allow_safe_buy && tr.status == core::TrancheStatus::Submitted)) {
                 reason_out = "機器人尚有在途買進分批委託，請先確認委託狀態完成後再登記資金短少";
                 return true;
             }
         }
     }
-    if (has_blocking_post_snap(ctx, allow_tw_resting, open_s.valid)) {
+    if (has_blocking_post_snap(ctx, !prefunded && allow_safe_buy, open_s.valid)) {
         reason_out = "剛送出或剛成交之買進委託尚待券商更新餘額，請約 30–60 秒後再重試登記資金短少";
         return true;
     }
@@ -359,7 +359,10 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
         absorb_post_snap_from_balance(ctx, *bal);
     }
     std::string in_flight_err;
-    if (has_in_flight_buy_activity(ctx, in_flight_err, tw_resting_sync_allowed(ctx, *bal))) throw EngineError(in_flight_err);
+    const RestingSyncPolicy rpol = resting_sync_policy(ctx, *bal);
+    if (has_in_flight_buy_activity(ctx, in_flight_err, rpol.allow_safe_buy, bal->buy_settlements_prefunded)) {
+        throw EngineError(in_flight_err);
+    }
     bool using_fallback = false;
     if (!bal->settlement_verified) {
         const auto fb = evaluate_settlement_fallback(ctx, *bal, {true, true, std::nullopt, 0});

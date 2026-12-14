@@ -223,7 +223,7 @@ std::vector<EngineEvent> evaluate_position_protections(EngineContext& ctx, Order
         bool ok = strict_tradable;
         if (!ok && quote_exit_tradable(ctx, *quote, session)) ok = true;
         if (!ok) continue;
-        if (!tw && !prof.paper && !us_rth_trigger_ok(ctx, *quote, session)) continue;
+        if (!tw && !prof.paper && !us_exit_trigger_ok(ctx, *quote, session)) continue;
 
         const Px eval_price = quote->price;
         if (!eval_price.is_positive()) continue;

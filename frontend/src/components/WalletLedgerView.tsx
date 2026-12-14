@@ -135,11 +135,25 @@ export function WalletLedgerView({
     dashboard.reconciliation?.cash?.broker_available_cash_usd ??
     null
 
-  const handleSyncBankBalance = async () => {
+  const handleSyncBankBalance = async (confirmTwT0Settled = false) => {
     if (syncingBankBalance) return
+    if (confirmTwT0Settled) {
+      const t0Amt = reconCash?.tw_t0_pending_amount_twd
+      const t0Side = reconCash?.tw_t0_pending_side
+      const sideAction = t0Side === 'recv' ? '應收交割款已實際入帳' : '應付交割款已實際扣款'
+      const amtLine =
+        t0Amt && t0Amt > 0 ? `今日待確認交割金額：${fmtNativeTwd(t0Amt, 0)}（${t0Side === 'recv' ? '賣出應收' : '買進應付'}）\n\n` : ''
+      const ok = await dialog.confirm({
+        title: `確認今日台股交割${t0Side === 'recv' ? '已入帳' : '已扣款'}`,
+        message: `${amtLine}系統目前無法自動區分今日交割款是否已從銀行交割戶完成交割（例如同時有其他出入金或盤後重啟）。\n\n請先打開永豐銀行／大戶投 App 確認今日${sideAction}完成，再點確認，系統將立即同步最新餘額。`,
+        confirmText: `我已確認${t0Side === 'recv' ? '已入帳' : '已扣款'}，立即同步`,
+        tone: 'warning',
+      })
+      if (!ok) return
+    }
     setSyncingBankBalance(true)
     try {
-      const res = await api.syncBrokerBalance(acctId)
+      const res = await api.syncBrokerBalance(acctId, confirmTwT0Settled)
       await onRefresh()
       onNotify?.(res.message || '已同步永豐銀行交割戶可用現金')
     } catch (e) {
@@ -606,7 +620,7 @@ export function WalletLedgerView({
               <button
                 type="button"
                 disabled={syncingBankBalance}
-                onClick={handleSyncBankBalance}
+                onClick={() => void handleSyncBankBalance(false)}
                 className="inline-flex items-center gap-1 rounded bg-[#00B578]/20 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[#00B578] hover:bg-[#00B578]/35 disabled:opacity-50"
                 title="即時向永豐 API 讀取銀行交割戶可用現金並寫入本帳本"
               >
@@ -638,6 +652,29 @@ export function WalletLedgerView({
                   {broker.message || '尚未設定實盤 API 憑證或未連線'}
                 </span>
               )}
+              {isTw &&
+                reconCash?.tw_t0_debit_unconfirmed &&
+                (reconCash.tw_t0_manual_confirm_recommended || reconCash.status === 'mismatch') && (
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded bg-amber-500/12 px-2 py-1 text-[10px] text-amber-200">
+                    <span>
+                      今日交割
+                      {reconCash.tw_t0_pending_amount_twd
+                        ? ` ${fmtNativeTwd(reconCash.tw_t0_pending_amount_twd, 0)}（${
+                            reconCash.tw_t0_pending_side === 'recv' ? '應收' : '應付'
+                          }）`
+                        : ''}
+                      待確認
+                    </span>
+                    <button
+                      type="button"
+                      disabled={syncingBankBalance}
+                      onClick={() => void handleSyncBankBalance(true)}
+                      className="rounded bg-amber-500/25 px-1.5 py-0.5 font-semibold text-amber-200 hover:bg-amber-500/40 disabled:opacity-50"
+                    >
+                      確認今日交割已完成並同步
+                    </button>
+                  </div>
+                )}
             </div>
           )}
         </div>

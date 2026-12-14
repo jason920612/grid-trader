@@ -50,6 +50,9 @@ Json preview_spot_order(EngineContext& ctx, const ManualOrderRequest& req);
 Shares max_buyable_shares(EngineContext& ctx, Px unit, Money free_cash, Ratio buf_pct, Money other_open_buy_gross,
                           const std::string& symbol, const storage::AppSettings& s);
 
+// CRO-P1-04: enrich a live broker quote with real 52-week high/low from the free feed when broker snapshots omit it.
+feeds::Quote ensure_live_52w_reference(EngineContext& ctx, const std::string& sym, feeds::Quote q);
+
 // Python Quote.model_dump() (models.Quote field order; `display_only` is C++-only and not emitted).
 Json quote_json(const feeds::Quote& q);
 // Python FeeBreakdown.model_dump() of strategy_engine._calc_fees (US compute_order_fees / TW compute_tw_order_fees with

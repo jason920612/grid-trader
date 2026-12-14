@@ -15,6 +15,7 @@
 #include "engine/order_guards.hpp"
 #include "engine/order_sync.hpp"
 #include "engine/pools.hpp"
+#include "engine/previews.hpp"
 #include "engine/reservations.hpp"
 #include "engine/us_proximity.hpp"
 #include "market/tick_size.hpp"
@@ -29,8 +30,6 @@ using core::TierStatus;
 using core::TrancheStatus;
 
 void append(std::vector<EngineEvent>& to, const std::vector<EngineEvent>& from) { to.insert(to.end(), from.begin(), from.end()); }
-
-std::string tf(bool b) { return b ? "True" : "False"; }
 
 bool working(core::OrderStatus s) { return s == core::OrderStatus::Submitted || s == core::OrderStatus::PartiallyFilled; }
 
@@ -198,17 +197,23 @@ CreateBotResult create_bot(EngineContext& ctx, OrderGateway& gw, const CreateBot
     }
     const market::MarketSessionInfo session = ctx.session(&s);
     const bool has_ref = req.reference_high && req.reference_high->is_positive();
-    if (!prof.paper && q->is_halted) throw EngineError(sym + " 目前暫停交易（halted），" + std::string(prof.strict_acct_zh()) + "禁止建立機器人");
+    if (!prof.paper && q->is_halted) throw EngineError(sym + " 目前暫停交易，請待恢復交易後再建立機器人");
+    feeds::Quote qv = *q;
     if (!prof.paper && !has_ref) {
-        const bool ok = session.is_rth ? quote_tradable(ctx, *q, false) : quote_usable_for_offhours(ctx, *q);
-        if (!ok || !q->high_52w.is_positive() || !q->high_52w_is_live) {
-            throw EngineError("無法取得 " + sym + " 有效行情與真實 52 週高點（source=" + std::string(feeds::to_string(q->source)) + ", stale=" +
-                              tf(q->is_stale) + ", halted=" + tf(q->is_halted) + ", high_52w_is_live=" + tf(q->high_52w_is_live) + "），" +
-                              std::string(prof.strict_acct_zh()) + "禁止以靜態備援價建立機器人");
+        const auto preopen_ref = !session.is_rth ? tw_preopen_lmt_reference(ctx, sym, qv, session) : std::nullopt;
+        const bool ok = session.is_rth ? (quote_tradable(ctx, qv, false) || us_thin_rth_tradable(ctx, qv, session))
+                                       : (quote_usable_for_offhours(ctx, qv) || preopen_ref.has_value());
+        if (!ok) throw EngineError("目前尚未取得 " + sym + " 的有效即時行情，暫時無法建立機器人；請待行情更新後重試");
+        if (!quote_usable_for_offhours(ctx, qv) && preopen_ref) qv.price = *preopen_ref;
+        qv = ensure_live_52w_reference(ctx, sym, std::move(qv));
+        if (req.anchor_mode == storage::AnchorMode::SwingHigh && (!qv.high_52w.is_positive() || !qv.high_52w_is_live)) {
+            throw EngineError("暫時無法取得 " + sym + " 的即時 52 週高點，因此「52W 高點回檔」模式暫無法建立；"
+                              "行情恢復後將自動解除，您也可改用「深跌階梯加碼」模式或手動輸入參考高點");
         }
     }
-    if (!q->price.is_positive()) throw EngineError("無法取得 " + sym + " 有效報價，禁止建立機器人");
-    const Px ref_high = has_ref ? *req.reference_high : q->high_52w;
+    if (!qv.price.is_positive()) throw EngineError("無法取得 " + sym + " 有效報價，禁止建立機器人");
+    const Px ref_high = has_ref ? *req.reference_high
+                                : ((prof.paper || (qv.high_52w_is_live && qv.high_52w.is_positive())) ? qv.high_52w : qv.price);
     const std::size_t existing_count = ctx.db().list_bots_safe().valid.size() + 1;
     const std::string label = req.strategy_type == storage::StrategyType::WideGrid
                                   ? "寬網格"
@@ -221,7 +226,7 @@ CreateBotResult create_bot(EngineContext& ctx, OrderGateway& gw, const CreateBot
     plan.buy_drops_pct = req.buy_drops_pct;
     plan.anchor_mode = req.anchor_mode;
     plan.reference_high = ref_high;
-    plan.current_price = q->price;
+    plan.current_price = qv.price;
     plan.fee_rate = calc::effective_buy_fee_rate(ctx.market(), s);
     plan.market = ctx.market();
     plan.symbol = sym;
@@ -231,7 +236,7 @@ CreateBotResult create_bot(EngineContext& ctx, OrderGateway& gw, const CreateBot
     if (req.immediate_first_tranche && !tranches.empty() && tranches.front().planned_shares.is_positive()) {
         auto& t0 = tranches.front();
         t0.immediate_cap_pct = s.max_buy_gap_chase_pct;
-        t0.immediate_anchor_price = q->price;
+        t0.immediate_anchor_price = qv.price;
         std::string d = market::target_trading_date_for_session(session, ctx.market());
         t0.immediate_anchor_date = d.empty() ? session.et_date_str : d;
     }

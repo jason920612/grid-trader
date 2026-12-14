@@ -29,8 +29,9 @@ const std::optional<YdMap>& tw_yd_map(EngineContext& ctx, bool force = false);
 Shares committed_sells_today(EngineContext& ctx, const std::string& symbol);
 // max(yd - committed today, 0); nullopt when the broker did not report a yd for the symbol.
 std::optional<Shares> broker_sell_cap(EngineContext& ctx, const std::string& symbol, bool force = false);
-// Red-team P2-6: yd == 0 on a pure odd-lot holding with no buy today looks like Unit.Share truncation.
+// Red-team P2-6 + CRO-P2-02: Unit.Share odd-lot yd truncation detection & full-ledger verified override.
 bool odd_lot_yd_truncation_suspect(EngineContext& ctx, const std::string& symbol, Shares local_free);
+std::optional<Shares> tw_verified_odd_lot_yd_override(EngineContext& ctx, const std::string& symbol, Shares broker_yd);
 
 struct SellLockReport {
     std::string symbol;

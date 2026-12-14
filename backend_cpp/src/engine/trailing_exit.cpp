@@ -174,10 +174,9 @@ std::vector<EngineEvent> drive_trailing_exit(EngineContext& ctx, OrderGateway& g
     }
     if (t3->status == TierStatus::Unknown) heal_stale_unknown(ctx, *bot);  // M5-Fix P1-B
     if (t3->status == TierStatus::Unknown || t3->status == TierStatus::Filled || !t3->planned_shares.is_positive()) return events;
-    // M4-Fix-2 P1-13: a live / sim US exit state machine moves ONLY on a trigger-grade print (regular session, stream
-    // tick or fresh verified snapshot, not stale / halted / simtrade).  A pre / post / overnight or stale print never
-    // flips Armed -> Exiting, never reverts Exiting -> Armed and never cancels or chases a working exit order.
-    if (!us_trigger_grade(ctx, quote, session)) return events;
+    // M4-Fix-2 P1-13 + CRO-P1-03: live / sim US exit state machine requires a verified same-day RTH broker print
+    // (allowing thin-symbol exits when ShioajiUSBroker::quote_liveness() confirms the channel is alive).
+    if (!us_exit_trigger_grade(ctx, quote, session)) return events;
     // V-P1-07: never flip Armed -> Exiting or cancel a working 08:30 exit order (rebound revert) before rth_ready
     // (blocks TW 08:30-09:00 pre-open trial quotes, RthOpenBuffer, and off-hours prints).
     if (!rth_ready) return events;

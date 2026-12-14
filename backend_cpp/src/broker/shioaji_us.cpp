@@ -4,6 +4,7 @@
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
 #include "market/feeds/feed_json_parse.hpp"
+#include "market/session_us.hpp"
 #include "market/status_map.hpp"
 
 #include <algorithm>
@@ -140,6 +141,7 @@ void ShioajiUSBroker::on_connected(const FeedJson& r) {
     focus_active_sym_.clear();
     focus_tick_extra_ = false;
     market_halted_ = false;
+    last_quote_rpc_mono_ = 0;
 }
 
 void ShioajiUSBroker::on_disconnected() {
@@ -153,6 +155,7 @@ void ShioajiUSBroker::on_disconnected() {
     spike_candidate_.clear();
     focus_active_sym_.clear();
     focus_tick_extra_ = false;
+    last_quote_rpc_mono_ = 0;
     deps_.market_data.clear_broker_quotes(feeds::QuoteSource::ShioajiUs);
     if (!session_id_.empty()) (void)deps_.pool.grant_streams(session_id_, "us", 0);
 }
@@ -185,7 +188,9 @@ std::int64_t ShioajiUSBroker::effective_snap_ttl_ms(const std::string& sym) {
         return kQuietHoldTtlMs;
     }
     if (subscribed_.count(sym) == 0) return 15'000;
-    if (it != snap_cache_.end() && it->second.second.is_stale) return 180'000;
+    if (it != snap_cache_.end() && it->second.second.is_stale) {
+        return market::us_market_session(deps_.clock.now_utc_ms()).is_rth ? 15'000 : 180'000;
+    }
     return 60'000;
 }
 
@@ -205,10 +210,12 @@ std::optional<feeds::Quote> ShioajiUSBroker::fresh_cached(const std::string& sym
 }
 
 void ShioajiUSBroker::store_snapshot(const std::string& sym, feeds::Quote& q, std::optional<LiveBookEvent> book_hint) {
+    const std::int64_t mono = deps_.clock.now_mono_ms();
     q.is_halted = q.is_halted || halted_.count(sym) != 0 || market_halted_;  // M4-Fix-2: evt.halt overlays a snapshot too
-    snap_cache_[sym] = {deps_.clock.now_mono_ms(), q};
+    snap_cache_[sym] = {mono, q};
     if (book_hint) snap_book_[sym] = std::move(*book_hint);
-    last_ok_mono_ = deps_.clock.now_mono_ms();
+    last_ok_mono_ = mono;
+    if (!q.display_only && !q.is_halted) last_quote_rpc_mono_ = mono;
     deps_.market_data.put_live_quote(q);
 }
 
@@ -481,37 +488,40 @@ std::optional<feeds::Quote> ShioajiUSBroker::on_tick(const FeedJson& params, std
         ext_sess = feeds::ExtendedSession::Post;
     }
     const bool extended = ext_sess.has_value() || us_session_is_extended(tick);
-    bool stale = (field(tick, "stale").is_boolean() && field(tick, "stale").get<bool>()) || ts_stale;
-    if (const FeedJson& fr = field(tick, "freshness"); !stale && fr.is_object()) {
+    // CRO-V-P1-01: separate non-realtime/delayed feed flags from print age so delayed ticks become display_only
+    // and >60s late RTH prints STILL pass through the 8% 2-print spike filter before entering snap_cache_.
+    bool non_realtime = field(tick, "stale").is_boolean() && field(tick, "stale").get<bool>();
+    if (const FeedJson& fr = field(tick, "freshness"); !non_realtime && fr.is_object()) {
         const auto non_rt = [](const FeedJson& v) {
             const std::string s = core::text::ascii_lower(wire_str(v.is_object() ? field(v, "value") : v));
             return !s.empty() && s != "realtime";
         };
-        stale = (field(fr, "stale").is_boolean() && field(fr, "stale").get<bool>()) ||
-                (field(fr, "is_realtime").is_boolean() && !field(fr, "is_realtime").get<bool>()) ||
-                non_rt(field(fr, "status")) || non_rt(field(fr, "feed"));
+        non_realtime = (field(fr, "stale").is_boolean() && field(fr, "stale").get<bool>()) ||
+                       (field(fr, "is_realtime").is_boolean() && !field(fr, "is_realtime").get<bool>()) ||
+                       non_rt(field(fr, "status")) || non_rt(field(fr, "feed"));
     }
+    const bool stale = non_realtime || ts_stale;
     if (!t.simtrade.has_value() || *t.simtrade) {
         (void)deps_.board.apply_tick(core::Symbol(sym), core::OrderLot::Common, t);  // counted as rejected
         return std::nullopt;
     }
     // P1-03: reject zero-volume regular-session prints; never let volume <= 0 become trigger-grade.
-    if (!extended && !stale && t.volume <= 0) return std::nullopt;
-    const bool rth_ready = t.open.is_positive() && !extended && t.volume > 0;
+    if (!extended && !non_realtime && t.volume <= 0) return std::nullopt;
+    const bool rth_ready = t.open.is_positive() && !extended && !non_realtime && t.volume > 0;
     const std::int64_t mono = deps_.clock.now_mono_ms();
-    if (rth_ready && !stale) {
+    if (rth_ready) {
         if (!us_tick_spike_passes(sym, *eff, t.open, prev_q, mono)) return std::nullopt;
-        // M5-Fix P2-7: the board is SHARED by the live and sim tiers - "older" may only mean the other tier printed
-        // first.  Its verdict gates the board and its listeners; our cache follows OUR stream (an out-of-order tick of
-        // our own stream stays dropped).
+    }
+    if (rth_ready && !stale) {
         (void)deps_.board.apply_tick(core::Symbol(sym), core::OrderLot::Common, t, now_utc + kUsSnapshotFreshMs);
         std::int64_t& own_last = own_tick_ts_[sym];
         if (t.ts_utc_ms < own_last) return std::nullopt;
         own_last = t.ts_utc_ms;
+        last_stream_mono_ = mono;
     } else if (prev_q != nullptr && t.ts_utc_ms < prev_q->ts_utc_ms) {
         return std::nullopt;
     }
-    last_stream_mono_ = last_ok_mono_ = mono;
+    last_ok_mono_ = mono;
     if (out_trade != nullptr) {
         // P3-01: during extended hours prefer actual trade print `price` / `ext_close` over frozen regular `close`.
         core::Px trade_px = *eff;
@@ -561,6 +571,7 @@ std::optional<feeds::Quote> ShioajiUSBroker::on_tick(const FeedJson& params, std
     }
     q.rth_session_ready = rth_ready;
     q.is_stale = stale;
+    q.display_only = non_realtime;
     q.origin = feeds::QuoteOrigin::StreamTick;  // M4-Fix-2 P1-14 (simtrade ticks returned above: never cached)
     const auto ts = wire_int(field(tick, "tradable_status"));
     q.is_halted = (ts && (*ts == 2 || *ts == 3)) || halted_.count(sym) != 0 || market_halted_;

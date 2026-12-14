@@ -236,7 +236,7 @@ std::optional<std::string> detect_suspected_zero_balance_maintenance(EngineConte
     if (!zero_avail || !zero_total) return std::nullopt;
     const std::string cur(ctx.profile().cur());
     if (!bal.settlement_verified) {
-        const Money min_guard = max_money(tol, Money::from_units(25));
+        const Money min_guard = max_money(tol, Money::from_units(ctx.market() == core::Market::TW ? 500 : 25));
         if (local_cash > min_guard || verified_or_unsettled_payable > tol) {
             return "券商交割戶同時回傳可用與總餘額皆為 0.00（與本機帳本 " + cur + fmt2(local_cash) +
                    " 差額過大，疑似夜間／假日銀行例行維護），暫停帳本補償試算並保持買進鎖定";

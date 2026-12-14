@@ -192,13 +192,16 @@ SubmitOutcome OrderGateway::finish(SubmitIntent& in, const broker::BrokerOrderRe
             invalidate_live_balance_cache(ctx);
         } else {
             ++bc.gen;
-            if (gate.broker_available) {
-                bc.last_observed_avail = gate.broker_available;
-                bc.last_observed_earmark = gate.broker_earmark;
+            // CRO-P2-01: post_snap models US prefunded buying_power drop; TW T+2 never deducts acc_balance on submit/fill.
+            if (ctx.market() != core::Market::TW) {
+                if (gate.broker_available) {
+                    bc.last_observed_avail = gate.broker_available;
+                    bc.last_observed_earmark = gate.broker_earmark;
+                }
+                bc.erase(o.id);
+                bc.post_snap.emplace_back(o.id, PostSnapBuy{est.gross, est.net_settlement, o.quantity, ctx.mono_ms(),
+                                                            gate.broker_available, false});
             }
-            bc.erase(o.id);
-            bc.post_snap.emplace_back(o.id, PostSnapBuy{est.gross, est.net_settlement, o.quantity, ctx.mono_ms(),
-                                                        gate.broker_available, false});
         }
     }
     ctx.touch();

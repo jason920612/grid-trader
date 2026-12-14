@@ -43,6 +43,7 @@ struct UsSnapshotFlags {
     std::int64_t ts_utc_ms{0};  // now when ts is missing / unparseable
     bool ts_valid{false};
     bool is_stale{true};
+    bool non_realtime{false};
     bool extended{false};
     bool rth_session_ready{false};
     bool is_halted{false};
@@ -69,6 +70,7 @@ public:
     std::optional<LiveBookEvent> snapshot_book_hint(const std::string& symbol) override;
     std::optional<BestBidAsk> get_best_bid_ask(const std::string& symbol) override;
     std::optional<feeds::Quote> verify_live_snapshot_quote(const std::string& symbol) override;
+    std::optional<QuoteLiveness> quote_liveness(const std::string& symbol) override;
 
     BrokerOrderResult place_order(const BrokerOrderRequest& request) override;
     std::optional<std::vector<BrokerPosition>> list_positions() override;
@@ -125,6 +127,7 @@ private:
     std::string focus_sym_;
     std::string focus_active_sym_;
     bool focus_tick_extra_{false};
+    std::int64_t last_quote_rpc_mono_{0};  // CRO-V-P1-01: updated only on real-time quote.snapshots responses
     std::mutex sub_rpc_mu_;  // P2-01: serializes sync_subscriptions & set_book_focus RPCs strictly outside mutex_
 };
 

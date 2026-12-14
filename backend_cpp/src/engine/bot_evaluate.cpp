@@ -202,7 +202,7 @@ std::vector<EngineEvent> evaluate_bot(EngineContext& ctx, OrderGateway& gw, cons
     // above, yet us_rth_trigger_ok() requires ShioajiUs. Do not erase untradable_since_mono while a held US
     // bot is stuck on non-broker fallback quotes in RTH — alert the operator instead of silently freezing stops.
     if (!tw && !ctx.profile().paper && session.is_rth && bot->total_shares.is_positive() &&
-        !us_rth_trigger_ok(ctx, *quote, session)) {
+        !us_exit_trigger_ok(ctx, *quote, session)) {
         track_untradable(ctx, *bot, *quote, session, events);
     } else {
         ctx.runtime().untradable_since_mono.erase(bot->id);
@@ -244,7 +244,7 @@ std::vector<EngineEvent> evaluate_bot(EngineContext& ctx, OrderGateway& gw, cons
         if (!bot) return events;
     }
     if (hwm_ok) arm_trailing_if_ready(ctx, *bot, eval_price);
-    const bool rth_ready = tw ? tw_live_ready : us_rth_trigger_ok(ctx, *quote, session);
+    const bool rth_ready = tw ? tw_live_ready : us_exit_trigger_ok(ctx, *quote, session);
     append(events, drive_trailing_exit(ctx, gw, bot_id, *quote, session, eval_price, rth_ready));
     return events;
 }

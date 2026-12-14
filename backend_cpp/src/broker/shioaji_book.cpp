@@ -51,10 +51,21 @@ UsSnapshotFlags us_snapshot_flags(const FeedJson& snap, std::int64_t now_utc_ms)
             f.ts_valid = true;
         }
     }
-    f.is_stale = !f.ts_valid || now_utc_ms - f.ts_utc_ms > kUsSnapshotFreshMs || f.ts_utc_ms - now_utc_ms > kUsSnapshotFreshMs;
+    bool non_rt = field(snap, "stale").is_boolean() && field(snap, "stale").get<bool>();
+    if (const FeedJson& fr = field(snap, "freshness"); !non_rt && fr.is_object()) {
+        const auto bad = [](const FeedJson& v) {
+            const std::string s = core::text::ascii_lower(wire_str(v.is_object() ? field(v, "value") : v));
+            return !s.empty() && s != "realtime";
+        };
+        non_rt = (field(fr, "stale").is_boolean() && field(fr, "stale").get<bool>()) ||
+                 (field(fr, "is_realtime").is_boolean() && !field(fr, "is_realtime").get<bool>()) ||
+                 bad(field(fr, "status")) || bad(field(fr, "feed"));
+    }
+    f.non_realtime = non_rt;
+    f.is_stale = non_rt || !f.ts_valid || now_utc_ms - f.ts_utc_ms > kUsSnapshotFreshMs || f.ts_utc_ms - now_utc_ms > kUsSnapshotFreshMs;
     f.extended = us_session_is_extended(snap);
     const auto open = wire_px(field(snap, "open"));
-    f.rth_session_ready = open && open->is_positive() && !f.extended;
+    f.rth_session_ready = open && open->is_positive() && !f.extended && !f.non_realtime;
     const auto tstat = wire_int(field(snap, "tradable_status"));
     f.is_halted = tstat && (*tstat == 2 || *tstat == 3);
     return f;
@@ -154,6 +165,7 @@ std::optional<feeds::Quote> ShioajiUSBroker::parse_snapshot(const std::string& s
     q.high_52w_is_live = live;
     q.rth_session_ready = flags.rth_session_ready;
     q.is_halted = flags.is_halted;
+    q.display_only = flags.non_realtime;
     // P1-01: pure parsing only — caller writes snap_book_ inside store_snapshot() under mutex_.
     if (out_book != nullptr) *out_book = parse_snapshot_book_hint(sym, snap, q.ts_utc_ms, true, q.is_stale);
     return q;
@@ -400,6 +412,7 @@ std::optional<feeds::Quote> ShioajiUSBroker::verify_live_snapshot_quote(const st
     if (!q || !q->price.is_positive()) return std::nullopt;
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     q->is_halted = q->is_halted || halted_.count(sym) != 0 || market_halted_;
+    if (!q->display_only && !q->is_halted) last_quote_rpc_mono_ = deps_.clock.now_mono_ms();
     if (book_hint) snap_book_[sym] = *book_hint;
     if (!q->is_stale && book_hint && !book_hint->bids.empty() && !book_hint->asks.empty()) {
         BestBidAsk bbo;
@@ -530,8 +543,9 @@ std::optional<LiveBookEvent> ShioajiUSBroker::on_bidask(const FeedJson& params) 
     if (ev.bids.empty() && ev.asks.empty()) return std::nullopt;
     if (ev.bids.size() > 1 || ev.asks.size() > 1) ev.depth_levels = static_cast<std::uint8_t>(std::max(ev.bids.size(), ev.asks.size()));
     const std::int64_t mono = deps_.clock.now_mono_ms();
-    last_stream_mono_ = last_ok_mono_ = mono;
+    last_ok_mono_ = mono;
     if (!ev.stale) {
+        if (ev.session != "pre" && ev.session != "post") last_stream_mono_ = mono;
         BestBidAsk bbo;
         if (!ev.bids.empty()) bbo.bid1 = ev.bids.front().price;
         if (!ev.asks.empty()) bbo.ask1 = ev.asks.front().price;
@@ -539,6 +553,43 @@ std::optional<LiveBookEvent> ShioajiUSBroker::on_bidask(const FeedJson& params) 
         last_book_[sym] = bbo;
     }
     return ev;
+}
+
+// CRO-P1-03 + CRO-V-P1-01: decouple US broker quote-channel liveness from per-symbol last-trade timestamps without
+// letting non-quote RPCs (list_positions/refresh_trades) or delayed/future quotes self-certify liveness.
+std::optional<QuoteLiveness> ShioajiUSBroker::quote_liveness(const std::string& symbol) {
+    constexpr std::int64_t kStreamAliveMs = 90'000;
+    const std::string sym = norm(symbol);
+    QuoteLiveness l;
+    const std::int64_t now_mono = deps_.clock.now_mono_ms();
+    const std::int64_t now_utc = deps_.clock.now_utc_ms();
+    const core::CivilDate today_ny = core::to_new_york(now_utc).local.date;
+    bool sym_today = false;
+    bool fresh_book = false;
+    bool fresh_quote_rpc = false;
+    {
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (last_stream_mono_ > 0) l.stream_age_ms = std::max<std::int64_t>(now_mono - last_stream_mono_, 0);
+        if (last_quote_rpc_mono_ > 0 && now_mono - last_quote_rpc_mono_ <= kStreamAliveMs) fresh_quote_rpc = true;
+        if (const auto bit = last_book_.find(sym); bit != last_book_.end() && bit->second.book_age_ms) {
+            const std::int64_t bage = std::max<std::int64_t>(now_mono - *bit->second.book_age_ms, 0);
+            if (bage <= kStreamAliveMs && ((bit->second.bid1 && bit->second.bid1->is_positive()) ||
+                                           (bit->second.ask1 && bit->second.ask1->is_positive()))) {
+                fresh_book = true;
+            }
+        }
+        if (const auto it = snap_cache_.find(sym); it != snap_cache_.end()) {
+            const auto& q = it->second.second;
+            const std::int64_t cage = std::max<std::int64_t>(now_mono - it->second.first, 0);
+            if (cage <= 900'000 && q.rth_session_ready && !q.is_halted && !q.display_only && q.ts_utc_ms > 0 &&
+                q.ts_utc_ms - now_utc <= kUsSnapshotFreshMs && core::to_new_york(q.ts_utc_ms).local.date == today_ny) {
+                sym_today = true;
+            }
+        }
+    }
+    l.stream_alive = is_healthy() && ((l.stream_age_ms && *l.stream_age_ms <= kStreamAliveMs) || fresh_book || fresh_quote_rpc);
+    l.symbol_session_today = sym_today;
+    return l;
 }
 
 }  // namespace gt::broker

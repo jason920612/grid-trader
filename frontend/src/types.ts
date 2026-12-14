@@ -545,6 +545,10 @@ export interface CashReconciliationReport {
   tolerance_usd: number
   auto_synced: boolean
   settlement_fallback?: boolean
+  tw_t0_debit_unconfirmed?: boolean
+  tw_t0_pending_amount_twd?: number
+  tw_t0_pending_side?: 'pay' | 'recv' | ''
+  tw_t0_manual_confirm_recommended?: boolean
   message: string
 }
 

@@ -152,8 +152,13 @@ std::optional<Shares> stale_exit_cap(EngineContext& ctx, const storage::BotConfi
         if (!m) return std::nullopt;
         const auto it = m->find(sym);
         if (it == m->end() || !it->second) return std::nullopt;
-        if (!it->second->is_positive() && odd_lot_yd_truncation_suspect(ctx, sym, free_live)) return std::nullopt;
-        return max_shares(*it->second - fills - live_orders - others_old, Shares{});
+        Shares yd = *it->second;
+        if (const auto ov = tw_verified_odd_lot_yd_override(ctx, sym, yd)) {
+            yd = *ov;
+        } else if (!yd.is_positive() && odd_lot_yd_truncation_suspect(ctx, sym, free_live)) {
+            return std::nullopt;
+        }
+        return max_shares(yd - fills - live_orders - others_old, Shares{});
     };
     auto cap = cap_with(false);
     auto& c = ctx.yd();

@@ -283,7 +283,11 @@ Json trade_custom_etf(EngineContext& ctx, OrderGateway& gw, const std::string& e
     if (!ctx.profile().paper) {
         std::vector<std::string> bad;
         for (const auto& l : plan.legs) {
-            const bool counts = req.action != storage::EtfTradeAction::Sell || l.held_shares.is_positive() || l.planned_shares.is_positive();
+            // CRO-P1-03: never block a whole basket Buy because an unallocated 0-share constituent is momentarily stale;
+            // Sell/Rebalance still verify held or planned legs so basket valuation & exit safety stay intact.
+            const bool counts = req.action == storage::EtfTradeAction::Buy
+                                    ? l.planned_shares.is_positive()
+                                    : (l.held_shares.is_positive() || l.planned_shares.is_positive());
             if (counts && !l.tradable) bad.push_back(l.symbol);
         }
         if (!bad.empty()) {

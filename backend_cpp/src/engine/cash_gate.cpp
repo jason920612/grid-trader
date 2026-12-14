@@ -1,11 +1,10 @@
 // GridTrader route C - M4-A anti-default buying-power hard gate (see cash_gate.hpp).
 #include "engine/cash_gate.hpp"
-
+#include "engine/cash_sync.hpp"
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
 #include "engine/settlement_fallback.hpp"
 #include "market/settlement.hpp"
-
 #include <algorithm>
 
 namespace gt::engine {
@@ -231,42 +230,36 @@ void absorb_post_snap_from_balance(EngineContext& ctx, const broker::BrokerAccou
     const std::optional<Money> new_earmark =
         bal.total_cash ? std::optional<Money>(mmax(*bal.total_cash - avail, Money{})) : std::nullopt;
     if (!c.post_snap.empty()) {
-        const Money drop = c.last_observed_avail ? mmax(*c.last_observed_avail - avail, Money{}) : Money{};
-        Money increase;
-        if (new_earmark && c.last_observed_earmark) {
-            increase = mmax(*new_earmark - *c.last_observed_earmark, Money{});
-        } else if (new_earmark && !c.last_observed_earmark) {
-            increase = *new_earmark;
-        }
-        Money credit = mmax(drop, increase);
-        std::vector<std::pair<std::string, PostSnapBuy>> kept;
-        for (auto& [oid, meta] : c.post_snap) {
-            const Money est_net = meta.est_net.is_zero() ? meta.est_gross : meta.est_net;
-            const bool absorbed = credit >= mmax(meta.est_gross - kFiveCents, Money{});
-            if (!meta.recorded_at_avail) {
-                if (new_earmark && absorbed) {
+        if (!bal.buy_settlements_prefunded) {
+            c.post_snap.clear();  // CRO-P2-01: TW T+2 never deducts acc_balance on order/fill
+        } else {
+            const Money drop = c.last_observed_avail ? mmax(*c.last_observed_avail - avail, Money{}) : Money{};
+            Money increase = new_earmark ? (c.last_observed_earmark ? mmax(*new_earmark - *c.last_observed_earmark, Money{}) : *new_earmark) : Money{};
+            Money credit = mmax(drop, increase);
+            std::vector<std::pair<std::string, PostSnapBuy>> kept;
+            for (auto& [oid, meta] : c.post_snap) {
+                const Money est_net = meta.est_net.is_zero() ? meta.est_gross : meta.est_net;
+                const bool absorbed = credit >= mmax(meta.est_gross - kFiveCents, Money{});
+                if (!meta.recorded_at_avail) {
+                    if (new_earmark && absorbed) {
+                        credit = mmax(credit - (credit >= est_net - kFiveCents ? est_net : meta.est_gross), Money{});
+                        continue;
+                    }
+                    if (meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 60'000) continue;
+                    PostSnapBuy upd = meta;
+                    upd.recorded_at_avail = avail;
+                    kept.emplace_back(oid, upd);
+                    continue;
+                }
+                if (absorbed) {
                     credit = mmax(credit - (credit >= est_net - kFiveCents ? est_net : meta.est_gross), Money{});
                     continue;
                 }
                 if (meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 60'000) continue;
-                PostSnapBuy upd = meta;
-                upd.recorded_at_avail = avail;
-                kept.emplace_back(oid, upd);
-                continue;
+                kept.emplace_back(oid, meta);
             }
-            if (absorbed) {
-                credit = mmax(credit - (credit >= est_net - kFiveCents ? est_net : meta.est_gross), Money{});
-                continue;
-            }
-            if (meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 60'000) continue;
-            // D01-P1-01: prefunded open BUY orders reduce broker available_cash, so !closed_pending_drop MUST stay
-            // unconfirmed until real credit absorption (or order completion/cancel), NEVER auto-expiring at 30s.
-            if (!meta.closed_pending_drop && !bal.buy_settlements_prefunded && now_m - meta.submit_mono_ms >= 30'000) {
-                continue;
-            }
-            kept.emplace_back(oid, meta);
+            c.post_snap = std::move(kept);
         }
-        c.post_snap = std::move(kept);
     }
     c.last_observed_avail = avail;
     c.last_observed_earmark = new_earmark;
@@ -474,7 +467,8 @@ bool has_active_cash_deficit_mismatch(EngineContext& ctx) {
     const Money diff = r.adjusted_diff ? *r.adjusted_diff : r.diff;
     if (!diff.is_negative()) return false;
     const Money tol = mmax(r.tolerance.is_zero() ? Money::from_units(1) : r.tolerance, kCent);
-    const Money hard = mmax(mmax(tol, Money::from_units(25)), mul_frac_2dp(r.local_expected, 1, 1000));
+    const Money floor_min = Money::from_units(ctx.market() == core::Market::TW ? 500 : 25);
+    const Money hard = mmax(mmax(tol, floor_min), mul_frac_2dp(r.local_expected, 1, 1000));
     return diff < -hard;
 }
 
@@ -587,7 +581,9 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     }
     const Money local_expected_total = r2(pools.broker_cash_usd + skimmed);
     const Money tol = mmax(s.cash_reconcile_tolerance_usd.is_zero() ? Money::from_units(1) : s.cash_reconcile_tolerance_usd, kCent);
-    const Money hard_lock_tol = mmax(mmax(tol, Money::from_units(25)), mul_frac_2dp(local_expected_total, 1, 1000));
+    const Money floor_min = Money::from_units(ctx.market() == core::Market::TW ? 500 : 25);
+    const Money tw_fee_hr = ctx.market() == core::Market::TW ? tw_unabsorbed_fee_rebate_headroom(ctx, s, &*bal) : Money{};
+    const Money hard_lock_tol = r2(mmax(mmax(tol, floor_min), mul_frac_2dp(local_expected_total, 1, 1000)) + tw_fee_hr);
     std::pair<Money, Money> recent;
     std::optional<TwCombinedPayable> tw_p;
     const auto compute_tw_p = [&](const broker::BrokerAccountBalance& b) -> std::optional<TwCombinedPayable> {

@@ -23,7 +23,6 @@ using storage::OrderKind;
 constexpr std::int64_t kE8 = 100'000'000;
 
 Json ratio_num(Ratio r) { return storage::codec::raw_to_json(r.raw(), Ratio::kDecimals); }
-std::string py_bool(bool b) { return b ? "True" : "False"; }
 
 // ------------------------------------------------------------------------------------------- fee breakdown
 struct FeeView {
@@ -128,25 +127,6 @@ FeeView compute_fees(EngineContext& ctx, core::Action action, Shares qty, Px pri
 
 // _queued_mkt_buy_reserve_price: order_gateway.hpp (M4-Fix-1 P0-1 shares it with the spot order path).
 
-// _ensure_live_52w_reference (R2-P1-1): a broker quote without a live 52W high borrows the free feed's real one.
-feeds::Quote ensure_live_52w_reference(EngineContext& ctx, const std::string& sym, feeds::Quote q) {
-    if (ctx.profile().paper || q.high_52w_is_live || ctx.market_data() == nullptr) return q;
-    feeds::Quote base;
-    try {
-        base = ctx.market_data()->get_raw_quote_no_override(sym);
-    } catch (const std::exception&) {
-        return q;
-    }
-    if (base.high_52w_is_live && base.source != feeds::QuoteSource::Snapshot && base.high_52w.is_positive()) {
-        q.high_52w = r2(core::max_of(base.high_52w, q.price));
-        q.low_52w = r2(base.low_52w.is_positive() ? core::min_of(base.low_52w, q.price) : q.price);
-        q.drawdown_pct = q.high_52w.is_positive() ? feeds::pct_change(q.price, q.high_52w) : Ratio{};
-        q.prev_close = base.prev_close;
-        q.high_52w_is_live = true;
-    }
-    return q;
-}
-
 Json tranches_json(const std::vector<storage::TrancheState>& v) {
     Json a = Json::array();
     for (const auto& t : v) a.push_back(storage::codec::encode_tranche(t));
@@ -177,7 +157,13 @@ Json preview_etf_bot(EngineContext& ctx, const PreviewBotRequest& req) {
     const storage::CustomEtf etf_def = etf::load_bot_etf(ctx, req.custom_etf_id.value_or(""));
     const etf::EtfMarket m = etf::snapshot_market(ctx, etf_def);
     if (!m.nav_ok) throw EngineError("自組 ETF " + etf_def.ticker + " 目前無法試算：" + m.nav_reason);
-    const Px ref_high = etf::etf_reference_high(ctx, etf_def, m, req.reference_high);
+    Px ref_high = m.nav;
+    try {
+        ref_high = etf::etf_reference_high(ctx, etf_def, m, req.reference_high);
+    } catch (const EngineError&) {
+        if (req.anchor_mode == storage::AnchorMode::SwingHigh) throw;
+        ref_high = m.nav;
+    }
     const Px nav = (req.current_price && req.current_price->is_positive()) ? *req.current_price : m.nav;
     std::map<std::string, Px> prices = m.prices;
     if (nav != m.nav) {
@@ -255,6 +241,25 @@ Json preview_etf_bot(EngineContext& ctx, const PreviewBotRequest& req) {
 
 }  // namespace
 
+// _ensure_live_52w_reference (R2-P1-1 / CRO-P1-04): borrow live 52W high from free feed when broker snapshot omits it.
+feeds::Quote ensure_live_52w_reference(EngineContext& ctx, const std::string& sym, feeds::Quote q) {
+    if (ctx.profile().paper || q.high_52w_is_live || ctx.market_data() == nullptr) return q;
+    feeds::Quote base;
+    try {
+        base = ctx.market_data()->get_raw_quote_no_override(sym);
+    } catch (const std::exception&) {
+        return q;
+    }
+    if (base.high_52w_is_live && base.source != feeds::QuoteSource::Snapshot && base.high_52w.is_positive()) {
+        q.high_52w = r2(core::max_of(base.high_52w, q.price));
+        q.low_52w = r2(base.low_52w.is_positive() ? core::min_of(base.low_52w, q.price) : q.price);
+        q.drawdown_pct = q.high_52w.is_positive() ? feeds::pct_change(q.price, q.high_52w) : Ratio{};
+        q.prev_close = base.prev_close;
+        q.high_52w_is_live = true;
+    }
+    return q;
+}
+
 Shares max_buyable_shares(EngineContext& ctx, Px unit, Money free_cash, Ratio buf_pct, Money other_open_buy_gross,
                           const std::string& symbol, const storage::AppSettings& s) {
     if (!unit.is_positive() || !free_cash.is_positive()) return Shares{};
@@ -319,21 +324,23 @@ Json preview_bot(EngineContext& ctx, const PreviewBotRequest& req) {
     const std::string sym = validate_symbol_for_market(ctx.market(), req.symbol);
     feeds::Quote q = ctx.broker().get_quote(sym);
     const bool has_ref = req.reference_high && req.reference_high->is_positive();
+    const bool needs_live_52w = req.anchor_mode == storage::AnchorMode::SwingHigh;
     if (!ctx.profile().paper && !has_ref) {
         q = ensure_live_52w_reference(ctx, sym, q);
-        if (!q.high_52w_is_live || !q.high_52w.is_positive()) {
-            throw EngineError("無法取得 " + sym + " 真實 52 週高點（source=" + std::string(feeds::to_string(q.source)) +
-                              ", high_52w_is_live=" + py_bool(q.high_52w_is_live) + "），" + std::string(ctx.profile().strict_acct_zh()) +
-                              "試算禁止使用靜態備援高點");
+        if (needs_live_52w && (!q.high_52w_is_live || !q.high_52w.is_positive())) {
+            throw EngineError("暫時無法取得 " + sym + " 的即時 52 週高點，因此「52W 高點回檔」模式暫無法自動試算；"
+                              "行情恢復後將自動解除，您也可改用「深跌階梯加碼」模式或手動輸入參考高點");
         }
     }
+    const Px cur_px = (req.current_price && req.current_price->is_positive()) ? *req.current_price : q.price;
+    const Px auto_ref = (q.high_52w_is_live && q.high_52w.is_positive()) ? core::max_of(q.high_52w, cur_px) : cur_px;
     calc::PreviewInput in;
     in.plan.budget = req.budget_usd;
     in.plan.tranche_weights = req.tranche_weights;
     in.plan.buy_drops_pct = req.buy_drops_pct;
     in.plan.anchor_mode = req.anchor_mode;
-    in.plan.reference_high = has_ref ? *req.reference_high : q.high_52w;
-    in.plan.current_price = (req.current_price && req.current_price->is_positive()) ? *req.current_price : q.price;
+    in.plan.reference_high = has_ref ? *req.reference_high : (ctx.profile().paper ? q.high_52w : auto_ref);
+    in.plan.current_price = cur_px;
     in.plan.fee_rate = calc::effective_buy_fee_rate(ctx.market(), ctx.settings());
     in.plan.market = ctx.market();
     in.plan.symbol = sym;

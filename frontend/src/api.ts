@@ -1096,7 +1096,7 @@ export const api = {
       },
       accountId
     ),
-  syncBrokerBalance: (accountId?: BrokerType) =>
+  syncBrokerBalance: (accountId?: BrokerType, confirmTwT0Settled = false) =>
     request<{
       ok: boolean
       currency: string
@@ -1110,6 +1110,9 @@ export const api = {
       '/api/pools/sync-broker-balance',
       {
         method: 'POST',
+        ...(confirmTwT0Settled
+          ? { body: JSON.stringify({ confirm_tw_t0_settled: true }) }
+          : {}),
       },
       accountId
     ),

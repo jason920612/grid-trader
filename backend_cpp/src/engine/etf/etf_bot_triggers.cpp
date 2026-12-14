@@ -472,7 +472,7 @@ std::vector<EngineEvent> fire_etf_tier(EngineContext& ctx, OrderGateway& gw, con
     for (const auto& [sym, q] : qtys) {
         const auto it = m.quotes.find(sym);
         if (m.prices.count(sym) && it != m.quotes.end() && quote_exit_tradable(ctx, it->second, m.session) &&
-            us_trigger_grade(ctx, it->second, m.session)) {
+            us_exit_trigger_grade(ctx, it->second, m.session)) {
             sendable.emplace_back(sym, q);
         }
     }
@@ -526,16 +526,19 @@ std::vector<EngineEvent> evaluate_etf_bot(EngineContext& ctx, OrderGateway& gw, 
     const Px nav = mkt->nav;
     const std::string before = storage::codec::dump_json(storage::codec::encode_bot(*bot));
     if (etf_rth_ready) {
-        if (!bot->total_shares.is_positive() && bot->anchor_mode == storage::AnchorMode::SwingHigh && nav > bot->reference_high + Px::from_raw(40)) {
+        if (!exit_only && !bot->total_shares.is_positive() && bot->anchor_mode == storage::AnchorMode::SwingHigh &&
+            nav > bot->reference_high + Px::from_raw(40)) {
             bot->reference_high = r2(nav);
             replan_unfired(ctx, *bot, mkt->etf, mkt->prices, nav);
         }
         if (bot->total_shares.is_positive()) {
-            if (r2(nav) > bot->trailing_high_price) bot->trailing_high_price = r2(nav);
-            align_etf_avg_cost(*bot, nav, etf_bot_value(*bot, mkt->prices));
-            rebuild_etf_tiers(*bot);
+            if (!exit_only) {
+                if (r2(nav) > bot->trailing_high_price) bot->trailing_high_price = r2(nav);
+                align_etf_avg_cost(*bot, nav, etf_bot_value(*bot, mkt->prices));
+                rebuild_etf_tiers(*bot);
+                maybe_arm_etf_trailing(*bot, nav);
+            }
             refresh_basket_status(ctx, *bot);
-            maybe_arm_etf_trailing(*bot, nav);
         }
     }
     if (storage::codec::dump_json(storage::codec::encode_bot(*bot)) != before) {
@@ -594,7 +597,7 @@ CreateBotResult create_etf_bot(EngineContext& ctx, OrderGateway& gw, const Creat
     // off-hours accepts genuine closing prices; regular hours need live ones; placeholders and halts never pass
     const std::string blocker = market_blocker(ctx, m, !m.session.is_rth);
     if (!blocker.empty()) throw EngineError("自組 ETF " + etf.ticker + " 目前無法建立機器人：" + blocker);
-    if (ref_error) throw EngineError(*ref_error);
+    if (ref_error && req.anchor_mode == storage::AnchorMode::SwingHigh) throw EngineError(*ref_error);
     TranchePlanArgs a;
     a.budget = req.budget_usd;
     a.weights = req.tranche_weights;

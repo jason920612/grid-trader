@@ -81,6 +81,15 @@ std::optional<feeds::Quote> safe_quote(EngineContext& ctx, const std::string& sy
 // M4-Fix-2 P1-13: the ONE strict trigger-grade flag for trigger STATE transitions (trailing exit armed <-> exiting,
 // proximity staging / withdrawal): live / sim US -> us_rth_trigger_ok; TW and paper accounts -> true (unchanged).
 [[nodiscard]] bool us_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
+// CRO-P1-03: exit/thin-stock counterparts allowing verified same-day US RTH ShioajiUs quotes when broker quote_liveness
+// confirms channel health (prevents 61s no-print deadlocks on stop-loss, trailing exit, SL chase, and ETF/manual sells).
+[[nodiscard]] bool us_exit_trigger_ok(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
+[[nodiscard]] bool us_exit_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
+[[nodiscard]] bool us_thin_rth_tradable(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
+// CRO-P1-02: TW 08:30-09:00 pre-open auction accepts LMT+ROD orders before 09:00 first print using today's fresh
+// contract reference price (matching comp_exec.cpp), instead of blocking on yesterday's Snapshot.ts.
+[[nodiscard]] std::optional<Px> tw_preopen_lmt_reference(EngineContext& ctx, const std::string& sym,
+                                                         const feeds::Quote& q, const market::MarketSessionInfo& s);
 
 // The leg description used in events ("B1" / "TP2").
 [[nodiscard]] std::string leg_name(storage::LegType t, std::int64_t index);

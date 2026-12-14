@@ -271,9 +271,9 @@ std::vector<EngineEvent> process_custom_etf_compensations(EngineContext& ctx, Or
         }
         const auto quote = safe_quote(ctx, item.symbol);
         const bool buy = item.action == core::Action::Buy;
-        // V-P1-13 + P1-02: allow TW limit-down sells via quote_exit_tradable; enforce us_trigger_grade on live US.
-        if (!quote || !(buy ? quote_tradable(ctx, *quote, true) : quote_exit_tradable(ctx, *quote, session)) ||
-            !us_trigger_grade(ctx, *quote, session)) {
+        // V-P1-13 + P1-02 + CRO-P1-03: sell comps allow quote_exit_tradable + us_exit_trigger_grade.
+        if (!quote || !(buy ? (quote_tradable(ctx, *quote, true) && us_trigger_grade(ctx, *quote, session))
+                            : (quote_exit_tradable(ctx, *quote, session) && us_exit_trigger_grade(ctx, *quote, session)))) {
             continue;
         }
         const Px open_px = quote->price;

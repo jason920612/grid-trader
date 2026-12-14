@@ -82,6 +82,9 @@ struct TwCombinedPayable {
     bool has_adjusted_broker_payable{false};
     Money adjusted_broker_receivable;
     bool has_adjusted_broker_receivable{false};
+    Money t0_pending_amount;
+    std::string t0_pending_side;  // "pay" | "recv" | ""
+    bool t0_before_10{false};
 };
 
 // US prefunded settlement helpers moved to us_settlement.hpp.

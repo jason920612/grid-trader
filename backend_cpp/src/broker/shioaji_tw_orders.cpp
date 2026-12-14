@@ -198,9 +198,11 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const 
             }
             const std::string bs_date = norm_date(wire_str(field(row, "date")));
             const auto t = wire_int(field(row, "T"));
+            // CRO-P1-01: expired past rows (date < today) are dirty Shioaji leftovers; never count as future payable.
             // Treat row as T=0 when T==0 OR date equals today's Taipei date (Shioaji can leave T=1 overnight).
+            const bool is_expired_past = !bs_date.empty() && bs_date < today_iso;
             const bool is_past_t0 = past && ((t && *t == 0) || (!bs_date.empty() && bs_date == today_iso));
-            if (!is_past_t0) {
+            if (!is_expired_past && !is_past_t0) {
                 if (amt->is_negative()) pay += -*amt;
                 else if (amt->is_positive()) recv += *amt;
             }

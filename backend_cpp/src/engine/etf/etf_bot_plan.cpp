@@ -101,8 +101,8 @@ std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning
         if (planning) {
             ok = quote_usable_for_offhours(ctx, q);
         } else if (for_exit) {
-            // Wave 2 (A8) + P1-02: one halted leg never freezes exits; live US RTH requires us_trigger_grade.
-            ok = q.is_halted || (quote_exit_tradable(ctx, q, m.session) && (!m.session.is_rth || us_trigger_grade(ctx, q, m.session)));
+            // Wave 2 (A8) + P1-02 + CRO-P1-03: one halted leg never freezes exits; thin live US uses us_exit_trigger_grade.
+            ok = q.is_halted || (quote_exit_tradable(ctx, q, m.session) && (!m.session.is_rth || us_exit_trigger_grade(ctx, q, m.session)));
         } else {
             ok = quote_tradable(ctx, q, m.session.is_rth) && (!m.session.is_rth || us_trigger_grade(ctx, q, m.session));
         }

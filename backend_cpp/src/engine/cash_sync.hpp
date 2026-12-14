@@ -28,9 +28,9 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
                              std::size_t prefetched_positions_checked = 0);
 Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                  std::optional<std::uint64_t> expected_gen, bool allow_confirm_if_other_pools_zero,
-                                 bool manual_bank_sync);
+                                 bool manual_bank_sync, bool confirm_tw_t0_settled = false);
 Json apply_broker_cash_sync(EngineContext& ctx);
-Json sync_broker_balance_to_pools(EngineContext& ctx);
+Json sync_broker_balance_to_pools(EngineContext& ctx, bool confirm_tw_t0_settled = false);
 // Read-only safe withdrawable bank cash (deducting payables, open buy reservations, and separately showing bot reserves).
 Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh = false);
 // Strictly downward live cash alignment when broker net cash < local expected (e.g. external bank withdrawal).
@@ -48,12 +48,21 @@ TwFeeRebateState load_tw_fee_rebate_state(EngineContext& ctx, const storage::App
 bool consume_tw_fee_rebate_budget(EngineContext& ctx, Money shortfall, const TwFeeRebateState& st);
 // D01-P2-04: consume up to `downward_alignment` from TW live monthly-rebate absorption budget inside an active DB txn.
 void mark_tw_fee_rebate_absorbed_up_to(EngineContext& ctx, const storage::AppSettings& s, Money downward_alignment);
-// Shared TW T+2 resting-order sync & unconfirmed-settlement helpers (implemented in tw_settlement.cpp).
+// Shared resting-order sync & TW T=0 settlement confirmation helpers (implemented in tw_settlement.cpp).
+struct RestingSyncPolicy {
+    bool allow_safe_sell{false};
+    bool allow_safe_buy{false};
+};
+RestingSyncPolicy resting_sync_policy(EngineContext& ctx, const broker::BrokerAccountBalance& bal);
 bool tw_resting_sync_allowed(const EngineContext& ctx, const broker::BrokerAccountBalance& bal);
 bool is_tw_resting_order_safe(const storage::OrderRecord& o);
 bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting, const std::vector<storage::OrderRecord>& open_orders);
 bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                              std::uint64_t gen_before, std::string* out_err = nullptr);
+bool confirm_tw_t0_settlement_manually(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                       std::string* out_err = nullptr);
+Money tw_unabsorbed_fee_rebate_headroom(EngineContext& ctx, const storage::AppSettings& s,
+                                        const broker::BrokerAccountBalance* bal = nullptr);
 std::string tw_t0_unconfirmed_message(const EngineContext& ctx, bool for_deficit_ack);
 
 }  // namespace gt::engine

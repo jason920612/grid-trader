@@ -151,9 +151,18 @@ HttpResponse put_pools(AppContext& ctx, const HttpRequest& req, const RouteParam
 
 HttpResponse sync_balance(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
     const BrokerType a = ctx.account_of(req);
+    bool confirm_t0 = false;
+    if (!req.body.empty()) {
+        const Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_object() && body.contains("confirm_tw_t0_settled") && body["confirm_tw_t0_settled"].is_boolean()) {
+            confirm_t0 = body["confirm_tw_t0_settled"].get<bool>();
+        }
+    }
     MutationOptions o;
     o.unknown_outcome_on_timeout = false;
-    Json res = ctx.mutate(a, o, [](engine::EngineContext& e, engine::OrderGateway&) { return engine::sync_broker_balance_to_pools(e); });
+    Json res = ctx.mutate(a, o, [confirm_t0](engine::EngineContext& e, engine::OrderGateway&) {
+        return engine::sync_broker_balance_to_pools(e, confirm_t0);
+    });
     invalidate(ctx, a);
     ctx.refresh(a);
     return ok_json(res);

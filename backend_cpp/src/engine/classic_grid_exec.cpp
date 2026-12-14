@@ -232,7 +232,8 @@ std::vector<EngineEvent> evaluate_classic_grid_bot(EngineContext& ctx, OrderGate
         if (!can_exit) return events;
         exit_only = true;
     }
-    if (!tw && !ctx.profile().paper && session.is_rth && !us_rth_trigger_ok(ctx, *quote, session)) return events;
+    const bool us_ok = exit_only ? us_exit_trigger_ok(ctx, *quote, session) : us_rth_trigger_ok(ctx, *quote, session);
+    if (!tw && !ctx.profile().paper && session.is_rth && !us_ok) return events;
     const Px eval_px = quote->price;
     const bool ca_exit_frozen = tw && is_bot_corp_action_exit_frozen(ctx, *bot);
 

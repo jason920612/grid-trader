@@ -85,7 +85,7 @@ Qtys sell_quantities(EngineContext& ctx, const storage::BotConfig& bot, const Et
         const auto qit = m.quotes.find(sym);
         const bool exit_ok = m.prices.count(sym) != 0 && qit != m.quotes.end() && !qit->second.is_halted &&
                              quote_exit_tradable(ctx, qit->second, m.session) &&
-                             (!m.session.is_rth || us_trigger_grade(ctx, qit->second, m.session));
+                             (!m.session.is_rth || us_exit_trigger_grade(ctx, qit->second, m.session));
         if (exit_ok) {
             out.emplace_back(sym, q);
         } else if (skipped_halted != nullptr) {
@@ -284,7 +284,7 @@ void assert_etf_exit_sendable(EngineContext& ctx, const storage::BotConfig& bot)
         const auto qit = m.quotes.find(c.symbol);
         if (m.prices.count(c.symbol) != 0 && qit != m.quotes.end() && !qit->second.is_halted &&
             quote_exit_tradable(ctx, qit->second, m.session) &&
-            (!m.session.is_rth || us_trigger_grade(ctx, qit->second, m.session))) {
+            (!m.session.is_rth || us_exit_trigger_grade(ctx, qit->second, m.session))) {
             any_sendable = true;
             break;
         }

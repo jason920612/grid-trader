@@ -172,6 +172,7 @@ public:
     }
     std::optional<broker::BrokerAccountBalance> get_account_balance() override {
         ++balance_calls;
+        if (on_balance_call) on_balance_call();
         return balance;
     }
     std::pair<std::optional<Px>, std::optional<Px>> get_price_limits(const std::string&) override { return limits; }
@@ -278,6 +279,7 @@ public:
     std::int64_t session_gen{1};
     std::int64_t resync_completed_calls{0};
     std::function<void()> sync_trigger;
+    std::function<void()> on_balance_call;
     bool live_balance_check{false};
     bool throw_on_place{false};
     bool cancel_throws{false};

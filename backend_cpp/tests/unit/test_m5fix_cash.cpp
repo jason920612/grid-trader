@@ -681,7 +681,7 @@ TEST_SUITE("m5fix.cash") {
         open_ord.tif = storage::TifType::Rod;
         open_ord.quantity = core::Shares::of(36);
         open_ord.limit_price = px("85.5");
-        open_ord.status = core::OrderStatus::Submitted;
+        open_ord.status = core::OrderStatus::PendingSubmit;
         open_ord.created_at = "2026-12-08T01:00:00Z";
         e.ledger->save_order(open_ord);
 

@@ -81,7 +81,7 @@ broker::FeedJson obj(std::initializer_list<std::pair<const char*, broker::FeedJs
 }  // namespace
 
 TEST_SUITE("wave0.p9.fixes") {
-    TEST_CASE("V-01: TW 09:00-09:59 early T=0 debit marks t0_debit_unconfirmed=true and blocks acknowledge_cash_deficit") {
+    TEST_CASE("V-01: TW 09:00-09:59 un-debited T=0 stays unconfirmed, while exact early debit confirms without fake deficit") {
         m4a::Env e(BrokerType::ShioajiTwLive, tpe("2026-12-08", 9, 10), false);
         e.mock->live_balance_check = true;
         e.set_cash(money("1000000"));
@@ -91,12 +91,19 @@ TEST_SUITE("wave0.p9.fixes") {
         e.mock->balance = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 1500000}}, rows, e.ctx->now_ms());
         REQUIRE(e.mock->balance.has_value());
         (void)engine::compute_safe_withdrawable(*e.ctx, true);  // record healthy 09:10 baseline
+        // Before actual bank debit (09:10): T=0 is genuinely unconfirmed and blocks sync & deficit ack
+        const auto tw_pre = engine::tw_combined_payable(*e.ctx, *e.mock->balance, money("500000"));
+        CHECK(tw_pre.t0_debit_unconfirmed);
+        CHECK_THROWS_AS((void)engine::acknowledge_cash_deficit(*e.ctx, "轉出", false, "k-v01-pre"), engine::EngineError);
 
-        // 09:30 bank debits T=0 early while broker settlements() still lists T=0 -500k
+        // 09:30 bank debits T=0 early (exact -500k drop) while broker settlements() still lists T=0 -500k:
+        // exact_drop immediately confirms & persists debit (zero fake deficit), and acknowledge_cash_deficit still refuses.
         e.clock.advance_ms(20 * 60'000);
         e.mock->balance = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 1000000}}, rows, e.ctx->now_ms());
         const auto tw_p = engine::tw_combined_payable(*e.ctx, *e.mock->balance, money("500000"));
-        CHECK(tw_p.t0_debit_unconfirmed);
+        CHECK_FALSE(tw_p.t0_debit_unconfirmed);
+        CHECK(tw_p.has_adjusted_broker_payable);
+        CHECK(tw_p.adjusted_broker_payable == Money{});
         CHECK_THROWS_AS((void)engine::acknowledge_cash_deficit(*e.ctx, "轉出", false, "k-v01"), engine::EngineError);
     }
 

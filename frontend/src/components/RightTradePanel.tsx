@@ -196,6 +196,7 @@ export function RightTradePanel({
   const [spotNote, setSpotNote] = useState('')
   const [queueForOpen, setQueueForOpen] = useState(false)
   const [spotPreview, setSpotPreview] = useState<SpotPreviewResult | null>(null)
+  const [spotPreviewErr, setSpotPreviewErr] = useState<string>('')
   const [spotPreviewSig, setSpotPreviewSig] = useState<string>('')
   const spotPreviewSigRef = useRef<string>('')
   const [spotSubmitting, setSpotSubmitting] = useState(false)
@@ -218,6 +219,7 @@ export function RightTradePanel({
       lastPriceInitSymbolRef.current = ''
       setLimitPrice('')
       setSpotPreview(null)
+      setSpotPreviewErr('')
       setTargetUsd('')
     }
   }, [symbol])
@@ -332,7 +334,7 @@ export function RightTradePanel({
           }
         })
         .catch((e) => {
-          if (!alive || !isEtf) return
+          if (!alive) return
           setBotPreviewErr((e as Error).message || '試算失敗')
           retryTimer = setTimeout(() => setBotPreviewRetry((n) => n + 1), 15_000)
         })
@@ -378,9 +380,8 @@ export function RightTradePanel({
   const shouldPollSpotPreview = Boolean(
     mode === 'spot' &&
       !isEtf &&
-      spotAction === 'BUY' &&
       validInputsForPoll &&
-      (!spotPreview || !spotPreview.sufficient_funds)
+      (!spotPreview || (spotAction === 'BUY' && !spotPreview.sufficient_funds))
   )
   useEffect(() => {
     if (!shouldPollSpotPreview) return
@@ -410,6 +411,7 @@ export function RightTradePanel({
     const reqSig = currentSpotPreviewSig
     if (!priceReady || (orderType === 'LMT' && !(parsedPrice > 0))) {
       setSpotPreview(null)
+      setSpotPreviewErr('')
       setSpotPreviewSig('')
       spotPreviewSigRef.current = ''
       return
@@ -417,6 +419,7 @@ export function RightTradePanel({
     // Immediately invalidate stale preview when inputs diverge so Confirm button disables until fresh preview arrives
     if (spotPreviewSigRef.current !== reqSig) {
       setSpotPreview(null)
+      setSpotPreviewErr('')
       setSpotPreviewSig('')
       spotPreviewSigRef.current = ''
     }
@@ -440,13 +443,15 @@ export function RightTradePanel({
         .then((res) => {
           if (alive && !ctrl.signal.aborted && res.symbol === symbol) {
             setSpotPreview(res)
+            setSpotPreviewErr('')
             setSpotPreviewSig(reqSig)
             spotPreviewSigRef.current = reqSig
           }
         })
-        .catch(() => {
+        .catch((e) => {
           if (alive && !ctrl.signal.aborted) {
             setSpotPreview(null)
+            setSpotPreviewErr((e as Error)?.message || '委託試算暫時無法連線，系統將自動重試')
             setSpotPreviewSig('')
             spotPreviewSigRef.current = ''
           }
@@ -1888,6 +1893,33 @@ export function RightTradePanel({
                           填寫原因並解除警示（如：轉出資金）
                         </button>
                       )}
+                  </div>
+                )}
+
+              {!killSwitch &&
+                !spotPreview &&
+                spotPreviewErr &&
+                validInputsForPoll && (
+                  <div className="space-y-1.5 rounded bg-[#F23645]/15 px-2.5 py-1.5 text-[11px] text-[#FF8A93]">
+                    <div>⚠️ 無法完成委託試算：{spotPreviewErr}（系統每 15 秒自動重試）</div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewRefreshTick((t) => t + 1)}
+                        className="rounded bg-[#2B3139] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#3A424D]"
+                      >
+                        立即重新試算
+                      </button>
+                      {orderType === 'MKT' && spotPreviewErr.includes('限價') && (
+                        <button
+                          type="button"
+                          onClick={() => setOrderType('LMT')}
+                          className="rounded bg-[#F96A24] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#FF7A38]"
+                        >
+                          改用限價單
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 

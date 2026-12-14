@@ -43,9 +43,17 @@ struct TwFeeRebateState {
     std::map<std::string, Money> absorbed_by_date;
     bool kv_corrupt{false};
 };
-TwFeeRebateState load_tw_fee_rebate_state(EngineContext& ctx, const storage::AppSettings& s);
+TwFeeRebateState load_tw_fee_rebate_state(EngineContext& ctx, const storage::AppSettings& s,
+                                          const broker::BrokerAccountBalance* bal = nullptr);
 bool consume_tw_fee_rebate_budget(EngineContext& ctx, Money shortfall, const TwFeeRebateState& st);
 // D01-P2-04: consume up to `downward_alignment` from TW live monthly-rebate absorption budget inside an active DB txn.
 void mark_tw_fee_rebate_absorbed_up_to(EngineContext& ctx, const storage::AppSettings& s, Money downward_alignment);
+// Shared TW T+2 resting-order sync & unconfirmed-settlement helpers (implemented in tw_settlement.cpp).
+bool tw_resting_sync_allowed(const EngineContext& ctx, const broker::BrokerAccountBalance& bal);
+bool is_tw_resting_order_safe(const storage::OrderRecord& o);
+bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting, const std::vector<storage::OrderRecord>& open_orders);
+bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                             std::uint64_t gen_before, std::string* out_err = nullptr);
+std::string tw_t0_unconfirmed_message(const EngineContext& ctx, bool for_deficit_ack);
 
 }  // namespace gt::engine

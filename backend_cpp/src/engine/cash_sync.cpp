@@ -21,48 +21,44 @@ namespace {
 
 Money tolerance_of(const storage::AppSettings& s) { return max_money(s.cash_reconcile_tolerance_usd, kCent); }
 
-// V-P1-02: reject cash-sync overwrite whenever recovery is incomplete, broker is degraded/resyncing, post_snap is
-// non-empty, or any processing comp / in-flight bot leg / corrupt ledger row exists.
-bool check_sync_blockers(EngineContext& ctx, bool allow_paper_unhealthy, std::string* out_reason) {
+// V-P1-02: reject cash-sync overwrite on incomplete recovery, unhealthy broker, blocking post_snap, processing comp,
+// corrupt rows, or ambiguous in-flight legs. TW T+2 post-settlement live accounts allow safe resting orders.
+bool check_sync_blockers(EngineContext& ctx, bool allow_paper_unhealthy, std::string* out_reason, bool allow_tw_resting = false) {
     const auto fail = [&](std::string msg) {
         if (out_reason) *out_reason = std::move(msg);
         return true;
     };
-    if (!allow_paper_unhealthy && !ctx.broker().is_healthy()) {
+    if (!allow_paper_unhealthy && !ctx.broker().is_healthy())
         return fail("券商尚未連線或處於降級／補同步狀態，禁止覆寫本機交割戶餘額以防遲來成交雙重記帳");
-    }
-    if (!ctx.profile().paper && !ctx.recovery_complete()) {
-        return fail("啟動復原尚未完成，禁止此時覆寫本機交割戶餘額");
-    }
-    if (!ctx.balance().post_snap.empty()) {
-        return fail("尚有撮合後待結算之在途餘額變動（post_snap），請重新同步後再試");
-    }
+    if (!ctx.profile().paper && !ctx.recovery_complete()) return fail("啟動復原尚未完成，禁止此時覆寫本機交割戶餘額");
     const auto open_s = ctx.db().list_open_orders_safe();
     const auto rev_s = ctx.db().list_needs_review_orders_safe();
     const auto proc_s = ctx.db().list_compensation_orders_safe(std::string("processing"));
     const auto bots_s = ctx.db().list_bots_safe();
-    if (!open_s.corrupt.empty() || !rev_s.corrupt.empty() || !proc_s.corrupt.empty() || !bots_s.corrupt.empty()) {
+    if (!open_s.corrupt.empty() || !rev_s.corrupt.empty() || !proc_s.corrupt.empty() || !bots_s.corrupt.empty())
         return fail("帳本存在損毀資料列，禁止覆寫本機交割戶餘額以防帳務失真");
+    if (has_blocking_post_snap(ctx, allow_tw_resting, open_s.valid))
+        return fail("剛送出或剛成交的委託正等待券商更新最新餘額，請約 30–60 秒後再試");
+    std::size_t blocking_open = 0;
+    for (const auto& o : open_s.valid) {
+        if (!allow_tw_resting || !is_tw_resting_order_safe(o)) ++blocking_open;
     }
-    if (!open_s.valid.empty() || !rev_s.valid.empty()) {
-        return fail("尚有 " + std::to_string(open_s.valid.size()) + " 筆在途掛單與 " + std::to_string(rev_s.valid.size()) +
+    if (blocking_open > 0 || !rev_s.valid.empty()) {
+        return fail("尚有 " + std::to_string(blocking_open) + " 筆在途掛單與 " + std::to_string(rev_s.valid.size()) +
                     " 筆待核對委託，禁止此時覆寫交割戶餘額以免產生假購買力");
     }
-    if (!proc_s.valid.empty()) {
-        return fail("尚有 " + std::to_string(proc_s.valid.size()) + " 筆執行中之補償單（processing），禁止此時覆寫交割戶餘額");
-    }
+    if (!proc_s.valid.empty())
+        return fail("尚有 " + std::to_string(proc_s.valid.size()) + " 筆預約單正在送出中，請稍候數秒待券商回報後再同步");
     for (const auto& b : bots_s.valid) {
         for (const auto& tr : b.tranches) {
-            if (tr.status == core::TrancheStatus::Staged || tr.status == core::TrancheStatus::Submitted ||
-                tr.status == core::TrancheStatus::CancelPending || tr.status == core::TrancheStatus::Unknown) {
+            if (tr.status == core::TrancheStatus::Staged || tr.status == core::TrancheStatus::CancelPending ||
+                tr.status == core::TrancheStatus::Unknown || (!allow_tw_resting && tr.status == core::TrancheStatus::Submitted))
                 return fail("機器人 " + b.name + " 尚有在途分批委託，禁止此時覆寫交割戶餘額");
-            }
         }
         for (const auto& tp : b.tp_tiers) {
-            if (tp.status == core::TierStatus::Staged || tp.status == core::TierStatus::Submitted ||
-                tp.status == core::TierStatus::CancelPending || tp.status == core::TierStatus::Unknown) {
+            if (tp.status == core::TierStatus::Staged || tp.status == core::TierStatus::CancelPending ||
+                tp.status == core::TierStatus::Unknown || (!allow_tw_resting && tp.status == core::TierStatus::Submitted))
                 return fail("機器人 " + b.name + " 尚有在途停利委託，禁止此時覆寫交割戶餘額");
-            }
         }
     }
     return false;
@@ -151,6 +147,9 @@ SettledTotalEval evaluate_settled_totals(EngineContext& ctx, const AccountProfil
             bp_headroom, res.broker_open, pf_pay);
         if (ev.tw_p && ev.tw_p->has_adjusted_broker_payable) {
             ev.payable = min_money(ev.payable, ev.tw_p->adjusted_broker_payable);
+        }
+        if (ev.tw_p && ev.tw_p->has_adjusted_broker_receivable) {
+            ev.receivable = min_money(ev.receivable, ev.tw_p->adjusted_broker_receivable);
         }
         ev.effective_payable = bnd.effective_payable;
         ev.adjusted = bnd.cash_diff;
@@ -265,6 +264,7 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     CashReport rep;
     rep.tolerance = tol;
     rep.json = base_report(ctx, pools, res.all, tol);
+    const std::uint64_t bal_gen_before = ctx.balance().gen;
     std::optional<broker::BrokerAccountBalance> bal;
     if (!prof.simulated_cash) {
         try {
@@ -371,7 +371,8 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     // Automatically align using the exact settlement-adjusted net cash (sync_eff_total) whenever no in-flight order/race
     // exists and TW T=0 bank debit is not unconfirmed (never hard-block normal T+1 / T+2 settlements).
     const bool tw_t0_clear = !ev.tw_p || !ev.tw_p->t0_debit_unconfirmed;
-    const bool auto_sync_ready = !check_sync_blockers(ctx, prof.paper, nullptr);
+    const bool tw_resting_ok = tw_resting_sync_allowed(ctx, *bal);
+    const bool auto_sync_ready = !check_sync_blockers(ctx, prof.paper, nullptr, tw_resting_ok);
     const Money candidate_cash = r2(ev.sync_eff_total - skimmed);
     const Money sync_delta = r2(candidate_cash - pools.broker_cash_usd);
     const Money min_large_jump = Money::from_units(ctx.market() == core::Market::TW ? 1500 : 50);
@@ -382,9 +383,9 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
                             (bal->buy_settlements_prefunded && bal->total_cash.has_value() && !ev.fills_failed &&
                              !(ev.us_s && ev.us_s->unposted_sell_credit.is_positive()) &&
                              us_fallback_unexplained_hold(ctx, s, res, *bal, ev.effective_payable) <= tol);
-    if ((s.auto_sync_broker_cash || new_live) && auto_sync_ready && fb_auto_ok && mismatch && open_orders == 0 &&
-        needs_review == 0 && !ev.fills_failed && tw_t0_clear && !bal->available_cash.is_negative() && ev.total.is_positive() &&
-        abs_money(sync_delta) > kCent) {
+    if ((s.auto_sync_broker_cash || new_live) && auto_sync_ready && fb_auto_ok && mismatch &&
+        (open_orders == 0 || tw_resting_ok) && needs_review == 0 && !ev.fills_failed && tw_t0_clear &&
+        !bal->available_cash.is_negative() && ev.total.is_positive() && abs_money(sync_delta) > kCent) {
         bool confirmed = true;
         bool confirmed_two_probes = false;
         std::string reject_reason;
@@ -392,6 +393,13 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
             confirmed = confirm_large_auto_sync_probe(ctx, prof, pools, res, confirmed_res, skimmed, local_expected, tol,
                                                       ev.sync_eff_total, using_fallback, *bal, ev, &reject_reason);
             confirmed_two_probes = confirmed;
+        }
+        // CRO-P1-04: recheck resting TW orders after balance IPC(s) so an intraday fill cannot double-book.
+        if (confirmed && tw_resting_ok && (open_orders > 0 || !ctx.db().list_open_orders_safe().valid.empty())) {
+            if (!recheck_tw_resting_orders_after_balance(ctx, *bal, bal_gen_before, &reject_reason) ||
+                check_sync_blockers(ctx, prof.paper, &reject_reason, tw_resting_ok)) {
+                confirmed = false;
+            }
         }
         if (!confirmed) {
             invalidate_live_balance_cache(ctx, true);
@@ -402,9 +410,11 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
                 c.fail_until_mono_ms = ctx.mono_ms() + 10'000;
             }
             const std::string clean_reason = core::text::sanitize_sensitive_text(reject_reason);
-            const std::string alert_msg = "⚠️ 券商自動對帳偵測到大額資金跳動（" + cur + fmt2(pools.broker_cash_usd) + " → " + cur +
+            const std::string alert_prefix =
+                large_jump ? "⚠️ 券商自動對帳偵測到大額資金跳動（" : "⚠️ 券商自動對帳同步前複核未通過（";
+            const std::string alert_msg = alert_prefix + cur + fmt2(pools.broker_cash_usd) + " → " + cur +
                                           fmt2(candidate_cash) + "，差額 " + signed2(sync_delta) +
-                                          "），但二次即時查核未通過（" + clean_reason + "）；已拒絕覆寫本機餘額，下輪自動重查";
+                                          "），原因：" + clean_reason + "；已拒絕覆寫本機餘額，下輪自動重查";
             log_event(core::LogLevel::Info, "cash_auto_sync_rejected_unconfirmed",
                       {{"account", std::string(core::to_string(ctx.account()))},
                        {"currency", std::string(prof.currency())},
@@ -498,14 +508,20 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
             check_cash_block_recovery_after_pool_change(ctx);
         }
     } else if (!using_fallback && ctx.market() == core::Market::TW && !prof.simulated_cash && !prof.paper && auto_sync_ready &&
-               (!ev.tw_p || !ev.tw_p->t0_debit_unconfirmed) && mismatch && open_orders == 0 && needs_review == 0 &&
-               !ev.fills_failed && ev.total.is_positive() && ev.payable > kCent && ev.gate_buy <= ev.payable + kCent &&
-               ev.gate_sell <= ev.receivable + kCent && ev.diff < -tol && abs_money(ev.adjusted - ev.diff) <= kCent &&
-               ev.eff_total >= skimmed - kCent) {
+               (!ev.tw_p || !ev.tw_p->t0_debit_unconfirmed) && mismatch && (open_orders == 0 || tw_resting_ok) &&
+               needs_review == 0 && !ev.fills_failed && ev.total.is_positive() &&
+               ((!bal->settlement_rows.empty() && ev.tw_p && ev.tw_p->has_reconcile_net) ||
+                (bal->settlement_rows.empty() && ev.payable > kCent && ev.gate_buy <= ev.payable + kCent &&
+                 ev.gate_sell <= ev.receivable + kCent)) &&
+               ev.diff < -tol && abs_money(ev.adjusted - ev.diff) <= kCent && ev.eff_total >= skimmed - kCent) {
         try {
-            const TwFeeRebateState tw_st = load_tw_fee_rebate_state(ctx, s);
+            const bool tw_recheck_ok =
+                !(tw_resting_ok && (open_orders > 0 || !ctx.db().list_open_orders_safe().valid.empty())) ||
+                (recheck_tw_resting_orders_after_balance(ctx, *bal, bal_gen_before, nullptr) &&
+                 !check_sync_blockers(ctx, prof.paper, nullptr, tw_resting_ok));
+            const TwFeeRebateState tw_st = load_tw_fee_rebate_state(ctx, s, &*bal);
             const Money shortfall = r2(local_expected - ev.eff_total);
-            if (!tw_st.kv_corrupt) {
+            if (tw_recheck_ok && !tw_st.kv_corrupt) {
                 const Money prev = pools.broker_cash_usd;
                 storage::AccountPools next_pools = pools;
                 next_pools.broker_cash_usd = r2(max_money(ev.eff_total - skimmed, Money{}));
@@ -597,13 +613,17 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
     if (expected_gen && ctx.balance().gen != *expected_gen) {
         throw EngineError("同步期間帳戶資金或委託狀態已變動，請重新點擊「同步永豐銀行」以取得最新餘額");
     }
-    std::string block_reason;
-    if (check_sync_blockers(ctx, prof.paper, &block_reason)) throw EngineError(block_reason);
     if (core::text::ascii_upper(bal.currency) != ccy) {
         throw EngineError("券商回傳幣別為 '" + bal.currency + "'（非 " + ccy + "），已阻斷套用以防幣別錯置");
     }
     if (bal.available_cash.is_negative()) throw EngineError("券商回傳之交割戶可用餘額數值無效，已拒絕同步");
     if (bal.total_cash && bal.total_cash->is_negative()) throw EngineError("券商回傳之交割戶總餘額數值無效，已拒絕同步");
+    // CRO-P1-05: absorb expired/matched post_snap on valid non-zero balances before checking blockers (preserving 0.00 guard).
+    if (!bal.available_cash.is_zero() || (bal.total_cash && !bal.total_cash->is_zero())) {
+        absorb_post_snap_from_balance(ctx, bal);
+    }
+    std::string block_reason;
+    if (check_sync_blockers(ctx, prof.paper, &block_reason, tw_resting_sync_allowed(ctx, bal))) throw EngineError(block_reason);
     bool using_fallback = false;
     if (!bal.settlement_verified) {
         const auto fb = evaluate_settlement_fallback(ctx, bal, {true, true, std::nullopt, 0});
@@ -666,9 +686,7 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
         // V-P1-02: only refuse when TW T=0 bank debit is still physically unconfirmed (10:00 debit ambiguity window);
         // for all normal T+1 / T+2 pending settlements, directly compute exact net post-settlement cash!
         const TwCombinedPayable tw_p = tw_combined_payable(ctx, bal, payable);
-        if (tw_p.t0_debit_unconfirmed) {
-            throw EngineError("台股今日 10:00 交割扣款尚未確認入帳狀態，請待扣款確認後再同步以避免重複扣減");
-        }
+        if (tw_p.t0_debit_unconfirmed) throw EngineError(tw_t0_unconfirmed_message(ctx, false));
         settled_broker_total =
             tw_p.has_reconcile_net ? r2(broker_total + tw_p.net_for_reconcile) : r2(broker_total + receivable - tw_p.recorded);
     } else {
@@ -745,10 +763,11 @@ Json apply_broker_cash_sync(EngineContext& ctx) {
     bool sync_had_err = false;
     (void)sync_broker_orders(ctx, false, true, &sync_had_err);
     if (sync_had_err) throw EngineError("券商委託回報同步異常，禁止此時覆寫交割戶餘額以防遲來成交雙重記帳");
-    std::string block_reason;
-    if (check_sync_blockers(ctx, false, &block_reason)) throw EngineError(block_reason);
+    const std::uint64_t gen = ctx.balance().gen;
     const auto bal = ctx.broker().get_account_balance();
     if (!bal) throw EngineError("目前券商模式未回傳實盤 " + std::string(ctx.profile().currency()) + " 餘額，無法自動套用");
+    std::string recheck_err;
+    if (!recheck_tw_resting_orders_after_balance(ctx, *bal, gen, &recheck_err)) throw EngineError(recheck_err);
     return apply_verified_balance_sync(ctx, *bal, std::nullopt, false, false);
 }
 
@@ -770,6 +789,8 @@ Json sync_broker_balance_to_pools(EngineContext& ctx) {
     const std::uint64_t gen = ctx.balance().gen;
     const auto bal = ctx.broker().get_account_balance();
     if (!bal) throw EngineError("永豐 API 目前未回傳 " + std::string(prof.currency()) + " 銀行交割戶餘額，請確認帳戶權限或稍後重試");
+    std::string recheck_err;
+    if (!recheck_tw_resting_orders_after_balance(ctx, *bal, gen, &recheck_err)) throw EngineError(recheck_err);
     return apply_verified_balance_sync(ctx, *bal, gen, true, true);
 }
 

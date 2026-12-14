@@ -14,11 +14,13 @@ namespace gt::engine {
 void reset_unconfirmed_tw_t0_watch(EngineContext& ctx) {
     if (ctx.market() != core::Market::TW || ctx.db().read_only()) return;
     static constexpr const char* kT0WatchKv = "tw_t0_settlement_watch";
+    static constexpr const char* kT1NextWatchKv = "tw_t1_next_settlement_watch";
     try {
         if (const auto raw = ctx.db().get_kv(kT0WatchKv)) {
             const Json w = Json::parse(*raw, nullptr, false);
             if (!w.is_object() || !w.value("debit_confirmed", false)) ctx.db().delete_kv(kT0WatchKv);
         }
+        ctx.db().delete_kv(kT1NextWatchKv);
     } catch (const std::exception&) {
     }
 }

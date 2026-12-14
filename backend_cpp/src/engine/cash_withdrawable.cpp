@@ -61,18 +61,27 @@ std::string validate_deficit_reason(const std::string& raw) {
     return s;
 }
 
-bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out) {
+bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out, bool allow_tw_resting) {
+    const auto open_s = ctx.db().list_open_orders_safe();
+    if (!open_s.corrupt.empty()) {
+        reason_out = "偵測到 " + std::to_string(open_s.corrupt.size()) + " 筆委託帳本異常列，無法確認在途買進狀態，已拒絕登記資金短少";
+        return true;
+    }
     std::size_t open_buys = 0;
-    for (const auto& o : ctx.db().list_open_orders()) {
-        if (o.action == core::Action::Buy) ++open_buys;
+    for (const auto& o : open_s.valid) {
+        if (o.action == core::Action::Buy && (!allow_tw_resting || !is_tw_resting_order_safe(o))) ++open_buys;
     }
     if (open_buys > 0) {
         reason_out = "尚有 " + std::to_string(open_buys) +
                      " 筆在途買進委託，請先撤單或待成交回報同步完成後再登記資金短少，以免成交重複扣款";
         return true;
     }
-    const auto processing = ctx.db().list_compensation_orders(std::string("processing"));
-    for (const auto& c : processing) {
+    const auto proc_s = ctx.db().list_compensation_orders_safe(std::string("processing"));
+    if (!proc_s.corrupt.empty()) {
+        reason_out = "偵測到異常補償單資料列，已拒絕登記資金短少";
+        return true;
+    }
+    for (const auto& c : proc_s.valid) {
         // V-P1-02: ANY Processing buy comp is actively in flight and MUST unconditionally block deficit acknowledgment.
         if (c.action == core::Action::Buy) {
             reason_out = "尚有正在送出中的買進補償委託，請稍候送單狀態確認後再登記資金短少";
@@ -87,15 +96,16 @@ bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out) {
     }
     for (const auto& b : bots_safe.valid) {
         for (const auto& tr : b.tranches) {
-            if (tr.status == core::TrancheStatus::Staged || tr.status == core::TrancheStatus::Submitted ||
-                tr.status == core::TrancheStatus::CancelPending || tr.status == core::TrancheStatus::Unknown) {
+            if (tr.status == core::TrancheStatus::Staged || tr.status == core::TrancheStatus::CancelPending ||
+                tr.status == core::TrancheStatus::Unknown ||
+                (!allow_tw_resting && tr.status == core::TrancheStatus::Submitted)) {
                 reason_out = "機器人尚有在途買進分批委託，請先確認委託狀態完成後再登記資金短少";
                 return true;
             }
         }
     }
-    if (!ctx.balance().post_snap.empty()) {
-        reason_out = "剛送出之買進委託尚待券商交割餘額確認，請數秒後重試登記資金短少";
+    if (has_blocking_post_snap(ctx, allow_tw_resting, open_s.valid)) {
+        reason_out = "剛送出或剛成交之買進委託尚待券商更新餘額，請約 30–60 秒後再重試登記資金短少";
         return true;
     }
     return false;
@@ -278,8 +288,10 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     out["safe_withdrawable_usd"] = money_json(safe_w);
     out["safe_after_bots_usd"] = money_json(safe_after_bots);
     out["effective_broker_cash_usd"] = money_json(r2(local_expected + bnd.cash_diff));
+    const Money disp_receivable =
+        (tw_p && tw_p->has_adjusted_broker_receivable) ? tw_p->adjusted_broker_receivable : receivable;
     out["pending_payable_usd"] = money_json(safe_payable);
-    out["pending_receivable_usd"] = money_json(receivable);
+    out["pending_receivable_usd"] = money_json(disp_receivable);
     out["cash_diff_usd"] = money_json(bnd.cash_diff);
     out["note"] = using_fallback
                       ? "券商未交割明細端點暫時異常，已改以即時餘額、委託紀錄、持倉與本機帳本補償試算（背景持續自動重試恢復）"
@@ -324,10 +336,9 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
     if (!review.empty()) {
         throw EngineError("尚有 " + std::to_string(review.size()) + " 筆待核對委託，請先確認成交結果後再對齊資金短少");
     }
-    std::string in_flight_err;
-    if (has_in_flight_buy_activity(ctx, in_flight_err)) throw EngineError(in_flight_err);
 
     const std::string ccy(prof.currency()), cur(prof.cur()), settle(prof.settle_label());
+    const std::uint64_t bal_gen_before = ctx.balance().gen;
     std::optional<broker::BrokerAccountBalance> bal;
     try {
         bal = ctx.broker().get_account_balance();
@@ -341,6 +352,14 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
     if (bal->available_cash.is_negative() || (bal->total_cash && bal->total_cash->is_negative())) {
         throw EngineError("券商回傳之交割戶餘額數值無效，已拒絕操作");
     }
+    // CRO-P1-05 & CRO-P1-06: recheck TW resting orders + absorb post_snap on valid non-zero balance before in-flight check.
+    std::string recheck_err;
+    if (!recheck_tw_resting_orders_after_balance(ctx, *bal, bal_gen_before, &recheck_err)) throw EngineError(recheck_err);
+    if (!bal->available_cash.is_zero() || (bal->total_cash && !bal->total_cash->is_zero())) {
+        absorb_post_snap_from_balance(ctx, *bal);
+    }
+    std::string in_flight_err;
+    if (has_in_flight_buy_activity(ctx, in_flight_err, tw_resting_sync_allowed(ctx, *bal))) throw EngineError(in_flight_err);
     bool using_fallback = false;
     if (!bal->settlement_verified) {
         const auto fb = evaluate_settlement_fallback(ctx, *bal, {true, true, std::nullopt, 0});
@@ -368,9 +387,7 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
         const Money pend0 = r2(bal->pending_settlement);
         const Money pay0 = r2(max_money(bal->pending_payable, max_money(-pend0, Money{})));
         tw_p = tw_combined_payable(ctx, *bal, pay0);
-        if (tw_p->t0_debit_unconfirmed) {
-            throw EngineError("台股今日 10:00 T+2 交割扣款尚未確認完成，為防重複扣帳或誤解違約鎖定，請待扣款確認或次一交易日後再登記短少原因");
-        }
+        if (tw_p->t0_debit_unconfirmed) throw EngineError(tw_t0_unconfirmed_message(ctx, true));
     }
     const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, *bal);
     const Money recv = r2(max_money(bal->pending_receivable, max_money(r2(bal->pending_settlement), Money{})));

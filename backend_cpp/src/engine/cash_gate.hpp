@@ -80,6 +80,8 @@ struct TwCombinedPayable {
     bool t0_debit_unconfirmed{false};  // V-P0-01 + V-P1-01: post-10:00 T=0 debit not yet confirmed -> refuse deficit ack
     Money adjusted_broker_payable;
     bool has_adjusted_broker_payable{false};
+    Money adjusted_broker_receivable;
+    bool has_adjusted_broker_receivable{false};
 };
 
 // US prefunded settlement helpers moved to us_settlement.hpp.

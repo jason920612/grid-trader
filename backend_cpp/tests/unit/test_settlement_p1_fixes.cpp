@@ -3,6 +3,7 @@
 #include "core/log.hpp"
 #include "engine/cash_gate.hpp"
 #include "engine/cash_sync.hpp"
+#include "engine/order_gateway.hpp"
 #include "engine/reconcile.hpp"
 #include "engine/settlement_fallback.hpp"
 #include "engine/us_settlement.hpp"
@@ -222,6 +223,7 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         };
 
         // 1) 00:05 CST: bank=82,560 while Shioaji still labels 2026/12/14 with T=1 -> MUST NOT double-count inside watch!
+        //    Before actual bank debit, T=0 is genuinely unconfirmed and MUST block balance sync.
         tw.mock->balance = make_tw_t1_stale(82560);
         const auto rep_pre = engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
         CHECK(rep_pre.adjusted_diff.value_or(money("-99")) == Money{});
@@ -231,8 +233,11 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         CHECK(w_json["pre_10_bank_raw"].get<std::int64_t>() == 825600000);
         CHECK(w_json["t0_drop_tol_raw"].get<std::int64_t>() == 50000);
         CHECK_FALSE(w_json["pre_10_had_deficit"].get<bool>());
+        CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*tw.ctx, *tw.mock->balance, std::nullopt, false, true),
+                        engine::EngineError);
 
         // 2) 01:39 CST: SinoPac Bank debits 25,964 -> acc_balance drops 82,560 -> 56,596 while T=1 row stays!
+        //    Exact -25,964 drop immediately confirms & persists debit_confirmed=true!
         tw.clock.set_utc_ms(tpe("2026-12-14", 1, 39));
         tw.mock->balance = make_tw_t1_stale(56596);
         engine::invalidate_live_balance_cache(*tw.ctx);
@@ -241,21 +246,57 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         CHECK(rep_0139.adjusted_diff.value_or(money("-99")) == Money{});
         CHECK(rep_0139.json["effective_broker_cash_usd"].get<double>() == doctest::Approx(56596.0));
         CHECK(rep_0139.json["pending_payable_usd"].get<double>() == doctest::Approx(0.0));
+        const auto w_0139 = tw.ctx->db().get_kv("tw_t0_settlement_watch");
+        REQUIRE(w_0139.has_value());
+        CHECK(Json::parse(*w_0139)["debit_confirmed"].get<bool>());
 
-        // 3) 09:05 CST live market open: 40,000 TWD buy MUST pass (not docked by already-debited 25,964!),
-        //    while V-01 keeps t0_debit_unconfirmed=true before 10:00 CST so cash sync / ack remain blocked.
-        tw.clock.set_utc_ms(tpe("2026-12-14", 9, 5));
-        tw.mock->balance = make_tw_t1_stale(56596);
-        const auto g_0905 = engine::evaluate_buy_cash_gate(*tw.ctx, money("40000"));
-        CHECK(g_0905.allowed);
-        CHECK(g_0905.effective_free == money("56596.00"));
-        const auto p_0905 = engine::tw_combined_payable(*tw.ctx, *tw.mock->balance, money("25964"));
-        CHECK(p_0905.t0_debit_unconfirmed);
-        CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*tw.ctx, *tw.mock->balance, std::nullopt, false, true),
-                        engine::EngineError);
+        // 3) 09:09 CST: user deposits +30,000 TWD (56,596 -> 86,596) while resting TW grid Submitted order sits open!
+        //    MUST NOT overwrite watch or re-deduct 25,964, AND sync_broker_balance_to_pools MUST succeed immediately!
+        tw.clock.set_utc_ms(tpe("2026-12-14", 9, 9));
+        tw.mock->balance = make_tw_t1_stale(86596);
+        storage::OrderRecord resting;
+        resting.id = "ord-tw-grid-rest";
+        resting.broker_order_id = "0e89974d";
+        resting.broker_type = BrokerType::ShioajiTwLive;
+        resting.symbol = "0050";
+        resting.action = core::Action::Buy;
+        resting.order_type = storage::OrderKind::Lmt;
+        resting.tif = storage::TifType::Rod;
+        resting.quantity = core::Shares::of(36);
+        resting.limit_price = px("85.50");
+        resting.notional_usd = money("3078.00");
+        resting.fee_usd = money("1.00");
+        resting.status = core::OrderStatus::Submitted;
+        resting.created_at = tw.ctx->now_iso();
+        resting.updated_at = tw.ctx->now_iso();
+        tw.ctx->db().save_order(resting);
+        broker::BrokerTradeStatus resting_tr;
+        resting_tr.broker_order_id = "0e89974d";
+        resting_tr.symbol = "0050";
+        resting_tr.action = core::Action::Buy;
+        resting_tr.status = broker::TradeStatus::Submitted;
+        resting_tr.order_qty = core::Shares::of(36);
+        tw.mock->statuses["0e89974d"] = resting_tr;
+        tw.mock->all_trades.push_back(resting_tr);
+        tw.ctx->set_recovery_complete(true);
+        engine::invalidate_live_balance_cache(*tw.ctx);
+        const auto g_0909 = engine::evaluate_buy_cash_gate(*tw.ctx, money("40000"));
+        CHECK(g_0909.allowed);
+        const auto p_0909 = engine::tw_combined_payable(*tw.ctx, *tw.mock->balance, money("25964"));
+        CHECK_FALSE(p_0909.t0_debit_unconfirmed);
+        CHECK(p_0909.adjusted_broker_payable == Money{});
+        const auto synced = engine::sync_broker_balance_to_pools(*tw.ctx);
+        CHECK(synced["ok"].get<bool>());
+        CHECK(tw.ctx->pools().broker_cash_usd == money("86596.00"));
+        // Restore local cash to 56,596 and close resting order for Steps 4-6 continuity.
+        resting.status = core::OrderStatus::Cancelled;
+        tw.ctx->db().save_order(resting);
+        tw.mock->statuses.erase("0e89974d");
+        tw.mock->all_trades.clear();
+        tw.set_cash(money("56596.00"));
 
         // 4) 10:05 CST: even if Shioaji STILL tags 2026/12/14 as T=1, parse_tw_balance skips past T=0,
-        //    watch confirms debit_confirmed=true & records 2026-12-14 in tw_t0_confirmed_dates.
+        //    watch keeps debit_confirmed=true & records 2026-12-14 in tw_t0_confirmed_dates.
         tw.clock.set_utc_ms(tpe("2026-12-14", 10, 5));
         tw.mock->balance = make_tw_t1_stale(56596);
         CHECK(tw.mock->balance->pending_payable == Money{});
@@ -350,6 +391,368 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         CHECK_FALSE(gate_1005.allowed);
         CHECK(gate_1005.block_code == engine::BlockCode::CashMismatch);
         CHECK(gate_1005.reason.find("30,632.00") != std::string::npos);
+    }
+
+    // Part C: TW resting-order sync safety boundaries — ambiguous/in-flight TW orders & US prefunded open orders STILL block!
+    {
+        m4a::Env tw_s(BrokerType::ShioajiTwLive, tpe("2026-12-14", 9, 15), false);
+        tw_s.mock->live_balance_check = true;
+        tw_s.ctx->set_recovery_complete(true);
+        tw_s.set_cash(money("35730.00"));
+        auto bal = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 86596}}, broker::FeedJson::array(),
+                                            tw_s.ctx->now_ms());
+        REQUIRE(bal.has_value());
+        tw_s.mock->balance = *bal;
+
+        const auto mk_ord = [&](const std::string& id, const std::string& bid, core::OrderStatus st) {
+            storage::OrderRecord o;
+            o.id = id;
+            o.broker_order_id = bid;
+            o.broker_type = BrokerType::ShioajiTwLive;
+            o.symbol = "0050";
+            o.action = core::Action::Buy;
+            o.order_type = storage::OrderKind::Lmt;
+            o.tif = storage::TifType::Rod;
+            o.quantity = core::Shares::of(70);
+            o.limit_price = px("85.00");
+            o.notional_usd = money("5950.00");
+            o.fee_usd = money("1.00");
+            o.status = st;
+            o.created_at = tw_s.ctx->now_iso();
+            o.updated_at = tw_s.ctx->now_iso();
+            return o;
+        };
+
+        // 1) Ambiguous statuses MUST block sync on TW live
+        for (const auto st : {core::OrderStatus::PendingSubmit, core::OrderStatus::Unknown, core::OrderStatus::CancelPending}) {
+            auto o = mk_ord("ord-ambig", "b-ambig", st);
+            tw_s.ctx->db().save_order(o);
+            CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*tw_s.ctx, *bal, std::nullopt, true, true),
+                            engine::EngineError);
+            o.status = core::OrderStatus::Cancelled;
+            tw_s.ctx->db().save_order(o);
+        }
+
+        // 2) PartiallyFilled with tentative_fill_price=true MUST block; tentative_fill_price=false MUST allow
+        auto pf = mk_ord("ord-pf", "b-pf", core::OrderStatus::PartiallyFilled);
+        pf.filled_quantity = core::Shares::of(20);
+        pf.tentative_fill_price = true;
+        tw_s.ctx->db().save_order(pf);
+        CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*tw_s.ctx, *bal, std::nullopt, true, true),
+                        engine::EngineError);
+
+        // 3) Missing total_cash MUST block when resting orders exist (prevents raw_avail + confirmed_res cash minting)
+        pf.tentative_fill_price = false;
+        tw_s.ctx->db().save_order(pf);
+        auto bal_no_tot = *bal;
+        bal_no_tot.total_cash.reset();
+        CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*tw_s.ctx, bal_no_tot, std::nullopt, true, true),
+                        engine::EngineError);
+
+        // 4) Confirmed PartiallyFilled + valid total_cash succeeds on TW live
+        broker::BrokerTradeStatus pf_tr;
+        pf_tr.broker_order_id = "b-pf";
+        pf_tr.symbol = "0050";
+        pf_tr.action = core::Action::Buy;
+        pf_tr.status = broker::TradeStatus::PartiallyFilled;
+        pf_tr.order_qty = core::Shares::of(70);
+        pf_tr.filled_qty = core::Shares::of(20);
+        pf_tr.avg_fill_price = px("85.00");
+        tw_s.mock->statuses["b-pf"] = pf_tr;
+        tw_s.mock->all_trades.push_back(pf_tr);
+        const auto ok_pf = engine::sync_broker_balance_to_pools(*tw_s.ctx);
+        CHECK(ok_pf["ok"].get<bool>());
+        CHECK(tw_s.ctx->pools().broker_cash_usd == money("86596.00"));
+
+        // 5) US prefunded live account with resting Submitted order MUST still block sync!
+        m4a::Env us_s(BrokerType::ShioajiLive, ny("2026-12-14", 10, 0), false);
+        us_s.mock->live_balance_check = true;
+        us_s.ctx->set_recovery_complete(true);
+        us_s.set_cash(money("20000.00"));
+        broker::BrokerAccountBalance us_bal;
+        us_bal.currency = "USD";
+        us_bal.settlement_verified = true;
+        us_bal.buy_settlements_prefunded = true;
+        us_bal.total_cash = money("22000.00");
+        us_bal.available_cash = money("17000.00");
+        us_s.mock->balance = us_bal;
+        auto uso = mk_ord("ord-us-rest", "b-us", core::OrderStatus::Submitted);
+        uso.broker_type = BrokerType::ShioajiLive;
+        uso.symbol = "AAPL";
+        us_s.ctx->db().save_order(uso);
+        CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*us_s.ctx, us_bal, std::nullopt, true, true),
+                        engine::EngineError);
+    }
+}
+
+TEST_CASE("CRO-P1-01..06: TW T=0 SELL credit watch, monthly-rebate netting, T-1 baseline, TOCTOU recheck, OrderGateway post_snap, and deficit ack") {
+    // 1) CRO-P1-01: TW T=0 net SELL receivable (+50,000) early bank credit & next-day lingering positive row NEVER mint cash!
+    {
+        m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-14", 0, 5), false);
+        tw.settings.strict_live_balance_check = true;
+        tw.settings.auto_sync_broker_cash = true;
+        tw.mock->live_balance_check = true;
+        tw.ctx->set_recovery_complete(true);
+        // Thu 2026-12-10 SELL 50,000 net -> settles Mon 2026-12-14; local already credited 50k -> 100k.
+        add_fill(tw, "ord-sell-dec10", core::Action::Sell, "0050", 500, "100.00", "100.00", "50000.00", "0.00",
+                 "2026-12-10", "2026-12-10T01:05:00Z");
+        tw.set_cash(money("100000.00"));
+        const auto rows_sell = broker::FeedJson::array(
+            {broker::FeedJson{{"date", "2026/12/14"}, {"amount", 50000}, {"T", 0}}});
+
+        // 00:05 CST: bank still 50,000 (not yet credited) -> watch recorded, t0_debit_unconfirmed=true blocks sync.
+        auto b_pre = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 50000}}, rows_sell, tw.ctx->now_ms());
+        REQUIRE(b_pre.has_value());
+        tw.mock->balance = *b_pre;
+        const auto rep_pre = engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        CHECK(rep_pre.status == "matched");
+        CHECK(tw.ctx->pools().broker_cash_usd == money("100000.00"));
+        CHECK_THROWS_AS((void)engine::sync_broker_balance_to_pools(*tw.ctx), engine::EngineError);
+
+        // 01:39 CST: bank credits +50,000 early (50,000 -> 100,000) while settlements() still lists +50,000!
+        // MUST confirm credit & exclude +50,000 so cash stays 100,000 (NEVER minted to 150,000!).
+        tw.clock.set_utc_ms(tpe("2026-12-14", 1, 39));
+        auto b_cred = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 100000}}, rows_sell, tw.ctx->now_ms());
+        REQUIRE(b_cred.has_value());
+        tw.mock->balance = *b_cred;
+        engine::invalidate_live_balance_cache(*tw.ctx);
+        const auto rep_cred = engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        CHECK(rep_cred.status == "matched");
+        CHECK(tw.ctx->pools().broker_cash_usd == money("100000.00"));
+        const auto sync_ok = engine::sync_broker_balance_to_pools(*tw.ctx);
+        CHECK(sync_ok["ok"].get<bool>());
+        CHECK(tw.ctx->pools().broker_cash_usd == money("100000.00"));
+
+        // Next day 2026-12-15 00:10 CST: lingering positive row {2026/12/14, +50000, T:-1} MUST be excluded!
+        tw.clock.set_utc_ms(tpe("2026-12-15", 0, 10));
+        auto b_next = broker::parse_tw_balance(
+            broker::FeedJson{{"acc_balance", 100000}},
+            broker::FeedJson::array({broker::FeedJson{{"date", "2026/12/14"}, {"amount", 50000}, {"T", -1}}}),
+            tw.ctx->now_ms());
+        REQUIRE(b_next.has_value());
+        tw.mock->balance = *b_next;
+        engine::invalidate_live_balance_cache(*tw.ctx);
+        const auto rep_next = engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        CHECK(rep_next.status == "matched");
+        CHECK(tw.ctx->pools().broker_cash_usd == money("100000.00"));
+    }
+
+    // 2) CRO-P1-02: Same-day BUY + SELL netting with monthly-rebate discount (0.28) confirms 01:39 debit & absorbs fee diff!
+    {
+        m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-14", 0, 5), false);
+        tw.settings.strict_live_balance_check = true;
+        tw.settings.auto_sync_broker_cash = false;
+        tw.settings.tw_fee_discount = ratio("0.28");
+        tw.mock->live_balance_check = true;
+        tw.ctx->set_recovery_complete(true);
+        // Thu 2026-12-10: BUY 100,000 (rec fee 39, stat 142) + SELL 50,000 (rec fee 19, stat 71, tax 150)
+        // Netted broker T+2 settlement = -(100,142) + (50,000 - 71 - 150) = -50,363; fee diff = 155.
+        add_fill(tw, "ord-net-b", core::Action::Buy, "0050", 1000, "100.00", "100.00", "100000.00", "39.00",
+                 "2026-12-10", "2026-12-10T01:05:00Z");
+        add_fill(tw, "ord-net-s", core::Action::Sell, "0050", 500, "100.00", "100.00", "50000.00", "169.00",
+                 "2026-12-10", "2026-12-10T01:10:00Z");
+        // Local cash reflects discounted fees (100,000 - 100,039 + 49,831 = 49,792), while bank before debit is 100,000!
+        tw.set_cash(money("49792.00"));
+        const auto rows_net = broker::FeedJson::array(
+            {broker::FeedJson{{"date", "2026/12/14"}, {"amount", -50363}, {"T", 0}}});
+
+        auto b_pre = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 100000}}, rows_net, tw.ctx->now_ms());
+        REQUIRE(b_pre.has_value());
+        tw.mock->balance = *b_pre;
+        (void)engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        const auto w0 = tw.ctx->db().get_kv("tw_t0_settlement_watch");
+        REQUIRE(w0.has_value());
+        CHECK_FALSE(Json::parse(*w0)["pre_10_had_deficit"].get<bool>());  // fee diff 155 within surplus_tol!
+
+        // 01:39 CST: bank debits exact -50,363 (100,000 -> 49,637) -> immediately confirmed (no all-day lock)!
+        tw.clock.set_utc_ms(tpe("2026-12-14", 1, 39));
+        auto b_post = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 49637}}, rows_net, tw.ctx->now_ms());
+        REQUIRE(b_post.has_value());
+        tw.mock->balance = *b_post;
+        engine::invalidate_live_balance_cache(*tw.ctx);
+        const auto p_post = engine::tw_combined_payable(*tw.ctx, *b_post, b_post->pending_payable);
+        CHECK_FALSE(p_post.t0_debit_unconfirmed);
+        CHECK(p_post.adjusted_broker_payable == Money{});
+        // Netted fee-rebate auto-alignment (cash_sync.cpp) also absorbs the 155 statutory-vs-discounted gap!
+        const auto rep_abs = engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        CHECK(rep_abs.status == "synced");
+        CHECK(tw.ctx->pools().broker_cash_usd == money("49637.00"));
+    }
+
+    // 3) CRO-P1-03: T-1 baseline survives full 00:00-08:30 overnight outage; post-10:00 message never lies about "before 10:00"!
+    {
+        m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-11", 18, 0), false);
+        tw.settings.strict_live_balance_check = true;
+        tw.mock->live_balance_check = true;
+        add_fill(tw, "ord-t1-base", core::Action::Buy, "0050", 280, "92.60", "92.60", "25928.00", "7.00",
+                 "2026-12-10", "2026-12-10T01:02:01Z");
+        tw.set_cash(money("56596.00"));
+        const auto rows_mon = broker::FeedJson::array(
+            {broker::FeedJson{{"date", "2026/12/14"}, {"amount", -25964}, {"T", 1}}});
+        auto b_fri = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 82560}}, rows_mon, tw.ctx->now_ms());
+        REQUIRE(b_fri.has_value());
+        tw.mock->balance = *b_fri;
+        (void)engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        REQUIRE(tw.ctx->db().get_kv("tw_t1_next_settlement_watch").has_value());
+
+        // Skip ALL of 00:00-08:30 CST on Mon 2026-12-14 -> first poll at 08:30 sees bank already debited to 56,596!
+        tw.clock.set_utc_ms(tpe("2026-12-14", 8, 30));
+        auto b_mon = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 56596}}, rows_mon, tw.ctx->now_ms());
+        REQUIRE(b_mon.has_value());
+        tw.mock->balance = *b_mon;
+        engine::invalidate_live_balance_cache(*tw.ctx);
+        const auto p_mon = engine::tw_combined_payable(*tw.ctx, *b_mon, b_mon->pending_payable);
+        CHECK_FALSE(p_mon.t0_debit_unconfirmed);
+        CHECK(p_mon.adjusted_broker_payable == Money{});
+
+        // Verify post-10:00 wording does NOT claim "上午 10:00 前自動確認"
+        tw.clock.set_utc_ms(tpe("2026-12-14", 10, 30));
+        const std::string msg_post10 = engine::tw_t0_unconfirmed_message(*tw.ctx, false);
+        CHECK(msg_post10.find("已逾 10:00") != std::string::npos);
+        CHECK(msg_post10.find("上午 10:00 前自動確認") == std::string::npos);
+    }
+
+    // 4) CRO-P1-04: build_cash_report auto-sync MUST abort overwrite if TW resting order fills during get_account_balance()!
+    {
+        m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-14", 9, 20), false);
+        tw.settings.strict_live_balance_check = true;
+        tw.settings.auto_sync_broker_cash = true;
+        tw.mock->live_balance_check = true;
+        tw.ctx->set_recovery_complete(true);
+        tw.set_cash(money("50000.00"));
+        storage::OrderRecord o;
+        o.id = "ord-race-tw";
+        o.broker_order_id = "b-race";
+        o.broker_type = BrokerType::ShioajiTwLive;
+        o.symbol = "0050";
+        o.action = core::Action::Buy;
+        o.order_type = storage::OrderKind::Lmt;
+        o.tif = storage::TifType::Rod;
+        o.quantity = Shares::of(10);
+        o.limit_price = px("90.00");
+        o.notional_usd = money("900.00");
+        o.fee_usd = money("1.00");
+        o.status = core::OrderStatus::Submitted;
+        o.created_at = tw.ctx->now_iso();
+        o.updated_at = tw.ctx->now_iso();
+        tw.ctx->db().save_order(o);
+        tw.mock->set_status("b-race", broker::TradeStatus::Submitted, 10, 0, std::nullopt, "0050", core::Action::Buy);
+        tw.mock->all_trades = {tw.mock->statuses["b-race"]};
+
+        // Broker balance differs by +500 (small auto-sync jump), but during get_account_balance() the order fills!
+        auto bal = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 50500}}, broker::FeedJson::array(),
+                                            tw.ctx->now_ms());
+        REQUIRE(bal.has_value());
+        tw.mock->balance = *bal;
+        tw.mock->on_balance_call = [&] {
+            tw.mock->set_status("b-race", broker::TradeStatus::Filled, 10, 10, px("90.00"), "0050", core::Action::Buy);
+            tw.mock->all_trades = {tw.mock->statuses["b-race"]};
+        };
+        const auto rep = engine::build_cash_report(*tw.ctx, tw.settings, 1, 0);
+        CHECK_FALSE(rep.json.value("auto_synced", false));
+        // Cash reflects ONLY the fill deduction (50,000 - 901 = 49,099), NEVER overwritten to 50,500!
+        CHECK(tw.ctx->pools().broker_cash_usd < money("50000.00"));
+    }
+
+    // 5) CRO-P1-05 & CRO-P1-06: Real OrderGateway TW resting order (writing post_snap) allows BOTH sync AND acknowledge_cash_deficit!
+    {
+        m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-14", 9, 25), false);
+        tw.settings.strict_live_balance_check = true;
+        tw.mock->live_balance_check = true;
+        tw.ctx->set_recovery_complete(true);
+        tw.set_cash(money("50000.00"));
+        tw.mock->quotes["0050"] = px("90.00");
+        tw.mock->limits = {px("81.00"), px("99.00")};
+        auto b0 = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 50000}}, broker::FeedJson::array(),
+                                           tw.ctx->now_ms());
+        REQUIRE(b0.has_value());
+        tw.mock->balance = *b0;
+
+        tw.mock->results.push_back(m4a::result(broker::OrderOutcome::Submitted, "b-gw-1"));
+
+        engine::SubmitIntent intent;
+        intent.draft.symbol = "0050";
+        intent.draft.action = core::Action::Buy;
+        intent.draft.quantity = Shares::of(36);
+        intent.draft.order_type = storage::OrderKind::Lmt;
+        intent.draft.tif = storage::TifType::Rod;
+        intent.draft.limit_price = px("85.50");
+        intent.origin = engine::OrderOrigin::Spot;
+        intent.user_action = true;
+        const auto sub = tw.gw->submit(intent);
+        REQUIRE(sub.kind == engine::SubmitKind::Submitted);
+        REQUIRE_FALSE(tw.ctx->balance().post_snap.empty());  // Real post_snap written by OrderGateway!
+
+        tw.mock->set_status("b-gw-1", broker::TradeStatus::Submitted, 36, 0, std::nullopt, "0050", core::Action::Buy);
+        tw.mock->all_trades = {tw.mock->statuses["b-gw-1"]};
+
+        // CRO-P1-05: Deposit +30,000 (50,000 -> 80,000) and sync IMMEDIATELY (< 1s after OrderGateway submit)!
+        auto b_dep = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 80000}}, broker::FeedJson::array(),
+                                              tw.ctx->now_ms());
+        REQUIRE(b_dep.has_value());
+        tw.mock->balance = *b_dep;
+        const auto s_res = engine::sync_broker_balance_to_pools(*tw.ctx);
+        CHECK(s_res["ok"].get<bool>());
+        CHECK(tw.ctx->pools().broker_cash_usd == money("80000.00"));
+
+        // CRO-P1-06: Withdraw -5,000 externally (80,000 -> 75,000) while TW ROD order is still open -> acknowledge_cash_deficit succeeds!
+        auto b_wd = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 75000}}, broker::FeedJson::array(),
+                                             tw.ctx->now_ms());
+        REQUIRE(b_wd.has_value());
+        tw.mock->balance = *b_wd;
+        const auto ack = engine::acknowledge_cash_deficit(*tw.ctx, "轉出生活費", false, "idem-cro-p1-06");
+        CHECK(ack["ok"].get<bool>());
+        CHECK(tw.ctx->pools().broker_cash_usd == money("75000.00"));
+    }
+
+    // 6) CRO-R1-01: TW monthly-rebate (0.28) SELL NT$50,000 confirms 01:39 statutory bank credit (+49,879) &
+    //    post-10:00 unconfirmed SELL with external withdrawal NEVER optimistically adds +S to mask real deficit!
+    {
+        m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-14", 0, 5), false);
+        tw.settings.strict_live_balance_check = true;
+        tw.settings.tw_fee_discount = ratio("0.28");
+        tw.mock->live_balance_check = true;
+        tw.ctx->set_recovery_complete(true);
+        // Thu SELL 500x100 = 50,000; tax=50, discounted comm=19 -> rec_fee=69 (local net=49,931), statutory=+49,879 (diff 52 > 5).
+        add_fill(tw, "ord-r1-sell", core::Action::Sell, "0050", 500, "100.00", "100.00", "50000.00", "69.00",
+                 "2026-12-10", "2026-12-10T01:10:00Z");
+        tw.set_cash(money("99879.00"));  // After Fri fee-rebate alignment (50,000 + 49,879)
+        const auto rows_r1 = broker::FeedJson::array(
+            {broker::FeedJson{{"date", "2026/12/14"}, {"amount", 49879}, {"T", 0}}});
+
+        auto b_pre = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 50000}}, rows_r1, tw.ctx->now_ms());
+        REQUIRE(b_pre.has_value());
+        tw.mock->balance = *b_pre;
+        (void)engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        const auto w0 = tw.ctx->db().get_kv("tw_t0_settlement_watch");
+        REQUIRE(w0.has_value());
+        CHECK(Json::parse(*w0)["t0_pay_raw"].get<std::int64_t>() == money("49879.00").raw());
+
+        // 01:39 CST: bank credits exact +49,879 (50,000 -> 99,879) while Shioaji still keeps T=0 row -> confirms at once!
+        tw.clock.set_utc_ms(tpe("2026-12-14", 1, 39));
+        auto b_post = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 99879}}, rows_r1, tw.ctx->now_ms());
+        REQUIRE(b_post.has_value());
+        tw.mock->balance = *b_post;
+        engine::invalidate_live_balance_cache(*tw.ctx);
+        const auto p_post = engine::tw_combined_payable(*tw.ctx, *b_post, b_post->pending_payable);
+        CHECK_FALSE(p_post.t0_debit_unconfirmed);
+        CHECK(p_post.adjusted_broker_receivable == Money{});
+        const auto rep = engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        CHECK(rep.status == "matched");
+        CHECK(rep.json["effective_broker_cash_usd"].get<double>() == doctest::Approx(99879.0));
+
+        // Post-10:00 unconfirmed SELL + external -10,000 withdrawal (no prior confirm) must expose real -10,000 deficit!
+        tw.ctx->db().delete_kv("tw_t0_settlement_watch");
+        tw.ctx->db().delete_kv("tw_t0_confirmed_dates");
+        tw.clock.set_utc_ms(tpe("2026-12-14", 10, 5));
+        auto b_wd = broker::parse_tw_balance(broker::FeedJson{{"acc_balance", 89879}}, rows_r1, tw.ctx->now_ms());
+        REQUIRE(b_wd.has_value());
+        tw.mock->balance = *b_wd;
+        engine::invalidate_live_balance_cache(*tw.ctx);
+        const auto rep_wd = engine::build_cash_report(*tw.ctx, tw.settings, 0, 0);
+        CHECK(rep_wd.status == "mismatch");
+        CHECK(rep_wd.diff == money("-10000.00"));
+        CHECK(engine::evaluate_buy_cash_gate(*tw.ctx, money("1000.00"), {}).block_code == engine::BlockCode::CashMismatch);
     }
 }
 

@@ -49,22 +49,59 @@ FillResult apply_spot_fill(EngineContext& ctx, storage::OrderRecord& order, cons
         }
     } else {
         pools.broker_cash_usd = r2(pools.broker_cash_usd + net);
-        if (pos) {
-            const Shares sold = min_shares(d.qty, pos->shares);
-            const Shares remaining_sh = max_shares(pos->shares - d.qty, Shares{});
+        const Shares held = pos ? pos->shares : Shares{};
+        const Shares sold = min_shares(d.qty, held);
+        const Shares overfill = max_shares(d.qty - sold, Shares{});
+        Money pos_gross = gross;
+        Money pos_fee = fee;
+        if (overfill.is_positive()) {
+            // D02-P2-02: mirror fills_sell.cpp proportional split + audit entry + sell_overfill_alert when spot fill exceeds held shares.
+            const std::int64_t whole = std::max<std::int64_t>(d.qty.count(), 1);
+            const Money of_gross = mul_frac_2dp(gross, overfill.count(), whole);
+            const Money of_fee = mul_frac_2dp(fee, overfill.count(), whole);
+            const Money of_net = r2(of_gross - of_fee);
+            pos_gross = r2(gross - of_gross);
+            pos_fee = r2(fee - of_fee);
+            storage::CashflowEntry ov;
+            ov.id = new_id("cf-", 8);
+            ov.bot_id = order.bot_id.value_or(std::string("spot"));
+            ov.bot_name = order.bot_name.value_or(std::string("手動現股交易"));
+            ov.symbol = order.symbol;
+            ov.tier_label = "⚠️ 超額賣出補帳 (" + std::to_string(overfill.count()) + "股)";
+            ov.shares_sold = overfill;
+            ov.sell_price = d.price;
+            ov.gross_proceeds_usd = of_gross;
+            ov.fee_usd = of_fee;
+            ov.principal_returned_usd = of_net;
+            ov.created_at = now;
+            ctx.db().save_ledger_entry(ov);
+            Json a = Json::object();
+            a["order_id"] = order.id;
+            a["symbol"] = order.symbol;
+            a["overfill_qty"] = overfill.count();
+            a["credited_cash_usd"] = money_json(of_net);
+            a["message"] = "手動現股 " + order.symbol + " 賣出成交 " + std::to_string(d.qty.count()) + " 股超出帳上手動持股 " +
+                           std::to_string(sold.count()) + " 股（超賣 " + std::to_string(overfill.count()) + " 股）；賣出款 " +
+                           std::string(prof.cur()) + fmt2(of_net) + " 已入帳" + std::string(prof.pool_zh()) + "，" +
+                           (prof.paper ? "請核對本機模擬持股！" : "請立即核對券商庫存！");
+            r.alerts.push_back(make_event("sell_overfill_alert", std::move(a)));
+        }
+        if (pos && sold.is_positive()) {
+            const Shares remaining_sh = max_shares(pos->shares - sold, Shares{});
             const Money sold_cost = (pos->total_cost_basis.is_positive() && pos->shares.is_positive())
                                         ? mul_frac_2dp(pos->total_cost_basis, sold.count(), pos->shares.count())
                                         : notional_2dp(pos->avg_cost, sold);
-            const Money realized = r2(net - sold_cost);
+            const Money pos_net = r2(pos_gross - pos_fee);
+            const Money realized = r2(pos_net - sold_cost);
             storage::ManualRealizedPnl row;  // P2-19: persisted even when selling down to 0 shares
             row.id = new_id("mpnl-", 8);
             row.order_id = order.id;
             row.symbol = order.symbol;
-            row.shares_sold = d.qty;
+            row.shares_sold = sold;
             row.avg_cost = pos->avg_cost;
             row.sell_price = d.price;
-            row.gross_proceeds_usd = gross;
-            row.fee_usd = fee;
+            row.gross_proceeds_usd = pos_gross;
+            row.fee_usd = pos_fee;
             row.realized_pnl_usd = realized;
             row.created_at = now;
             ctx.db().save_manual_realized_pnl(row);

@@ -594,8 +594,8 @@ CreateBotResult create_etf_bot(EngineContext& ctx, OrderGateway& gw, const Creat
     etf = load_bot_etf(ctx, etf.id);  // weights may have been edited while quotes were loading
     if (constituent_symbols(etf) != constituent_symbols(m.etf)) throw EngineError("自組 ETF " + etf.ticker + " 成分股剛剛被修改，請重新試算後再建立機器人");
     m.etf = etf;
-    // off-hours accepts genuine closing prices; regular hours need live ones; placeholders and halts never pass
-    const std::string blocker = market_blocker(ctx, m, !m.session.is_rth);
+    // off-hours accepts genuine closing prices; regular hours accept live & healthy US thin-RTH quotes (D12-P2-01)
+    const std::string blocker = market_blocker(ctx, m, !m.session.is_rth, false, true);
     if (!blocker.empty()) throw EngineError("自組 ETF " + etf.ticker + " 目前無法建立機器人：" + blocker);
     if (ref_error && req.anchor_mode == storage::AnchorMode::SwingHigh) throw EngineError(*ref_error);
     TranchePlanArgs a;

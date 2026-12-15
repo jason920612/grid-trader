@@ -281,8 +281,8 @@ Json manual_replay(engine::EngineContext& e, const storage::OrderRecord& o) {
         ev = "order_filled";
     } else if (st == "unknown" || st == "pending_submit" || st == "needs_review") {
         ev = "order_unknown";
-        msg = "委託結果不明（目前狀態：" + st + "，可能已送至券商但狀態未確認），請先檢查" + std::string(e.profile().broker_check_hint()) +
-              "，切勿重複送單";
+        msg = "委託結果不明（目前狀態：" + core::text::order_status_zh(st) + "，可能已送至券商但狀態未確認），請先檢查" +
+              std::string(e.profile().broker_check_hint()) + "，切勿重複送單";
     } else if (st == "rejected") {
         ev = "order_rejected";
         msg = o.note.empty() ? std::string("先前同識別碼委託已遭券商拒單，請調整後以新單重試") : o.note;
@@ -504,8 +504,10 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
     }
     if (e.must_queue_for_rth(sess, s)) return queue_manual_bot_order(e, *bot, action, quantity, key, false);
     const feeds::Quote q = e.broker().get_quote(bot->symbol);
-    const bool q_ok = (engine::quote_tradable(e, q, true) || (action == core::Action::Sell && engine::quote_exit_tradable(e, q, sess))) &&
-                      (action == core::Action::Sell ? engine::us_exit_trigger_grade(e, q, sess) : engine::us_trigger_grade(e, q, sess));
+    const bool q_ok = action == core::Action::Sell
+                          ? (engine::quote_exit_tradable(e, q, sess) && engine::us_exit_trigger_grade(e, q, sess))
+                          : ((engine::quote_tradable(e, q, true) && engine::us_trigger_grade(e, q, sess)) ||
+                             (sess.is_rth && engine::us_thin_rth_tradable(e, q, sess)));
     if (!q_ok) {
         throw engine::EngineError("即時報價暫時無法取得、尚未開盤成交或標的暫停交易，" + std::string(e.profile().strict_acct_zh()) + "禁止送單");
     }

@@ -37,8 +37,12 @@ std::string quote_untradable_alert(const EventView& v) {
 std::string buy_blocked_insufficient_cash(const EventView& v) {
     const std::string sym_txt = py::truthy(v.get("symbol")) ? " " + esc(v.get("symbol")) : std::string();
     const std::string def = sv(v.pool_zh) + "可用" + sv(v.ccy_zh) + "不足，已阻擋買單防止違約";
-    return "<b>[🛡️ 防違約買進攔截]" + sym_txt + "</b>\n" + esc_or(v.get("reason"), def) +
-           "\n說明：賣出與停利不受影響，待資金到位或對帳恢復後將自動解除。";
+    const bool is_mismatch = v.get("block_code") && v.get("block_code")->is_string() &&
+                             v.get("block_code")->get_ref<const std::string&>() == "cash_mismatch";
+    const std::string tail = is_mismatch
+                                 ? "\n說明：賣出與停利不受影響，待補足資金或對帳恢復後將自動解除；若為自行轉出資金或銀行扣費，請至「資金錢包 → 填寫原因並解除警示」完成單向對齊。"
+                                 : "\n說明：賣出與停利不受影響，待資金到位或對帳恢復後將自動解除。";
+    return "<b>[🛡️ 防違約買進攔截]" + sym_txt + "</b>\n" + esc_or(v.get("reason"), def) + tail;
 }
 
 std::string buy_cash_recovered(const EventView& v) {

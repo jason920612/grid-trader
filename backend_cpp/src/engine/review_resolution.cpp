@@ -107,7 +107,7 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
     if (!order) throw EngineError("找不到該筆委託單");
     const OrderStatus st = order->status;
     if (st != OrderStatus::NeedsReview && st != OrderStatus::Unknown && st != OrderStatus::PendingSubmit && st != OrderStatus::CancelPending) {
-        throw EngineError("委託單狀態為 " + std::string(core::to_string(st)) + "，無需人工結案");
+        throw EngineError("委託單狀態為「" + core::text::order_status_zh(core::to_string(st)) + "」，無需人工結案");
     }
     const bool had_empty_id = std::string(core::text::py_strip(order->broker_order_id)).empty();
     const std::string suffix = req.note.empty() ? "" : "：" + req.note;
@@ -136,7 +136,7 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
             return result;
         }
         case ReviewAction::MarkFilled: {
-            if (!req.fill_price || !req.fill_price->is_positive()) throw EngineError("人工補登成交必須填入有限且大於 0 的成交均價 (fill_price)");
+            if (!req.fill_price || !req.fill_price->is_positive()) throw EngineError("人工補登成交必須填入大於 0 的有效成交均價");
             const Px fp = *req.fill_price;
             const Shares qty = req.filled_quantity.value_or(order->quantity);
             if (qty <= order->filled_quantity || qty > order->quantity) {

@@ -92,7 +92,7 @@ EtfMarket snapshot_market(EngineContext& ctx, const storage::CustomEtf& etf, con
     return m;
 }
 
-std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning, bool for_exit) {
+std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning, bool for_exit, bool allow_thin_buy) {
     for (const auto& c : m.etf.constituents) {
         const auto it = m.quotes.find(c.symbol);
         if (it == m.quotes.end()) return "成分股 " + c.symbol + " 無有效行情 (source=snapshot)";
@@ -104,7 +104,8 @@ std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning
             // Wave 2 (A8) + P1-02 + CRO-P1-03: one halted leg never freezes exits; thin live US uses us_exit_trigger_grade.
             ok = q.is_halted || (quote_exit_tradable(ctx, q, m.session) && (!m.session.is_rth || us_exit_trigger_grade(ctx, q, m.session)));
         } else {
-            ok = quote_tradable(ctx, q, m.session.is_rth) && (!m.session.is_rth || us_trigger_grade(ctx, q, m.session));
+            ok = (quote_tradable(ctx, q, m.session.is_rth) && (!m.session.is_rth || us_trigger_grade(ctx, q, m.session))) ||
+                 (allow_thin_buy && m.session.is_rth && us_thin_rth_tradable(ctx, q, m.session));
         }
         if (ok) continue;
         if (q.is_halted) return "成分股 " + c.symbol + " 暫停交易 (halted/suspended)";

@@ -224,15 +224,18 @@ std::vector<EngineEvent> evaluate_classic_grid_bot(EngineContext& ctx, OrderGate
 
     const auto quote = safe_quote(ctx, bot->symbol);
     if (!quote) return events;
-    // CR-P1-03: require_rth_ready = true so trial/stale pre-open snapshots can never trigger actions.
+    // CR-P1-03 + P1-03 (D12): keep strict_tradable for trailing_up/trigger_price, never mutate exit_only on >60s no-trade!
     const bool strict_tradable = quote_tradable(ctx, *quote, true);
-    if (!strict_tradable) {
+    const bool thin_buy_ok = !tw && session.is_rth && us_thin_rth_tradable(ctx, *quote, session);
+    const bool quote_buy_frozen = !strict_tradable;
+    if (quote_buy_frozen) {
         const bool can_exit = (bot->total_shares.is_positive() || bot->classic_grid->exit_active) &&
                               quote_exit_tradable(ctx, *quote, session);
-        if (!can_exit) return events;
-        exit_only = true;
+        if (!can_exit && !thin_buy_ok) return events;
     }
-    const bool us_ok = exit_only ? us_exit_trigger_ok(ctx, *quote, session) : us_rth_trigger_ok(ctx, *quote, session);
+    const bool us_ok = (exit_only || quote_buy_frozen)
+                           ? (us_exit_trigger_ok(ctx, *quote, session) || thin_buy_ok)
+                           : us_rth_trigger_ok(ctx, *quote, session);
     if (!tw && !ctx.profile().paper && session.is_rth && !us_ok) return events;
     const Px eval_px = quote->price;
     const bool ca_exit_frozen = tw && is_bot_corp_action_exit_frozen(ctx, *bot);
@@ -383,7 +386,7 @@ std::vector<EngineEvent> evaluate_classic_grid_bot(EngineContext& ctx, OrderGate
         if (o.action == core::Action::Buy && o.leg_type == storage::LegType::Tranche) {
             const bool touched_buy = ok_idx && !bot->classic_grid->levels[static_cast<std::size_t>(o.leg_index)].holding_shares.is_positive() &&
                                      o.limit_price.is_positive() && o.limit_price >= eval_px;
-            if (bot->buy_paused || exit_only || (!touched_buy && keep_buy.count(o.leg_index) == 0)) {
+            if (bot->buy_paused || exit_only || ((!quote_buy_frozen || thin_buy_ok) && !touched_buy && keep_buy.count(o.leg_index) == 0)) {
                 append(events, request_cancel_order(ctx, o.id, "普通網格滑動視窗調整，撤銷遠離價位買單").events);
                 pruned = true;
             }
@@ -469,7 +472,7 @@ std::vector<EngineEvent> evaluate_classic_grid_bot(EngineContext& ctx, OrderGate
     }
 
     // Place missing BUY resting limits (unless exit_only, buy_paused, backoff, disposition blocked, or budget_usd fuse).
-    if (!exit_only && !bot->buy_paused && strict_tradable && !in_buy_backoff(ctx, *bot)) {
+    if (!exit_only && !bot->buy_paused && (strict_tradable || thin_buy_ok) && !in_buy_backoff(ctx, *bot)) {
         // P1-02 defense-in-depth fuse: current bot cost basis + bot's open buy reservations + new order <= bot.budget_usd
         Money bot_open_buy_res;
         for (const auto& o : *open_opt) {

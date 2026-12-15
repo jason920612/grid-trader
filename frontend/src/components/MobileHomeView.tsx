@@ -39,6 +39,13 @@ import {
   isTwAccount,
 } from '../utils/format'
 import { stockSymbolsOfBots } from '../utils/botInstrument'
+import {
+  isTwT0UnconfirmedError,
+  resolveEffectiveFreeCash,
+  resolveVerifiedBrokerNetCash,
+  shouldShowTwT0ConfirmAction,
+} from '../utils/cashDisplay'
+import { useAppDialog } from './AppDialogProvider'
 import { AccountSwitcher } from './AccountSwitcher'
 import { GlobalLiveBreakdown, useConfirmedLiveSwitch } from './GlobalLiveBreakdown'
 import { summarizeProtectionPlan } from './PositionProtectionModal'
@@ -133,23 +140,51 @@ export function MobileHomeView({
   const [syncingBank, setSyncingBank] = useState(false)
   const searchWrapRef = useRef<HTMLDivElement | null>(null)
 
-  const liveBankCash =
-    dashboard.reconciliation?.cash?.effective_broker_cash_usd ??
-    dashboard.anti_default_guard?.broker_available_cash_usd ??
-    dashboard.reconciliation?.cash?.broker_available_cash_usd ??
-    null
+  const dialog = useAppDialog()
+  const reconCash = dashboard.reconciliation?.cash
+  const liveBankCash = resolveVerifiedBrokerNetCash(reconCash)
+  const effectiveFreeCash = resolveEffectiveFreeCash({
+    brokerCashUsd: summary.available_broker_cash_usd,
+    stagedBuyReservedUsd: summary.staged_buy_reserved_usd ?? 0,
+    effectiveFreeCashUsd: dashboard.anti_default_guard?.effective_free_cash_usd ?? summary.free_unencumbered_cash_usd,
+    cashBlockActive: Boolean(dashboard.anti_default_guard?.cash_block_active),
+  })
 
-  const handleSyncBankCash = async () => {
+  const handleSyncBankCash = async (confirmTwT0Settled = false) => {
     if (syncingBank) return
+    if (confirmTwT0Settled) {
+      const t0Amt = reconCash?.tw_t0_pending_amount_twd
+      const t0Side = reconCash?.tw_t0_pending_side
+      const sideAction = t0Side === 'recv' ? '應收交割款已實際入帳' : '應付交割款已實際扣款'
+      const amtLine =
+        t0Amt && t0Amt > 0 ? `今日待確認交割金額：${fmtNativeTwd(t0Amt, 0)}（${t0Side === 'recv' ? '賣出應收' : '買進應付'}）\n\n` : ''
+      const ok = await dialog.confirm({
+        title: `確認今日台股交割${t0Side === 'recv' ? '已入帳' : '已扣款'}`,
+        message: `${amtLine}請先打開永豐銀行／大戶投 App 確認今日${sideAction}完成，再點確認，系統將立即同步最新餘額。`,
+        confirmText: `我已確認${t0Side === 'recv' ? '已入帳' : '已扣款'}，立即同步`,
+        tone: 'warning',
+      })
+      if (!ok) return
+    }
     setSyncingBank(true)
+    let triggerT0Prompt = false
     try {
-      const res = await api.syncBrokerBalance(currentAccountId)
+      const res = await api.syncBrokerBalance(currentAccountId, confirmTwT0Settled)
       await onRefresh?.()
-      onNotify(res.message || '已同步永豐銀行可用現金')
+      onNotify(res.message || '已同步永豐銀行交割戶餘額')
     } catch (e) {
-      onNotify(`同步永豐銀行餘額失敗：${(e as Error).message}`)
+      const msg = (e as Error).message
+      await onRefresh?.().catch(() => {})
+      if (!confirmTwT0Settled && isTw && isTwT0UnconfirmedError(msg)) {
+        triggerT0Prompt = true
+      } else {
+        onNotify(`同步永豐銀行餘額失敗：${msg}`)
+      }
     } finally {
       setSyncingBank(false)
+    }
+    if (triggerT0Prompt) {
+      await handleSyncBankCash(true)
     }
   }
 
@@ -639,19 +674,33 @@ export function MobileHomeView({
                 ⚠️ 券商連線確認中（自動重對帳中，暫停新單）
               </button>
             ) : dashboard.broker.connected ? (
-              <button
-                type="button"
-                disabled={syncingBank}
-                onClick={handleSyncBankCash}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#00B578]/40 bg-[#00B578]/12 px-3 py-1 font-mono-num text-[11px] text-[#00B578] hover:bg-[#00B578]/20 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${syncingBank ? 'animate-spin' : ''}`} />
-                {syncingBank
-                  ? '同步永豐銀行中...'
-                  : liveBankCash != null
-                  ? `永豐銀行可用 ${hideBalance ? '••••' : fmtMoney(liveBankCash, ccy)} · 點擊同步`
-                  : '同步永豐銀行可用現金'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={syncingBank}
+                  onClick={() => void handleSyncBankCash(false)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#00B578]/40 bg-[#00B578]/12 px-3 py-1 font-mono-num text-[11px] text-[#00B578] hover:bg-[#00B578]/20 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${syncingBank ? 'animate-spin' : ''}`} />
+                  {syncingBank
+                    ? '同步永豐銀行中...'
+                    : liveBankCash != null
+                    ? `券商交割淨總額 ${hideBalance ? '••••' : fmtMoney(liveBankCash, ccy)} · 同步`
+                    : reconCash?.status === 'unverified'
+                    ? '交割明細待驗證 · 點擊同步'
+                    : '同步永豐銀行交割戶餘額'}
+                </button>
+                {shouldShowTwT0ConfirmAction(isTw, reconCash) && (
+                  <button
+                    type="button"
+                    disabled={syncingBank}
+                    onClick={() => void handleSyncBankCash(true)}
+                    className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/18 px-3 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+                  >
+                    確認今日交割已完成並同步
+                  </button>
+                )}
+              </>
             ) : (
               <button
                 type="button"
@@ -720,10 +769,14 @@ export function MobileHomeView({
           </div>
           <div className="rounded-xl border border-[#00B578]/30 bg-[#121316] px-3 py-2 text-left">
             <div className="text-[10px] text-[#00B578]">
-              {isSimAccount ? '模擬交割戶現金' : '交割戶可用現金'}
+              {isSimAccount ? '模擬可下單自由現金' : '實際可下單自由現金'}
             </div>
             <div className="mt-0.5 font-mono-num text-sm font-bold text-[#00B578]">
-              {hideBalance ? '••••' : fmtMoney(summary.available_broker_cash_usd, ccy)}
+              {hideBalance
+                ? '••••'
+                : dashboard.anti_default_guard?.cash_block_active
+                ? `${fmtMoney(0, ccy)}（待對齊）`
+                : fmtMoney(effectiveFreeCash, ccy)}
             </div>
           </div>
         </div>

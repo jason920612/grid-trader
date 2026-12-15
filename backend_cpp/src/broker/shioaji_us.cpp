@@ -779,7 +779,7 @@ std::optional<BrokerAccountBalance> ShioajiUSBroker::get_account_balance() {
     if (!bal) return std::nullopt;
     const int rem_ms = static_cast<int>(std::max<std::int64_t>(0, kBalanceTotalBudgetMs - (deps_.clock.now_mono_ms() - t0)));
     const SettlementFetch sf = fetch_settlements(p, rem_ms);
-    auto out = parse_us_balance(field(*bal, "balance"), sf.settlements, sf.error_detail);
+    auto out = parse_us_balance(field(*bal, "balance"), sf.settlements, sf.error_detail, deps_.clock.now_utc_ms());
     if (out && !out->settlement_error.empty()) out->settlement_error = scrub_error(out->settlement_error);
     return out;
 }

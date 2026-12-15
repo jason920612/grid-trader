@@ -172,7 +172,7 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& bal, const 
     };
     if (!settlements) {
         b.settlement_verified = false;
-        b.settlement_error = !settlement_rpc_error.empty() ? std::string(settlement_rpc_error) : "settlements RPC 未回傳結果";
+        b.settlement_error = !settlement_rpc_error.empty() ? std::string(settlement_rpc_error) : "券商未交割明細查詢未回傳結果";
     } else if (settlements->is_null()) {
         b.settlement_verified = false;
         b.settlement_error = "券商 API 回傳 null（可能正值系統維護或尚未產生交割資料）";
@@ -253,7 +253,7 @@ std::optional<BrokerTradeStatus> ShioajiTWBroker::parse_trade(const FeedJson& w)
         st.status = TradeStatus::Unknown;
         st.order_qty = core::Shares::of(raw_qty);
         st.price_is_tentative = true;
-        st.message = "永豐台股回傳缺少 order_lot 欄位（整股／零股不明），已轉人工核對以防 1000 倍股數誤判";
+        st.message = "永豐台股回傳缺少整股／零股單位資訊，已轉人工核對以防 1000 倍股數誤判";
         return st;
     }
     st.order_qty = core::Shares::of(core::checked_mul(raw_qty, *mult));
@@ -292,7 +292,7 @@ std::optional<BrokerTradeStatus> ShioajiTWBroker::parse_trade(const FeedJson& w)
     if (msg.empty()) msg = raw_status;
     if (market::is_inactive_status(raw_status) && st.status == TradeStatus::Unknown) {
         st.status_detail = std::string(kInactivePending);
-        msg = "永豐委託尚未取得交易所確認（Inactive），維持圈存鎖定待回報：" + msg;
+        msg = "永豐委託尚未取得交易所確認（待受理），維持圈存鎖定待自動回報" + (msg.empty() || msg == raw_status ? std::string() : ("：" + msg));
     }
     st.message = msg;
     return st;
@@ -377,7 +377,7 @@ BrokerOrderResult ShioajiTWBroker::place_order(const BrokerOrderRequest& request
         BrokerOrderResult u;
         u.status = OrderOutcome::Unknown;
         u.notional = notional;
-        u.message = "永豐台股未回傳委託單號，已鎖定該批次並交由 list_trades 對帳確認";
+        u.message = "永豐台股未回傳委託單號，已鎖定該批次並待券商委託紀錄自動對帳確認";
         return u;
     }
     lot_mult_[oid] = odd ? 1 : 1000;

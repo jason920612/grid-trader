@@ -677,22 +677,27 @@ bool is_tw_resting_order_safe(const storage::OrderRecord& o) {
 }
 
 bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting,
-                            const std::vector<storage::OrderRecord>& open_orders) {
+                            const std::vector<storage::OrderRecord>& open_orders, std::string* out_detail) {
     const auto& ps = ctx.balance().post_snap;
     if (ps.empty()) return false;
-    if (!allow_tw_resting) return true;
+    std::set<std::string> syms;
+    bool has_open = false;
+    std::size_t n = 0;
     for (const auto& [oid, meta] : ps) {
-        if (meta.closed_pending_drop) return true;
-        bool matched_safe = false;
-        for (const auto& o : open_orders) {
-            if (o.id == oid && is_tw_resting_order_safe(o)) {
-                matched_safe = true;
-                break;
-            }
-        }
-        if (!matched_safe) return true;
+        const auto it = std::find_if(open_orders.begin(), open_orders.end(), [&](const auto& o) { return o.id == oid; });
+        if (allow_tw_resting && !meta.closed_pending_drop && it != open_orders.end() && is_tw_resting_order_safe(*it)) continue;
+        ++n;
+        if (!meta.closed_pending_drop) has_open = true;
+        if (it != open_orders.end() && !it->symbol.empty()) syms.insert(it->symbol);
     }
-    return false;
+    if (n == 0) return false;
+    if (out_detail) {
+        std::string sp;
+        for (const auto& s : syms) sp += (sp.empty() ? "" : "、") + s;
+        *out_detail = "剛送出或剛成交的委託（" + (!sp.empty() ? sp : ("共 " + std::to_string(n) + " 筆")) +
+                      "）尚待券商更新最新餘額，系統將於最長約 " + std::string(has_open ? "90" : "60") + " 秒內自動解除鎖定，屆時再重試即可";
+    }
+    return true;
 }
 
 bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal,

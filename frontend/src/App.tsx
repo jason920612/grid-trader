@@ -50,6 +50,7 @@ import {
 import { getImmediateBuyTranches, getTogglePauseConfirm } from './utils/botControls'
 import { BotDetailModal } from './components/BotDetailModal'
 import { BotsTab } from './components/BotsTab'
+import { CashDeficitAckModal } from './components/CashDeficitAckModal'
 import { CustomETFView } from './components/CustomETFView'
 import { MarketsView } from './components/MarketsView'
 import { MobileHomeView } from './components/MobileHomeView'
@@ -72,6 +73,7 @@ import type {
   Quote,
   WatchlistItem,
 } from './types'
+import { formatMonitorStatusZh, shouldShowDeficitAckShortcut } from './utils/cashDisplay'
 import {
   expectedQuoteStreamForAccount,
   parseLiveQuoteBatch,
@@ -282,6 +284,7 @@ export default function App() {
   const [switchingToAccount, setSwitchingToAccount] = useState<BrokerType | null>(null)
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [globalDeficitAckOpen, setGlobalDeficitAckOpen] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
   const [toast, setToast] = useState<string | null>(null)
 
@@ -468,6 +471,8 @@ export default function App() {
         setScreenerModalOpen(false)
       } else if (protectionModalSymbol) {
         setProtectionModalSymbol(null)
+      } else if (globalDeficitAckOpen) {
+        setGlobalDeficitAckOpen(false)
       } else if (settingsOpen) {
         setSettingsOpen(false)
       } else if (selectedBotId) {
@@ -816,6 +821,7 @@ export default function App() {
             setGlobalLiveSummary(null)
             setSelectedBotId(null)
             setSettingsOpen(false)
+            setGlobalDeficitAckOpen(false)
             setKillErrorBanner(null)
             setLoadError(null)
             setServerConnectMode(null)
@@ -1001,6 +1007,7 @@ export default function App() {
       setActiveCustomEtfId(null)
       setManageEtfIntent(null)
       setSettingsOpen(false)
+      setGlobalDeficitAckOpen(false)
       setDashboard(nextDash)
       setWatchlist(nextWl)
       const nextFirstStock = nextWl.find((w) => !w.is_custom_etf && w.category !== 'custom_etf')?.symbol
@@ -1611,12 +1618,38 @@ export default function App() {
           role="status"
           className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/45 bg-amber-950/60 px-3.5 py-2 text-xs text-amber-100"
         >
-          <span>
+          <span className="min-w-0 flex-1">
             🛡️ <strong>防違約安全閘門保護中：</strong>
             {dashboard.anti_default_guard.cash_block_reason ||
               `交割戶有效可用${currentIsTw ? '台幣' : '美元'}不足或餘額驗證異常，已暫停新買單。`}
             （賣出與停利不受影響，資金到位或對帳恢復後將自動解鎖）
           </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {shouldShowDeficitAckShortcut({
+              isLive: isLiveAccount(currentAccountId),
+              cashBlockReason: dashboard.anti_default_guard.cash_block_reason,
+              reconCashStatus: dashboard.reconciliation?.cash?.status,
+              reconCashDiff:
+                dashboard.reconciliation?.cash?.adjusted_diff_usd ??
+                dashboard.reconciliation?.cash?.diff_usd ??
+                null,
+            }) && (
+              <button
+                type="button"
+                onClick={() => setGlobalDeficitAckOpen(true)}
+                className="rounded-md bg-[#F96A24] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#FF7A38]"
+              >
+                填寫原因並解除警示
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setRoute('wallet')}
+              className="rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/35"
+            >
+              前往資金錢包
+            </button>
+          </div>
         </div>
       )}
 
@@ -1666,7 +1699,7 @@ export default function App() {
                 {unhealthyMonitoredAccounts
                   .map(
                     (a) =>
-                      `【${a.label} (${a.summary_error ? 'DB 異常' : a.monitor_status})】`
+                      `【${a.label}（${a.summary_error ? '帳本資料異常' : formatMonitorStatusZh(a.monitor_status)}）】`
                   )
                   .join('、')}
                 監控受阻，移動停利／自動補單可能暫停，請立即檢查！
@@ -1675,7 +1708,7 @@ export default function App() {
                 {unhealthyMonitoredAccounts
                   .map(
                     (a) =>
-                      `${a.label}：${(a.summary_error || a.monitor_last_error || a.monitor_status || '').slice(0, 120)}`
+                      `${a.label}：${(a.summary_error || a.monitor_last_error || formatMonitorStatusZh(a.monitor_status)).slice(0, 120)}`
                   )
                   .join(' ｜ ')}
               </div>
@@ -2078,6 +2111,36 @@ export default function App() {
           onNotify={notify}
           onOpenServerConnect={() => setServerConnectMode('switch')}
           onPinChanged={() => setConnEpoch((e) => e + 1)}
+        />
+      )}
+
+      {isLiveAccount(currentAccountId) && (
+        <CashDeficitAckModal
+          open={globalDeficitAckOpen}
+          onClose={() => setGlobalDeficitAckOpen(false)}
+          accountId={currentAccountId}
+          accountLabel={currentAccountLabel}
+          currency={currentCurrency}
+          hideBalance={hideBalance}
+          skimmedPool={dashboard.pools.skimmed_cash_pool_usd}
+          brokerCash={
+            dashboard.reconciliation?.cash?.effective_broker_cash_usd ??
+            dashboard.reconciliation?.cash?.broker_total_cash_usd ??
+            null
+          }
+          localExpected={dashboard.reconciliation?.cash?.local_expected_broker_usd ?? null}
+          diffAmount={
+            dashboard.reconciliation?.cash?.adjusted_diff_usd ??
+            dashboard.reconciliation?.cash?.diff_usd ??
+            null
+          }
+          twT0Unconfirmed={Boolean(currentIsTw && dashboard.reconciliation?.cash?.tw_t0_debit_unconfirmed)}
+          twT0PendingAmount={dashboard.reconciliation?.cash?.tw_t0_pending_amount_twd ?? null}
+          twT0PendingSide={dashboard.reconciliation?.cash?.tw_t0_pending_side ?? ''}
+          onAcknowledged={async (res) => {
+            await loadAll()
+            notify(res.message)
+          }}
         />
       )}
 

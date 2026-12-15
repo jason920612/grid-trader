@@ -9,7 +9,8 @@
 //   1. FORBIDDEN on malformed non-empty settlement payloads (settlement_payload_malformed == true).
 //   2. FORBIDDEN when broker is unhealthy, recovery is incomplete, or any corrupt/Unknown/NeedsReview row exists.
 //   3. FORBIDDEN when list_all_trades() fails or reports any untracked working/filled trade, unbooked fill qty,
-//      fractional fill, or broker-working vs local-terminal divergence.
+//      fractional fill, or broker-working vs local-terminal divergence (except verified post-close DAY/ROD orders
+//      locally marked Expired whose broker list_trades() row remains Submitted/PartiallyFilled overnight with matching qty).
 //   4. FORBIDDEN when list_positions() fails or reports any integer or fractional mismatch vs local holdings.
 //   5. FORBIDDEN for non-prefunded (post-settlement, e.g. TW T+2) accounts or when buy_settlements_prefunded lacks total_cash.
 //   6. FORBIDDEN during US pre-open T+0 sell credit ambiguity windows (t0_sell > 0) or unexplained buying_power holds.
@@ -82,6 +83,13 @@ std::optional<std::string> validate_balance_maintenance_or_fallback_hold(
     EngineContext& ctx, const storage::AppSettings& s, const broker::BrokerAccountBalance& bal, Money local_cash,
     Money verified_payable, Money effective_payable, Money unposted_sell, const ReservationExclusions& cur_ex,
     const BuyReservations& cur_res, Money tol, bool using_fallback, bool read_only = false);
+
+// Shared verified statutory BP earmark for overnight post-close Expired DAY/ROD BUY orders that SinoPac still
+// lists as Submitted/PartiallyFilled in list_all_trades(). Returns 0 immediately when no excess earmark gap
+// exists or when broker trades do not confirm a 1:1 match. Cached up to 60s per (session_gen, bal_gen).
+Money us_verified_stale_expired_buy_earmark(EngineContext& ctx, const storage::AppSettings& s,
+                                            const broker::BrokerAccountBalance& bal, Money broker_open_res,
+                                            Money pending_sell_credit = Money{});
 
 // SinoPac US H-account 0.15% statutory earmark headroom across at-broker open BUYs AND all unsettled US BUY fills
 // (settle > today NY includes limit_price spread; settle == today NY pre-open grants fee-rate diff on filled cost only).

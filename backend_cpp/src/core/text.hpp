@@ -42,4 +42,10 @@ std::string mask_broker_account_id(std::string_view prefix, std::string_view raw
 // credential pairs, and Telegram bot tokens from error/alert text before storage or third-party egress.
 std::string sanitize_sensitive_text(std::string_view s, const std::vector<std::string_view>& extra_secrets = {});
 
+// D11-P2-03: maps internal order status keys (e.g. "pending_submit", "unknown", "needs_review") to Traditional Chinese.
+std::string order_status_zh(std::string_view status_key);
+
+// D11-P2-03: translates raw broker / RPC / SDK exceptions into plain, secret-scrubbed Traditional Chinese for UI & alerts.
+std::string user_facing_broker_error(std::string_view raw);
+
 }  // namespace gt::core::text

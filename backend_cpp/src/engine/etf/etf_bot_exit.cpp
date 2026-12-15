@@ -237,7 +237,7 @@ Json place_manual_etf_bot_order(EngineContext& ctx, OrderGateway& gw, const stor
     // P1-16: manual Sell does NOT depend on synthetic m.nav or unheld constituents — check per-held-constituent exit
     // tradability instead of whole-basket market_blocker so one unquoted/halted stock never locks out emergency exit.
     if (action == core::Action::Buy) {
-        const std::string blocker = market_blocker(ctx, m, false, false);
+        const std::string blocker = market_blocker(ctx, m, false, false, true);
         if (!blocker.empty()) throw EngineError("自組 ETF " + bot.symbol + " 目前無法送單：" + blocker);
     } else {
         assert_etf_exit_sendable(ctx, bot);

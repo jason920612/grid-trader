@@ -35,11 +35,14 @@ import {
   fmtPrice,
   fmtSignedMoney,
   getMarketColors,
+  isLiveAccount,
   isPaperAccount,
   isTwAccount,
 } from '../utils/format'
+import { resolveEffectiveFreeCash } from '../utils/cashDisplay'
 import { orderCheckPlace, queuedExecution } from '../utils/marketCopy'
 import { isCustomEtfRequestable, useCustomEtfRequestable } from '../utils/liveCustomEtfs'
+import { CashDeficitAckModal } from './CashDeficitAckModal'
 import type { ColorScheme } from '../types'
 
 interface CustomETFTradePanelProps {
@@ -53,6 +56,7 @@ interface CustomETFTradePanelProps {
   showMainAccountFooter?: boolean
   onRefresh: () => Promise<void>
   onOpenWallet?: () => void
+  onOpenCashDeficitAck?: () => void
   onManageEtf?: (etfId: string) => void
   onDeleteEtf?: (etfId: string) => Promise<boolean>
   deletingEtf?: boolean
@@ -70,6 +74,7 @@ export function CustomETFTradePanel({
   showMainAccountFooter = false,
   onRefresh,
   onOpenWallet,
+  onOpenCashDeficitAck,
   onManageEtf,
   onDeleteEtf,
   deletingEtf = false,
@@ -81,11 +86,18 @@ export function CustomETFTradePanel({
   const acctLabel = dashboard.account?.label || dashboard.broker.mode_label || acctId
   const isPaper = isPaperAccount(acctId)
   const isTw = isTwAccount(acctId)
+  const isLive = isLiveAccount(acctId)
   const ccy = dashboard.account?.currency || accountCurrency(acctId)
   const fxRate = dashboard.summary.usd_twd_rate || 32.5
   const killSwitch = dashboard.settings.kill_switch
-  const freeCash =
-    dashboard.summary.free_unencumbered_cash_usd ?? dashboard.summary.available_broker_cash_usd
+  const freeCash = resolveEffectiveFreeCash({
+    brokerCashUsd: dashboard.summary.available_broker_cash_usd,
+    stagedBuyReservedUsd: dashboard.summary.staged_buy_reserved_usd ?? 0,
+    effectiveFreeCashUsd:
+      dashboard.anti_default_guard?.effective_free_cash_usd ??
+      dashboard.summary.free_unencumbered_cash_usd,
+    cashBlockActive: Boolean(dashboard.anti_default_guard?.cash_block_active),
+  })
   const marketSession = dashboard.market_session
   const isOffHours = marketSession ? !marketSession.can_execute_rth_now : false
   const forceQueueOffHours =
@@ -110,6 +122,11 @@ export function CustomETFTradePanel({
   const [lastReceipt, setLastReceipt] = useState<CustomETFTradeResult | null>(null)
   const [cancellingCompId, setCancellingCompId] = useState<string | null>(null)
   const [cancellingAllComps, setCancellingAllComps] = useState<boolean>(false)
+  const [localDeficitAckOpen, setLocalDeficitAckOpen] = useState<boolean>(false)
+
+  useEffect(() => {
+    setLocalDeficitAckOpen(false)
+  }, [acctId])
 
   const willQueueForOpen = forceQueueOffHours || (isOffHours && queueForOpen)
   const effTif: TifType = isTw
@@ -666,7 +683,10 @@ export function CustomETFTradePanel({
               <div className="mb-1 flex items-center justify-between text-[11px]">
                 <span className="text-[#848E9C]">投入金額 ({ccy})</span>
                 <span className="font-mono-num text-[#00B578]">
-                  可用 {fmtMoney(preview && tradeAction === 'BUY' ? preview.free_broker_cash_usd : freeCash, ccy)}
+                  實際可下單{' '}
+                  {cashBlockActive
+                    ? `${fmtMoney(0, ccy)}（暫停買進）`
+                    : fmtMoney(preview && tradeAction === 'BUY' ? preview.free_broker_cash_usd : freeCash, ccy)}
                 </span>
               </div>
               {Number(preview?.active_bots_reserve_usd ?? 0) > 0 && (
@@ -956,13 +976,26 @@ export function CustomETFTradePanel({
               </div>
 
               {preview.warnings.length > 0 && (
-                <div className="space-y-1 rounded border border-amber-500/35 bg-amber-950/30 p-2 text-[11px] text-amber-200">
+                <div className="space-y-1.5 rounded border border-amber-500/35 bg-amber-950/30 p-2 text-[11px] text-amber-200">
                   {preview.warnings.map((w, i) => (
                     <div key={i} className="flex items-start gap-1.5">
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
                       <span>{w}</span>
                     </div>
                   ))}
+                  {preview.anti_default_block_code === 'cash_mismatch' && isLive && (
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenCashDeficitAck ? onOpenCashDeficitAck() : setLocalDeficitAckOpen(true)
+                        }
+                        className="rounded-md bg-[#F96A24] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#FF7A38]"
+                      >
+                        填寫原因並解除警示
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1204,8 +1237,12 @@ export function CustomETFTradePanel({
           </div>
           <div className="space-y-1 font-mono-num">
             <div className="flex justify-between">
-              <span className="text-[#848E9C]">自由可用現金</span>
-              <span className="font-semibold text-white">{fmtMoney(freeCash, ccy)}</span>
+              <span className="text-[#848E9C]">實際可下單自由現金</span>
+              <span className="font-semibold text-white">
+                {cashBlockActive
+                  ? `${fmtMoney(0, ccy)}（暫停買進）`
+                  : fmtMoney(preview && tradeAction === 'BUY' ? preview.free_broker_cash_usd : freeCash, ccy)}
+              </span>
             </div>
             <div className="flex justify-between">
               <span className="text-[#848E9C]">本 ETF 持倉市值</span>
@@ -1228,6 +1265,35 @@ export function CustomETFTradePanel({
             </div>
           </div>
         </div>
+      )}
+
+      {!onOpenCashDeficitAck && isLive && (
+        <CashDeficitAckModal
+          open={localDeficitAckOpen}
+          onClose={() => setLocalDeficitAckOpen(false)}
+          accountId={acctId}
+          accountLabel={acctLabel}
+          currency={ccy}
+          skimmedPool={dashboard.pools.skimmed_cash_pool_usd}
+          brokerCash={
+            dashboard.reconciliation?.cash?.effective_broker_cash_usd ??
+            dashboard.reconciliation?.cash?.broker_total_cash_usd ??
+            null
+          }
+          localExpected={dashboard.reconciliation?.cash?.local_expected_broker_usd ?? null}
+          diffAmount={
+            dashboard.reconciliation?.cash?.adjusted_diff_usd ??
+            dashboard.reconciliation?.cash?.diff_usd ??
+            null
+          }
+          twT0Unconfirmed={Boolean(isTw && dashboard.reconciliation?.cash?.tw_t0_debit_unconfirmed)}
+          twT0PendingAmount={dashboard.reconciliation?.cash?.tw_t0_pending_amount_twd ?? null}
+          twT0PendingSide={dashboard.reconciliation?.cash?.tw_t0_pending_side ?? ''}
+          onAcknowledged={async (res) => {
+            await onRefresh()
+            onNotify(res.message)
+          }}
+        />
       )}
     </div>
   )

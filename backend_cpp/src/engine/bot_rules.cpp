@@ -181,13 +181,9 @@ std::optional<feeds::Quote> safe_quote(EngineContext& ctx, const std::string& sy
     }
 }
 
-namespace {
-
 std::string quote_market_date(EngineContext& ctx, std::int64_t ts) {
     return ctx.market() == core::Market::TW ? core::to_iso(core::to_taipei(ts).local.date) : core::to_iso(core::to_new_york(ts).local.date);
 }
-
-}  // namespace
 
 bool quote_tradable(EngineContext& ctx, const feeds::Quote& q, bool require_rth_ready) {
     if (q.is_halted) return false;

@@ -107,6 +107,7 @@ struct LiveBalanceBounds {
     Money cash_diff;
     Money pending_settlement;
     Money effective_payable;
+    Money effective_receivable;
 };
 LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance& b, Money local_free,
                                               Money local_expected_total, Money skimmed, Money all_res, Money unconf_res,
@@ -115,7 +116,12 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               std::optional<Money> unposted_sell_override = std::nullopt,
                                               Money bp_earmark_headroom = Money{},
                                               std::optional<Money> broker_open_res = std::nullopt,
-                                              std::optional<Money> prefunded_payable_override = std::nullopt);
+                                              std::optional<Money> prefunded_payable_override = std::nullopt,
+                                              Money stale_expired_bp = Money{},
+                                              std::optional<Money> prefunded_receivable_override = std::nullopt,
+                                              Money prefunded_t0_receivable = Money{},
+                                              Money prefunded_future_payable = Money{},
+                                              Money prefunded_future_local_buy = Money{});
 
 // (unsettled BUY net, unsettled SELL net) from order_fills on the exact settlement calendars (paper: 0 / 0).
 std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std::int64_t buy_extra_business_days = 0,

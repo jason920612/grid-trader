@@ -118,7 +118,8 @@ std::optional<core::Money> first_us_money(const FeedJson& obj, std::initializer_
 }  // namespace
 
 std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, const std::optional<FeedJson>& settlements,
-                                                     std::string_view settlement_rpc_error) {
+                                                     std::string_view settlement_rpc_error,
+                                                     std::optional<std::int64_t> now_utc_ms) {
     const FeedJson* bal = &balance;
     if (balance.is_array()) {  // a list: the USD entry
         bal = nullptr;
@@ -141,10 +142,10 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
         const auto text = feeds::number_text(*it);
         if (!text || !feeds::py_float_is_finite(*text)) return std::nullopt;
     }
-    auto avail = first_us_money(*bal, {"buying_power", "available_balance", "acc_balance", "balance"});
+    // D01-P2-02: never fall back to raw "balance" (unaffected by open orders/earmarks) when buying_power is absent.
+    auto avail = first_us_money(*bal, {"buying_power", "available_balance", "acc_balance"});
     const auto total = first_us_money(*bal, {"balance", "total_balance", "acc_balance"});
-    if (!avail && !total) return std::nullopt;
-    if (!avail) avail = total;
+    if (!avail) return std::nullopt;
     if (!core::text::py_strip(wire_str(field(*bal, "errmsg"))).empty()) return std::nullopt;
     BrokerAccountBalance b;
     b.currency = "USD";
@@ -157,7 +158,7 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
     core::Money pay, recv;
     if (!settlements) {
         b.settlement_verified = false;
-        b.settlement_error = !settlement_rpc_error.empty() ? std::string(settlement_rpc_error) : "settlements RPC 未回傳結果";
+        b.settlement_error = !settlement_rpc_error.empty() ? std::string(settlement_rpc_error) : "券商未交割明細查詢未回傳結果";
     } else if (settlements->is_null()) {
         b.settlement_verified = false;
         b.settlement_error = "券商 API 回傳 null（可能正值系統維護或尚未產生交割資料）";
@@ -166,6 +167,8 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
         b.settlement_payload_malformed = true;
         b.settlement_error = "券商回傳非陣列格式（" + wire_keys_summary(*settlements) + "）";
     } else {
+        const std::string today_ny =
+            now_utc_ms ? core::to_iso(core::to_new_york(*now_utc_ms).local.date) : std::string();
         std::size_t row_idx = 0;
         for (const FeedJson& row : *settlements) {
             ++row_idx;
@@ -205,6 +208,8 @@ std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, co
                     }
                 }
             }
+            // P1-01 (D01): discard expired prior-day residual IntlSettlement rows (< today_ny).
+            if (!today_ny.empty() && !rdate.empty() && rdate < today_ny) continue;
             b.settlement_rows.push_back(BrokerSettlement{std::move(rdate), core::round_to(*amt, 2, core::Round::HalfEven),
                                                          wire_int(field(row, "T")), "USD"});
             if (amt->is_negative()) pay += -*amt;
@@ -353,52 +358,53 @@ std::int64_t SessionPool::streams_in_use(const std::string& sid) const {
 
 BrokerOrderResult ShioajiBrokerBase::classify_place_failure(const RpcError& e, core::Money notional, const std::string& prefix) {
     BrokerOrderResult r;
-    const std::string cls = e.exc_type().empty() ? std::string("RpcError") : e.exc_type();
     const std::string msg = e.message;
+    const std::string friendly = core::text::user_facing_broker_error(msg);
+    const std::string detail = friendly.empty() ? std::string() : ("：" + friendly);
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     switch (classify_rpc_place_error(e)) {
         case PlaceFailure::NotSentPreSdk:
-            if (e.code == -32011) degrade(prefix + "工作階段已失效（SESSION_NOT_FOUND），已排程自動重連：" + msg, true);
+            if (e.code == -32011) degrade(prefix + "工作階段已失效，已排程自動重連" + detail, true);
             r.status = OrderOutcome::Rejected;
-            r.message = prefix + "委託未送出（sidecar 送 SDK 前即拒絕）：" + msg;
+            r.message = prefix + "委託未送出（送單前置檢查未通過）" + detail;
             break;
         case PlaceFailure::SystemMaintenance:
             maintenance_block_until_mono_ = deps_.clock.now_mono_ms() + 60'000;
             r.status = OrderOutcome::Rejected;
-            r.message = "永豐系統維護中（SystemMaintenance，未送達交易所，可安全重試）：" + msg;
+            r.message = "永豐系統維護中（未送達交易所，系統將自動重試）" + detail;
             r.error_code = BrokerErrorCode::SystemMaintenance;
             break;
         case PlaceFailure::CaExpired:
             ca_expired_flag_ = true;
-            last_error_ = "永豐 CA 憑證已過期，所有委託無法送出，請至永豐更新憑證後重新連線";
+            last_error_ = "永豐 CA 憑證已過期，所有委託無法送出，請至設定更新憑證後重新連線";
             r.status = OrderOutcome::Rejected;
-            r.message = "永豐 CA 憑證已過期（CaExpiredError，未送出）：" + msg;
+            r.message = "永豐 CA 憑證已過期（未送出，請至設定更新憑證後重新連線）" + detail;
             r.error_code = BrokerErrorCode::CaExpired;
             break;
         case PlaceFailure::RateLimited:
             r.status = OrderOutcome::Rejected;
-            r.message = "永豐流量／頻率限制（未送出，稍後重試）：" + msg;
+            r.message = "永豐流量／頻率限制（未送出，稍後自動重試）" + detail;
             r.error_code = BrokerErrorCode::RateLimited;
             break;
         case PlaceFailure::Auth:
-            degrade(prefix + "連線驗證失效（" + cls + "），已排程自動重連：" + msg, true);
+            degrade(prefix + "連線驗證失效，已排程自動重連" + detail, true);
             r.status = OrderOutcome::Rejected;
-            r.message = prefix + "下單前置／驗證拒單（" + cls + "，未送進撮合）：" + msg;
+            r.message = prefix + "下單驗證未通過（未送進撮合）" + detail;
             break;
         case PlaceFailure::Definite:
             r.status = OrderOutcome::Rejected;
-            r.message = prefix + "下單前置／驗證拒單（" + cls + "，未送進撮合）：" + msg;
+            r.message = prefix + "下單前置驗證未通過（未送進撮合）" + detail;
             break;
         case PlaceFailure::OutcomeUnknownClass:
             r.status = OrderOutcome::Unknown;
             r.notional = notional;
-            r.message = prefix + "回報委託結果不明（OrderOutcomeUnknownError，可能已送達，禁止重送，待對帳）：" + msg;
+            r.message = prefix + "回報委託結果不明（可能已送達，已鎖定待自動對帳，切勿重複送單）" + detail;
             r.error_code = BrokerErrorCode::OutcomeUnknown;
             break;
         case PlaceFailure::Ambiguous:
             r.status = OrderOutcome::Unknown;
             r.notional = notional;
-            r.message = prefix + "下單逾時或連線異常（委託可能已送達，已鎖定待對帳）：" + msg;
+            r.message = prefix + "下單逾時或連線異常（委託可能已送達，已鎖定待自動對帳）" + detail;
             break;
     }
     if (r.status == OrderOutcome::Unknown) trades_dirty_ = true;
@@ -457,7 +463,7 @@ std::string format_settlement_rpc_error(const RpcError& e, const std::function<s
     }
     const std::string msg = scrub(core::text::py_strip(e.message));
     std::string out = prefix.empty() ? msg : (msg.empty() ? prefix : (prefix + ": " + msg));
-    if (out.empty()) out = "RPC error code=" + std::to_string(e.code);
+    if (out.empty()) out = "券商通訊暫時異常（代碼 " + std::to_string(e.code) + "）";
     return std::string(core::text::truncate_utf8_code_points(out, 140));
 }
 

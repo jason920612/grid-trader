@@ -102,7 +102,8 @@ Json shape_spot(engine::EngineContext& e, const Json& raw, const engine::ManualO
         out["filled"] = st == "filled";
         if (st == "cancelled") out["cancelled"] = true;
         if (unk) {
-            out["message"] = "委託結果不明（目前狀態：" + st + "，可能已送至券商但本機寫入未完成），已鎖定待對帳確認，請先檢查" +
+            out["message"] = "委託結果不明（目前狀態：" + core::text::order_status_zh(st) +
+                             "，可能已送至券商但本機寫入未完成），已鎖定待對帳確認，請先檢查" +
                              std::string(e.profile().broker_check_hint()) + "，切勿重複送單";
         }
         out["order"] = order;

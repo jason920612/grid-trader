@@ -67,6 +67,7 @@ bool reset_tier3_reprice_state(storage::BotConfig& b, bool clear_attempts, bool 
 [[nodiscard]] storage::TifType default_tif(EngineContext& ctx) noexcept;  // TW ROD, US DAY
 
 std::optional<feeds::Quote> safe_quote(EngineContext& ctx, const std::string& symbol);
+[[nodiscard]] std::string quote_market_date(EngineContext& ctx, std::int64_t ts_utc_ms);
 [[nodiscard]] bool quote_tradable(EngineContext& ctx, const feeds::Quote& q, bool require_rth_ready);
 [[nodiscard]] bool quote_exit_tradable(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
 [[nodiscard]] bool quote_usable_for_valuation(EngineContext& ctx, const feeds::Quote& q);

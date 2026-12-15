@@ -51,7 +51,8 @@ std::vector<std::string> etf_bot_symbols(const storage::BotConfig& bot, const st
 EtfMarket snapshot_market(EngineContext& ctx, const storage::CustomEtf& etf, const storage::BotConfig* bot = nullptr,
                           const QuoteMap* quotes = nullptr);
 // Why the basket may not be priced / sent now ("" = fine); every current constituent must pass.
-std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning = false, bool for_exit = false);
+std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning = false, bool for_exit = false,
+                           bool allow_thin_buy = false);
 // (prices, nav) from cached quotes only (safe inside a transaction); nullopt when not fully known.
 struct CachedMarket {
     storage::CustomEtf etf;

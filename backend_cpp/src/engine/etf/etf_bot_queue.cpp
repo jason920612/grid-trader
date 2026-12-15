@@ -92,7 +92,7 @@ std::optional<EtfMarket> check_open_basket(EngineContext& ctx, const storage::Bo
     }
     // V-P1-14: NEVER evaluate or submit TW ETF buy baskets during 08:30-09:00 pre-open trial auction (wait for 09:00 RTH).
     if (!sell && ctx.profile().tw() && mkt->session.is_preopen_auction) return std::nullopt;
-    if (!market_blocker(ctx, *mkt, false, sell).empty()) return std::nullopt;
+    if (!market_blocker(ctx, *mkt, false, sell, !sell).empty()) return std::nullopt;
     const EtfInflight pre_in = etf_inflight(ctx, bot.id);
     if (std::any_of(pre_in.orders.begin(), pre_in.orders.end(), [&](const auto& o) {
             return o.etf_basket_id == b.basket_id() && unclear_status(o.status);
@@ -302,7 +302,8 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
         }
     } else {
         const bool tradable = sell ? (quote_exit_tradable(ctx, *quote, session) && us_exit_trigger_grade(ctx, *quote, session))
-                                   : (quote_tradable(ctx, *quote, true) && us_trigger_grade(ctx, *quote, session));
+                                   : ((quote_tradable(ctx, *quote, true) && us_trigger_grade(ctx, *quote, session)) ||
+                                      (session.is_rth && us_thin_rth_tradable(ctx, *quote, session)));
         if (!tradable) return std::nullopt;
         px = quote->price;
     }

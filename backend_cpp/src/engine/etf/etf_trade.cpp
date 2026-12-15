@@ -177,7 +177,7 @@ Json queue_basket(EngineContext& ctx, const storage::CustomEtf& etf, const Trade
 Json trade_custom_etf(EngineContext& ctx, OrderGateway& gw, const std::string& etf_id, const TradeRequest& req) {
     validate_trade_request(req);
     const std::string idem(core::text::py_strip(req.idempotency_key));
-    if (idem.find('|') != std::string::npos) throw EngineError("無效的 X-Idempotency-Key 格式（不可包含 '|' 字元）");
+    if (idem.find('|') != std::string::npos) throw EngineError("無效的下單請求識別碼格式（不可包含 '|' 字元）");
     std::optional<storage::CustomEtf> pre;
     try {
         pre = get_etf(ctx, etf_id);
@@ -197,14 +197,14 @@ Json trade_custom_etf(EngineContext& ctx, OrderGateway& gw, const std::string& e
         if (!existing.empty()) {
             for (const auto& o : existing) {
                 if (o.leg_type != storage::LegType::CustomEtf || o.bot_id.value_or("") != etf.id) {
-                    throw EngineError("此 X-Idempotency-Key 已被其他自組 ETF 或委託使用，請重新產生新的交易識別碼");
+                    throw EngineError("此下單請求識別碼已被其他自組 ETF 或委託使用，請重新送出下單請求");
                 }
             }
             std::string cached_action = action, abort;
             Json plan = nullptr, legs = nullptr;
             bool completed = false;
             if (kind == "custom_etf_trade" || kind == "custom_etf_trade_plan") {
-                if (cached->value("etf_id", etf.id) != etf.id) throw EngineError("此 X-Idempotency-Key 已被其他自組 ETF 使用，請重新產生交易識別碼");
+                if (cached->value("etf_id", etf.id) != etf.id) throw EngineError("此下單請求識別碼已被其他自組 ETF 使用，請重新送出下單請求");
                 completed = kind == "custom_etf_trade";
                 const Json res = cached->contains("result") && (*cached)["result"].is_object() ? (*cached)["result"] : Json::object();
                 cached_action = res.value("action", cached->value("action", action));
@@ -216,10 +216,10 @@ Json trade_custom_etf(EngineContext& ctx, OrderGateway& gw, const std::string& e
         }
         if (cached) {
             if (kind == "custom_etf_trade_plan") {
-                if (cached->value("etf_id", "") != etf.id) throw EngineError("此 X-Idempotency-Key 已被其他自組 ETF 使用，請勿重複沿用");
+                if (cached->value("etf_id", "") != etf.id) throw EngineError("此下單請求識別碼已被其他自組 ETF 使用，請勿重複沿用");
             } else if (kind != "custom_etf_trade" || !cached->contains("result") || !(*cached)["result"].is_object() ||
                        (*cached)["result"].value("etf_id", "") != etf.id) {
-                throw EngineError("此 X-Idempotency-Key 已被其他操作或自組 ETF 使用，請勿重複沿用");
+                throw EngineError("此下單請求識別碼已被其他操作或自組 ETF 使用，請勿重複沿用");
             } else {
                 const Json res = (*cached)["result"];
                 if (res.value("queued", false) || (res.contains("etf_basket_id") && res["etf_basket_id"].is_string())) {

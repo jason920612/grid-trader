@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, FileText, ShieldCheck, X } from 'lucide-re
 import { api, createIdempotencyKey, isDefiniteRejectionError } from '../api'
 import type { AcknowledgeCashDeficitResult, BrokerType, CurrencyType } from '../types'
 import { fmtMoney, fmtSignedMoney } from '../utils/format'
+import { isTwT0UnconfirmedError } from '../utils/cashDisplay'
 
 interface CashDeficitAckModalProps {
   open: boolean
@@ -15,6 +16,9 @@ interface CashDeficitAckModalProps {
   brokerCash?: number | null
   localExpected?: number | null
   diffAmount?: number | null
+  twT0Unconfirmed?: boolean
+  twT0PendingAmount?: number | null
+  twT0PendingSide?: 'pay' | 'recv' | ''
   onAcknowledged: (res: AcknowledgeCashDeficitResult) => Promise<void>
 }
 
@@ -42,11 +46,16 @@ export function CashDeficitAckModal({
   brokerCash,
   localExpected,
   diffAmount,
+  twT0Unconfirmed = false,
+  twT0PendingAmount = null,
+  twT0PendingSide = '',
   onAcknowledged,
 }: CashDeficitAckModalProps) {
   const [reason, setReason] = useState('轉出資金')
   const [reduceCapital, setReduceCapital] = useState(true)
   const [deductSkimmedFirst, setDeductSkimmedFirst] = useState(false)
+  const [confirmTwT0Settled, setConfirmTwT0Settled] = useState(false)
+  const [t0Prompted, setT0Prompted] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const idemRef = useRef<{ sig: string; key: string } | null>(null)
@@ -66,6 +75,8 @@ export function CashDeficitAckModal({
     setReason('轉出資金')
     setReduceCapital(true)
     setDeductSkimmedFirst(false)
+    setConfirmTwT0Settled(false)
+    setT0Prompted(false)
     setError('')
     idemRef.current = null
   }, [open, accountId])
@@ -83,7 +94,8 @@ export function CashDeficitAckModal({
 
   const cleanReason = reason.replace(/[\r\n\t]/g, ' ').trim()
   const cpCount = Array.from(cleanReason).length
-  const canSubmit = !submitting && cpCount >= 1 && cpCount <= 120
+  const showTwT0Confirm = Boolean(twT0Unconfirmed || t0Prompted)
+  const canSubmit = !submitting && cpCount >= 1 && cpCount <= 120 && (!showTwT0Confirm || confirmTwT0Settled)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -91,7 +103,7 @@ export function CashDeficitAckModal({
     inFlightRef.current = true
     setSubmitting(true)
     setError('')
-    const sig = `${accountId}|${cleanReason}|${reduceCapital ? '1' : '0'}|${deductSkimmedFirst ? '1' : '0'}`
+    const sig = `${accountId}|${cleanReason}|${reduceCapital ? '1' : '0'}|${deductSkimmedFirst ? '1' : '0'}|${confirmTwT0Settled ? '1' : '0'}`
     if (!idemRef.current || idemRef.current.sig !== sig) {
       idemRef.current = { sig, key: createIdempotencyKey('ackdef') }
     }
@@ -102,6 +114,7 @@ export function CashDeficitAckModal({
           reason: cleanReason,
           reduce_total_capital: reduceCapital,
           deduct_skimmed_first: deductSkimmedFirst,
+          confirm_tw_t0_settled: confirmTwT0Settled,
         },
         accountId,
         key
@@ -110,10 +123,14 @@ export function CashDeficitAckModal({
       await onAcknowledged(res)
       onClose()
     } catch (err) {
-      if (isDefiniteRejectionError(err)) {
+      const errMsg = (err as Error).message || '對齊失敗，請稍後重試'
+      if (isTwT0UnconfirmedError(errMsg)) {
+        setT0Prompted(true)
+        idemRef.current = null
+      } else if (isDefiniteRejectionError(err)) {
         idemRef.current = null
       }
-      setError((err as Error).message || '對齊失敗，請稍後重試')
+      setError(errMsg)
     } finally {
       setSubmitting(false)
       inFlightRef.current = false
@@ -151,13 +168,15 @@ export function CashDeficitAckModal({
           {(brokerCash != null || localExpected != null || diffAmount != null) && (
             <div className="grid grid-cols-3 gap-2 rounded-xl border border-[#F23645]/30 bg-[#F23645]/10 p-2.5 font-mono-num">
               <div>
-                <div className="text-[10px] text-[#848E9C]">券商實盤淨額</div>
+                <div className="text-[10px] text-[#848E9C]">券商交割淨總額</div>
                 <div className="mt-0.5 text-xs font-bold text-white">
                   {hideBalance ? '••••' : brokerCash != null ? fmtMoney(brokerCash, currency) : '即時核對'}
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-[#848E9C]">本機帳本預期</div>
+                <div className="text-[10px] text-[#848E9C]">
+                  {skimmedPool > 0 ? '本機預期總額（含抽水）' : '本機帳本預期'}
+                </div>
                 <div className="mt-0.5 text-xs font-bold text-[#B7BDC6]">
                   {hideBalance ? '••••' : localExpected != null ? fmtMoney(localExpected, currency) : '—'}
                 </div>
@@ -249,6 +268,28 @@ export function CashDeficitAckModal({
                   </div>
                   <div className="mt-0.5 text-[10px] text-[#848E9C]">
                     若本次匯出的是已停利抽水獲利，勾選此項會先扣減抽水池再扣交易現金
+                  </div>
+                </div>
+              </label>
+            )}
+
+            {showTwT0Confirm && (
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/12 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={confirmTwT0Settled}
+                  onChange={(e) => setConfirmTwT0Settled(e.target.checked)}
+                  className="mt-0.5 accent-amber-400"
+                />
+                <div>
+                  <div className="font-semibold text-amber-200">
+                    我已核對永豐網銀，確認今日台股到期交割已完成
+                    {twT0PendingAmount && twT0PendingAmount > 0
+                      ? `（${fmtMoney(twT0PendingAmount, currency)} ${twT0PendingSide === 'recv' ? '應收入帳' : '應付扣款'}）`
+                      : ''}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-amber-200/80">
+                    勾選後將一次完成「確認今日 T=0 交割＋單向對齊短少」，無需切換頁面操作
                   </div>
                 </div>
               </label>

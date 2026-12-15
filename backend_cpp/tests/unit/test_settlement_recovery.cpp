@@ -294,14 +294,18 @@ TEST_SUITE("settlement.recovery") {
         // 1) Safe withdrawable + cash gate surface the exact broker reason
         const auto w1 = engine::compute_safe_withdrawable(*e.ctx, true);
         CHECK_FALSE(w1["broker_verified"].get<bool>());
-        CHECK(w1["note"].get<std::string>().find("SystemMaintenance: 例行系統維護中") != std::string::npos);
+        CHECK(w1["note"].get<std::string>().find("券商系統維護中") != std::string::npos);
+        CHECK(w1["note"].get<std::string>().find("例行系統維護中") != std::string::npos);
+        CHECK(w1["note"].get<std::string>().find("SystemMaintenance") == std::string::npos);
 
         engine::CashGateOptions gopt;
         gopt.read_only = true;
         const auto g1 = engine::evaluate_buy_cash_gate(*e.ctx, money("100"), gopt);
         CHECK_FALSE(g1.allowed);
         CHECK(g1.block_code == engine::BlockCode::BalanceUnavailable);
-        CHECK(g1.reason.find("SystemMaintenance: 例行系統維護中") != std::string::npos);
+        CHECK(g1.reason.find("券商系統維護中") != std::string::npos);
+        CHECK(g1.reason.find("例行系統維護中") != std::string::npos);
+        CHECK(g1.reason.find("SystemMaintenance") == std::string::npos);
 
         // 2) Monitor cycle records unverified cash report and logs structured warning (rate-limited within 60 s)
         engine::MonitorOptions mopt;
@@ -309,8 +313,9 @@ TEST_SUITE("settlement.recovery") {
         mopt.broker_health = false;
         (void)engine::run_account_cycle(*e.ctx, *e.gw, mopt);
         CHECK(e.ctx->last_cash_report().status == "unverified");
-        CHECK(e.ctx->last_cash_report().json["message"].get<std::string>().find("SystemMaintenance: 例行系統維護中") !=
-              std::string::npos);
+        CHECK(e.ctx->last_cash_report().json["message"].get<std::string>().find("券商系統維護中") != std::string::npos);
+        CHECK(e.ctx->last_cash_report().json["message"].get<std::string>().find("例行系統維護中") != std::string::npos);
+        CHECK(e.ctx->last_cash_report().json["message"].get<std::string>().find("SystemMaintenance") == std::string::npos);
 
         const auto count_log = [&](std::string_view event_name) {
             int n = 0;

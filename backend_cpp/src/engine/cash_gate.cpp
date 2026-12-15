@@ -98,6 +98,8 @@ void invalidate_live_balance_cache(EngineContext& ctx, bool clear_post_snap) {
     c.fail_until_mono_ms = 0;
     c.fallback_verified_mono_ms = 0;
     c.fallback_fail_until_mono_ms = 0;
+    c.stale_expired_buy_earmark = Money{};
+    c.stale_expired_checked_mono_ms = 0;
     c.cash_backoff_until.clear();  // M5-Fix P1-A: the cash picture changed -> cash-blocked legs may try again at once
     ++c.cash_epoch;                // V-P1-3: wake cash-deferred compensation rows immediately on cash/balance change
     if (clear_post_snap) {
@@ -160,68 +162,8 @@ std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std:
     return {r2(buy_net), r2(sell_net)};
 }
 
-// (US settlement helpers are in us_settlement.cpp; buy_cash_reserve_net & has_unabsorbed_filled_post_snap in reservations.cpp.)
-
-void note_settlement_verification(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
-                                  bool fallback_active, const std::string& fallback_blocked_reason,
-                                  std::size_t fallback_positions_checked, std::size_t fallback_trades_checked) {
-    auto& c = ctx.balance();
-    const std::int64_t now_m = ctx.mono_ms();
-    const std::string acct(core::to_string(ctx.account()));
-    if (!bal.settlement_verified) {
-        const std::string reason = bal.settlement_error.empty() ? std::string("unknown") : bal.settlement_error;
-        if (fallback_active) {
-            c.settlement_fallback_active = true;
-            c.last_settle_warn_mono_ms.reset();
-            c.last_settle_warn_reason.clear();
-            if (!c.last_fallback_log_mono_ms || c.last_fallback_log_reason != reason ||
-                (now_m - *c.last_fallback_log_mono_ms) >= 60'000) {
-                c.last_fallback_log_mono_ms = now_m;
-                c.last_fallback_log_reason = reason;
-                log_event(core::LogLevel::Info, "settlement_fallback_active",
-                          {{"account", acct},
-                           {"currency", bal.currency},
-                           {"reason", reason},
-                           {"positions_checked", static_cast<std::int64_t>(fallback_positions_checked)},
-                           {"trades_checked", static_cast<std::int64_t>(fallback_trades_checked)}});
-            }
-            return;
-        }
-        c.settlement_fallback_active = false;
-        c.last_fallback_log_mono_ms.reset();
-        c.last_fallback_log_reason.clear();
-        if (!c.last_settle_warn_mono_ms || c.last_settle_warn_reason != reason ||
-            (now_m - *c.last_settle_warn_mono_ms) >= 60'000) {
-            c.last_settle_warn_mono_ms = now_m;
-            c.last_settle_warn_reason = reason;
-            if (fallback_blocked_reason.empty()) {
-                log_event(core::LogLevel::Warn, "settlement_unverified",
-                          {{"account", acct}, {"currency", bal.currency}, {"reason", reason}});
-            } else {
-                log_event(core::LogLevel::Warn, "settlement_unverified",
-                          {{"account", acct},
-                           {"currency", bal.currency},
-                           {"reason", reason},
-                           {"fallback_blocked_reason", fallback_blocked_reason}});
-            }
-        }
-        return;
-    }
-    if (!c.last_settle_warn_reason.empty() || c.unverified.has_value() || c.settlement_fallback_active ||
-        !c.last_fallback_log_reason.empty()) {
-        c.last_settle_warn_mono_ms.reset();
-        c.last_settle_warn_reason.clear();
-        c.settlement_fallback_active = false;
-        c.last_fallback_log_mono_ms.reset();
-        c.last_fallback_log_reason.clear();
-        c.fallback_verified_mono_ms = 0;
-        c.fallback_fail_until_mono_ms = 0;
-        log_event(core::LogLevel::Info, "settlement_verified_recovered",
-                  {{"account", acct},
-                   {"currency", bal.currency},
-                   {"rows", static_cast<std::int64_t>(bal.settlement_rows.size())}});
-    }
-}
+// (US settlement helpers are in us_settlement.cpp; buy_cash_reserve_net & has_unabsorbed_filled_post_snap in reservations.cpp;
+//  note_settlement_verification in settlement_fallback.cpp.)
 
 void absorb_post_snap_from_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
     auto& c = ctx.balance();
@@ -256,6 +198,17 @@ void absorb_post_snap_from_balance(EngineContext& ctx, const broker::BrokerAccou
                     continue;
                 }
                 if (meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 60'000) continue;
+                // D11-P2-02: expire open !closed_pending_drop post_snap after >= 90s on a healthy non-zero balance
+                // snapshot once the order is confirmed resting (or terminal/absent) so concurrent releases cannot
+                // wedge sync / deficit-ack forever.
+                if (!meta.closed_pending_drop && now_m - meta.submit_mono_ms >= 90'000 &&
+                    (!avail.is_zero() || (bal.total_cash && !bal.total_cash->is_zero()))) {
+                    const auto ord = ctx.db().get_order_by_id(oid);
+                    const bool settled_resting = !ord || ord->status == core::OrderStatus::Submitted ||
+                                                 ord->status == core::OrderStatus::PartiallyFilled ||
+                                                 core::is_terminal(ord->status);
+                    if (settled_resting) continue;
+                }
                 kept.emplace_back(oid, meta);
             }
             c.post_snap = std::move(kept);
@@ -282,6 +235,8 @@ void seed_live_balance_cache(EngineContext& ctx, const broker::BrokerAccountBala
     c.settlement_fallback_active = false;
     c.fallback_verified_mono_ms = 0;
     c.fallback_fail_until_mono_ms = 0;
+    c.stale_expired_buy_earmark = Money{};
+    c.stale_expired_checked_mono_ms = 0;
     c.fail_until_mono_ms = 0;
     if (recovered_from_unverified) {
         c.cash_backoff_until.clear();
@@ -357,7 +312,12 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               std::optional<Money> unposted_sell_override,
                                               Money bp_earmark_headroom,
                                               std::optional<Money> broker_open_res,
-                                              std::optional<Money> prefunded_payable_override) {
+                                              std::optional<Money> prefunded_payable_override,
+                                              Money stale_expired_bp,
+                                              std::optional<Money> prefunded_receivable_override,
+                                              Money prefunded_t0_receivable,
+                                              Money prefunded_future_payable,
+                                              Money prefunded_future_local_buy) {
     LiveBalanceBounds o;
     const Money raw_avail = b.available_cash;
     o.broker_available = r2(mmax(raw_avail, Money{}));
@@ -365,6 +325,7 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
     o.pending_settlement = r2(b.pending_settlement);
     const Money payable = r2(mmax(b.pending_payable, mmax(-o.pending_settlement, Money{})));
     const Money receivable = r2(mmax(b.pending_receivable, mmax(o.pending_settlement, Money{})));
+    o.effective_receivable = receivable;
     const Money unposted_sell_credit =
         unposted_sell_override ? r2(mmax(*unposted_sell_override, Money{})) : mmax(recent_sell_fills - receivable, Money{});
     const bool use_tw_union = !b.buy_settlements_prefunded && tw_payable.has_value();
@@ -401,11 +362,14 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
             if (b.buy_settlements_prefunded) {
                 const Money open_at_broker = broker_open_res ? r2(mmax(*broker_open_res, Money{})) : all_res;
                 const Money eff_pay = prefunded_payable_override ? r2(mmax(*prefunded_payable_override, Money{})) : payable;
+                const Money eff_recv_in = prefunded_receivable_override ? r2(mmax(*prefunded_receivable_override, Money{})) : receivable;
                 const PrefundedBalanceNet pn = compute_prefunded_balance_net(
-                    raw_tot, raw_avail, open_at_broker, eff_pay, receivable, unposted_sell_credit, recent_buy_fills,
-                    bp_earmark_headroom);
+                    raw_tot, raw_avail, open_at_broker, eff_pay, eff_recv_in, unposted_sell_credit, recent_buy_fills,
+                    bp_earmark_headroom, stale_expired_bp, prefunded_t0_receivable,
+                    prefunded_future_payable, prefunded_future_local_buy);
                 o.effective_broker_total = pn.effective_broker_total;
                 o.effective_payable = pn.effective_payable;
+                o.effective_receivable = pn.effective_receivable;
                 const Money unposted_for_avail = r2(mmax(pn.local_unposted_buy - unexplained_hold, Money{}));
                 const Money unbooked_res = r2(mmax(unconf_res, mmax(all_res - open_at_broker, Money{})));
                 const Money avail_bound = r2(mmax(raw_avail - skimmed - unbooked_res - unposted_for_avail, Money{}));
@@ -572,7 +536,9 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     if (!bal->settlement_verified && strict) {
         const auto fb = evaluate_settlement_fallback(ctx, *bal, {});
         if (!fb.allowed) {
-            const std::string why = bal->settlement_error.empty() ? std::string("settlements 異常或幣別／欄位不明") : bal->settlement_error;
+            const std::string why = bal->settlement_error.empty()
+                                        ? std::string("券商未交割明細查詢異常或欄位不明")
+                                        : core::text::user_facing_broker_error(bal->settlement_error);
             const std::string fb_why = fb.reason.empty() ? std::string() : ("；補償核對未通過：" + fb.reason);
             return unavailable("防違約安全閘門：目前無法確認券商 " + settle + " 未交割應付款明細（" + why + fb_why +
                                "），為防止違約交割已暫停買進（待查詢恢復後自動解除，賣出與停利不受影響）");
@@ -611,11 +577,18 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s, opt.ex);
     const Money pf_buy = (bal->buy_settlements_prefunded && us_pf) ? us_pf->recent_buy_fills : recent.first;
     const std::optional<Money> pf_pay = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->payable) : std::nullopt;
+    const std::optional<Money> pf_recv = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->receivable) : std::nullopt;
+    const Money pf_t0_recv = (bal->buy_settlements_prefunded && us_pf) ? us_pf->t0_receivable : Money{};
+    const Money pf_fut_pay = (bal->buy_settlements_prefunded && us_pf) ? us_pf->future_payable : Money{};
+    const Money pf_fut_loc = (bal->buy_settlements_prefunded && us_pf) ? us_pf->future_local_buy : Money{};
+    const Money unp = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
+    const Money stale_bp = us_verified_stale_expired_buy_earmark(
+        ctx, s, *bal, res.broker_open, r2(pf_recv.value_or(Money{}) + pf_t0_recv + unp));
     LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
-        us_pf ? us_pf->unposted_sell : std::nullopt, bp_headroom, res.broker_open, pf_pay);
+        us_pf ? us_pf->unposted_sell : std::nullopt, bp_headroom, res.broker_open, pf_pay, stale_bp, pf_recv,
+        pf_t0_recv, pf_fut_pay, pf_fut_loc);
     const Money vpay = pf_pay ? *pf_pay : bnd.effective_payable;
-    const Money unp = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
     if (const auto err = validate_balance_maintenance_or_fallback_hold(
             ctx, s, *bal, local_expected_total, vpay, bnd.effective_payable, unp, opt.ex, res, tol, using_settlement_fallback, opt.read_only)) {
         return unavailable("防違約安全閘門：" + *err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
@@ -634,7 +607,9 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             if (!fresh->settlement_verified && strict) {
                 const auto fb2 = evaluate_settlement_fallback(ctx, *fresh, {});
                 if (!fb2.allowed) {
-                    const std::string why = fresh->settlement_error.empty() ? std::string("settlements 查詢失敗") : fresh->settlement_error;
+                    const std::string why = fresh->settlement_error.empty()
+                                                ? std::string("券商未交割明細查詢失敗")
+                                                : core::text::user_facing_broker_error(fresh->settlement_error);
                     const std::string fb_why = fb2.reason.empty() ? std::string() : ("；補償核對未通過：" + fb2.reason);
                     return unavailable("防違約安全閘門：即時重查券商 " + settle + " 未交割應付款明細失敗（" + why + fb_why +
                                        "），為防止違約交割已暫停買進（待查詢恢復後自動解除，賣出與停利不受影響）");
@@ -659,11 +634,18 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             const Money fresh_bp = us_prefunded_bp_earmark_headroom(ctx, s, opt.ex);
             const Money f_buy = (bal->buy_settlements_prefunded && us_pf) ? us_pf->recent_buy_fills : recent.first;
             const std::optional<Money> f_pay = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->payable) : std::nullopt;
+            const std::optional<Money> f_recv = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->receivable) : std::nullopt;
+            const Money f_t0_recv = (bal->buy_settlements_prefunded && us_pf) ? us_pf->t0_receivable : Money{};
+            const Money f_fut_pay = (bal->buy_settlements_prefunded && us_pf) ? us_pf->future_payable : Money{};
+            const Money f_fut_loc = (bal->buy_settlements_prefunded && us_pf) ? us_pf->future_local_buy : Money{};
+            const Money unp2 = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
+            const Money fresh_stale = us_verified_stale_expired_buy_earmark(
+                ctx, s, *bal, res.broker_open, r2(f_recv.value_or(Money{}) + f_t0_recv + unp2));
             bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
                                               f_buy, recent.second, tw_p, us_pf ? us_pf->unposted_sell : std::nullopt,
-                                              fresh_bp, res.broker_open, f_pay);
+                                              fresh_bp, res.broker_open, f_pay, fresh_stale, f_recv, f_t0_recv,
+                                              f_fut_pay, f_fut_loc);
             const Money vpay2 = f_pay ? *f_pay : bnd.effective_payable;
-            const Money unp2 = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
             if (const auto err = validate_balance_maintenance_or_fallback_hold(
                     ctx, s, *bal, local_expected_total, vpay2, bnd.effective_payable, unp2, opt.ex, res, tol, using_settlement_fallback, false)) {
                 return unavailable("防違約安全閘門：" + *err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
@@ -683,7 +665,8 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
         return block(g, BlockCode::CashMismatch,
                      "防違約安全閘門：券商實盤" + ccy_zh + "（" + cur + fmt2(bnd.effective_broker_total) + "，可用 " + cur +
                          fmt2(bnd.broker_available) + "）低於本機帳本（" + cur + fmt2(local_expected_total) + "，短少 " +
-                         signed2(bnd.cash_diff) + "），已暫停買進以防違約交割（待補足資金或對帳一致後自動恢復）");
+                         signed2(bnd.cash_diff) +
+                         "），已暫停買進以防違約交割（待補足資金或對帳一致後自動恢復；若為自行轉出資金或銀行扣費，請至「資金錢包 → 填寫原因並解除警示」單向對齊）");
     }
     g.allowed = prot_eff >= eff_required;
     if (g.allowed) return g;

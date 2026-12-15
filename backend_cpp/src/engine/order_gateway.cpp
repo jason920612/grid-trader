@@ -2,6 +2,7 @@
 #include "engine/order_gateway.hpp"
 
 #include "core/int128.hpp"
+#include "core/text.hpp"
 #include "engine/bot_legs.hpp"
 #include "engine/cash_gate.hpp"
 #include "engine/etf/etf_bot_basket.hpp"
@@ -193,7 +194,7 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
     const market::MarketSessionInfo sess = ctx.session(&s);
     if (o.id.empty()) o.id = new_order_id();  // M4-Fix-1 P2-4: "ord-" + 96-bit CSPRNG hex
     if (!ctx.recovery_complete()) {
-        return blocked(in, BlockCode::RecoveryPending, "啟動復原尚未完成券商委託對帳（PendingSubmit 待核對），暫停送出新委託");
+        return blocked(in, BlockCode::RecoveryPending, "啟動復原尚未完成券商委託對帳（待確認委託核對中），暫停送出新委託");
     }
     // 1. kill latch (lock-free) + persisted kill switch (fail closed)
     if (ctx.kill().latched() || ctx.kill().is_active(s.kill_switch)) {
@@ -263,7 +264,9 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
         } catch (const GateBlocked& g) {
             return blocked(in, g.code(), g.what());
         } catch (const std::exception& e) {
-            return blocked(in, BlockCode::BalanceUnavailable, std::string("防違約安全閘門檢查異常（未送單，將自動重試）：") + e.what());
+            log_event(core::LogLevel::Warn, "cash_gate_exception", {{"symbol", o.symbol}, {"error", e.what()}});
+            return blocked(in, BlockCode::BalanceUnavailable,
+                           "防違約安全閘門檢查異常（未送單，將自動重試）：" + core::text::user_facing_broker_error(e.what()));
         }
     } else if (o.leg_type == LegType::CustomEtf) {
         // M4-C1: a manual custom-ETF leg sells only the ETF's own FREE constituent shares
@@ -327,10 +330,11 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
         try {
             res = ctx.broker().place_order(*req);
         } catch (const std::exception& e) {
+            log_event(core::LogLevel::Warn, "place_order_exception", {{"symbol", o.symbol}, {"error", e.what()}});
             res = broker::BrokerOrderResult{};
             res.status = broker::OrderOutcome::Unknown;
             res.error_code = broker::BrokerErrorCode::OutcomeUnknown;
-            res.message = std::string("送單過程發生例外，結果不明，已鎖定待券商對帳確認：") + e.what();
+            res.message = "送單過程發生異常，結果不明，已鎖定待券商對帳確認：" + core::text::user_facing_broker_error(e.what());
         }
     }
     return finish(in, res, gate, est);

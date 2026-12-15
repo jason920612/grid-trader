@@ -50,6 +50,13 @@ struct BalanceCache {
     std::size_t fallback_positions_checked{0};
     std::size_t fallback_trades_checked{0};
     std::string fallback_fail_reason;
+    // SinoPac leaves post-close Expired DAY BUYs as Submitted/PartiallyFilled in list_trades() overnight
+    // and may still hold their buying power until batch reset; track exact statutory earmark (shared by
+    // verified and 502-fallback balance math, cached up to 60s per session_gen + balance gen).
+    Money stale_expired_buy_earmark;
+    std::int64_t stale_expired_checked_mono_ms{0};
+    std::int64_t stale_expired_session_gen{-1};
+    std::uint64_t stale_expired_bal_gen{0};
     std::optional<std::int64_t> last_fallback_log_mono_ms;
     std::string last_fallback_log_reason;
     std::optional<Money> last_observed_avail;

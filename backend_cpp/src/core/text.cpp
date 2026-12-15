@@ -338,4 +338,101 @@ std::string sanitize_sensitive_text(std::string_view s, const std::vector<std::s
     return out;
 }
 
+std::string order_status_zh(std::string_view status_key) {
+    const std::string k = ascii_lower(py_strip(status_key));
+    if (k == "pending_submit") return "待確認送單";
+    if (k == "unknown") return "狀態不明";
+    if (k == "needs_review") return "待人工核對";
+    if (k == "submitted") return "已送出掛單";
+    if (k == "partially_filled") return "部分成交";
+    if (k == "filled") return "已成交";
+    if (k == "cancel_pending") return "撤單處理中";
+    if (k == "cancelled") return "已撤銷";
+    if (k == "rejected") return "已拒單";
+    if (k == "expired") return "已過期";
+    if (k == "failed") return "委託失敗";
+    return "未確認狀態";
+}
+
+namespace {
+
+void strip_keys_clause(std::string& s) {
+    for (const std::pair<std::string_view, std::string_view> pair :
+         std::array<std::pair<std::string_view, std::string_view>, 2>{
+             {{"（keys=[", "）"}, {"(keys=[", ")"}}}) {
+        std::size_t pos = 0;
+        while ((pos = s.find(pair.first, pos)) != std::string::npos) {
+            const std::size_t end = s.find(pair.second, pos + pair.first.size());
+            if (end == std::string::npos) break;
+            s.erase(pos, end - pos + pair.second.size());
+        }
+    }
+    if (const std::size_t kpos = s.find("keys=["); kpos != std::string::npos) {
+        const std::size_t end = s.find(']', kpos);
+        if (end != std::string::npos) s.erase(kpos, end - kpos + 1);
+    }
+}
+
+bool has_non_ascii(std::string_view s) noexcept {
+    for (const char ch : s) {
+        if (static_cast<unsigned char>(ch) >= 0x80U) return true;
+    }
+    return false;
+}
+
+std::string extract_zh_detail(std::string_view s) {
+    const std::size_t colon = s.find(':');
+    if (colon == std::string_view::npos) return {};
+    const std::string_view tail = py_strip(s.substr(colon + 1));
+    if (!tail.empty() && has_non_ascii(tail) && !contains(tail, "P2P/v:") && !contains(tail, "keys=[")) {
+        return std::string(truncate_utf8_code_points(tail, 80));
+    }
+    return {};
+}
+
+}  // namespace
+
+std::string user_facing_broker_error(std::string_view raw) {
+    std::string s = sanitize_sensitive_text(py_strip(raw));
+    if (s.empty()) return {};
+    strip_keys_clause(s);
+    const std::string low = ascii_lower(s);
+    if (contains(low, "systemmaintenance")) {
+        const std::string det = extract_zh_detail(s);
+        return det.empty() ? std::string("券商系統維護中，請稍候系統自動恢復") : ("券商系統維護中：" + det);
+    }
+    if (contains(low, "caexpirederror") || contains(low, "caerror")) {
+        return "永豐 CA 憑證已過期或驗證異常，請至設定更新憑證後重新連線";
+    }
+    if (contains(low, "session_not_found") || contains(low, "autherror") || contains(low, "tokenerror")) {
+        return "券商連線工作階段已失效，系統將自動重新連線";
+    }
+    if (contains(low, "orderoutcomeunknownerror")) {
+        return "券商未回傳明確下單結果（已鎖定待自動對帳，切勿重複送單）";
+    }
+    if (contains(low, "code: 502") || contains(low, "http 502") || contains(low, "detail: gtra") ||
+        contains(low, "servererror")) {
+        return "永豐券商伺服器暫時回應異常（502），系統將自動重試恢復";
+    }
+    if (contains(low, "http 429") || (contains(low, "429") && contains(low, "rate"))) {
+        return "永豐券商請求頻率暫時受限（429），系統將自動稍後重試";
+    }
+    if (contains(low, "timeout") || contains(low, "timed out") || contains(low, "sdk_timeout")) {
+        return "永豐券商連線回應逾時，系統將自動重試";
+    }
+    if (contains(low, "rpc error code=")) {
+        return "券商通訊暫時異常，系統將自動重試";
+    }
+    replace_literal(s, "settlements RPC", "券商未交割明細查詢");
+    replace_literal(s, "settlements 查詢異常", "券商未交割明細查詢異常");
+    replace_literal(s, "settlements 查詢失敗", "券商未交割明細查詢失敗");
+    replace_literal(s, "回傳 null", "回傳空白資料");
+    if (!has_non_ascii(s) &&
+        (contains(low, "p2p/v:") || contains(low, "traceback") || contains(low, "exception") ||
+         contains(low, "error:") || contains(low, "http "))) {
+        return "永豐券商暫時回應異常，系統將自動重試";
+    }
+    return std::string(truncate_utf8_code_points(py_strip(s), 140));
+}
+
 }  // namespace gt::core::text

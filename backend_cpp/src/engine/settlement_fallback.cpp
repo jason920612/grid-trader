@@ -3,6 +3,8 @@
 
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
+#include "engine/cash_gate.hpp"
+#include "engine/close_out.hpp"
 #include "engine/position_protections.hpp"
 #include "engine/us_settlement.hpp"
 #include "market/settlement.hpp"
@@ -54,6 +56,50 @@ bool is_local_closed_unfilled(core::OrderStatus s) noexcept {
             return false;
     }
     return false;
+}
+
+bool is_post_close_stale_expired_echo(EngineContext& ctx, const broker::BrokerTradeStatus& tr,
+                                      const storage::OrderRecord& local) {
+    // SinoPac keeps post-close DAY/ROD orders in Submitted/PartiallyFilled in list_trades() overnight even
+    // though close_out.cpp safely expired them after regular close + grace; only allow when fills match 1:1.
+    if (local.status != core::OrderStatus::Expired) return false;
+    if (local.tif != storage::TifType::Day && local.tif != storage::TifType::Rod) return false;
+    if (tr.has_fractional_fill || tr.filled_qty != local.filled_quantity) return false;
+    if (tr.status != broker::TradeStatus::Submitted && tr.status != broker::TradeStatus::PartiallyFilled) {
+        return false;
+    }
+    return order_session_closed(ctx, local);
+}
+
+storage::AppSettings us_statutory_bp_settings(const storage::AppSettings& s) {
+    constexpr core::Ratio kUsStatutoryBpRatePct = core::Ratio::from_raw(15'000'000);  // SinoPac US 0.15% standard
+    storage::AppSettings s_bp = s;
+    if (s_bp.fee_rate_pct < kUsStatutoryBpRatePct) s_bp.fee_rate_pct = kUsStatutoryBpRatePct;
+    return s_bp;
+}
+
+Px order_unit_price_for_bp(const storage::OrderRecord& o, Money total_fallback, Shares qty_fallback) {
+    if (o.limit_price.is_positive()) return o.limit_price;
+    if (total_fallback.is_positive() && qty_fallback.is_positive()) {
+        return Px::from_raw(core::div_round_or_throw(total_fallback.raw(), qty_fallback.count(), core::Round::Ceil));
+    }
+    return Px{};
+}
+
+Money accumulate_stale_expired_buy_bp(EngineContext& ctx, const storage::OrderRecord& local,
+                                      const storage::AppSettings& s_local, const storage::AppSettings& s_bp,
+                                      Money monthly, Money& running) {
+    if (ctx.market() != core::Market::US || local.action != core::Action::Buy) return Money{};
+    const Shares rem = max_shares(local.quantity - local.filled_quantity, Shares{});
+    const Px unit = order_unit_price_for_bp(local, local.notional_usd, local.quantity);
+    if (!rem.is_positive() || !unit.is_positive()) return Money{};
+    FeeArgs fa;
+    fa.monthly_base = monthly;
+    fa.extra_monthly_volume = running;
+    const FeeQuote lq = ctx.calc_fees(core::Action::Buy, rem, unit, local.symbol, fa, &s_local);
+    const FeeQuote bq = ctx.calc_fees(core::Action::Buy, rem, unit, local.symbol, fa, &s_bp);
+    running += lq.gross;
+    return r2(max_money(bq.net_settlement, lq.net_settlement));
 }
 
 bool has_unparseable_recent_us_buy_fill(EngineContext& ctx, std::int64_t now_ms) {
@@ -127,9 +173,7 @@ PositionMatchResult compute_position_mismatches(const std::vector<storage::BotCo
 
 Money us_unsettled_buy_bp_headroom(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex) {
     if (ctx.market() != core::Market::US || ctx.profile().paper || ctx.profile().simulated_cash) return Money{};
-    constexpr core::Ratio kUsStatutoryBpRatePct = core::Ratio::from_raw(15'000'000);  // SinoPac US 0.15% standard
-    storage::AppSettings s_bp = s;
-    if (s_bp.fee_rate_pct < kUsStatutoryBpRatePct) s_bp.fee_rate_pct = kUsStatutoryBpRatePct;
+    const storage::AppSettings s_bp = us_statutory_bp_settings(s);
 
     std::set<std::string> post_snap_ids;
     for (const auto& [oid, meta] : ctx.balance().post_snap) {
@@ -148,12 +192,7 @@ Money us_unsettled_buy_bp_headroom(EngineContext& ctx, const storage::AppSetting
         if (!at_broker) continue;
         const Shares rem = max_shares(o.quantity - o.filled_quantity, Shares{});
         if (!rem.is_positive()) continue;
-        const Px unit = o.limit_price.is_positive()
-                            ? o.limit_price
-                            : (o.notional_usd.is_positive() && o.quantity.is_positive()
-                                   ? Px::from_raw(core::div_round_or_throw(o.notional_usd.raw(), o.quantity.count(),
-                                                                           core::Round::Ceil))
-                                   : Px{});
+        const Px unit = order_unit_price_for_bp(o, o.notional_usd, o.quantity);
         if (!unit.is_positive()) continue;
         FeeArgs fa;
         fa.monthly_base = monthly;
@@ -213,13 +252,66 @@ Money us_unsettled_buy_bp_headroom(EngineContext& ctx, const storage::AppSetting
     return headroom;
 }
 
+Money us_verified_stale_expired_buy_earmark(EngineContext& ctx, const storage::AppSettings& s,
+                                            const broker::BrokerAccountBalance& bal, Money broker_open_res,
+                                            Money pending_sell_credit) {
+    if (ctx.market() != core::Market::US || ctx.profile().paper || ctx.profile().simulated_cash) return Money{};
+    if (!bal.buy_settlements_prefunded || !bal.total_cash) return Money{};
+    auto& c = ctx.balance();
+    const std::int64_t now_m = ctx.mono_ms();
+    const std::int64_t sess_gen = ctx.broker().session_generation();
+    // NEW-P1-02: return O(1) fallback-cached stale earmark before gap check so pre-open sell credits never hide it.
+    if (c.fallback_verified_mono_ms > 0 && (now_m - c.fallback_verified_mono_ms) < kFallbackCacheTtlMs &&
+        c.fallback_session_gen == sess_gen && c.fallback_bal_gen == c.gen) {
+        return r2(max_money(c.stale_expired_buy_earmark, Money{}));
+    }
+    const Money gap = r2(*bal.total_cash + max_money(pending_sell_credit, Money{}) - bal.available_cash);
+    if (gap <= r2(max_money(broker_open_res, Money{}) + kCent)) return Money{};
+    if (!bal.settlement_verified) return Money{};
+    if (c.stale_expired_checked_mono_ms > 0 && (now_m - c.stale_expired_checked_mono_ms) < kFallbackCacheTtlMs &&
+        c.stale_expired_session_gen == sess_gen && c.stale_expired_bal_gen == c.gen) {
+        return r2(max_money(c.stale_expired_buy_earmark, Money{}));
+    }
+    if (!ctx.broker().is_healthy() || !ctx.recovery_complete()) return Money{};
+    std::vector<broker::BrokerTradeStatus> trades;
+    try {
+        trades = ctx.broker().list_all_trades();
+    } catch (const std::exception&) {
+        return Money{};
+    }
+    if (!ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) return Money{};
+    const storage::AppSettings s_bp = us_statutory_bp_settings(s);
+    const Money monthly = ctx.monthly_volume();
+    Money running, total_bp;
+    std::set<std::string> seen;
+    for (const auto& tr : trades) {
+        if (tr.broker_order_id.empty()) continue;
+        const auto local = ctx.db().get_order_by_broker_id(tr.broker_order_id);
+        if (!local || !is_post_close_stale_expired_echo(ctx, tr, *local)) continue;
+        if (!seen.insert(local->id).second) continue;
+        total_bp = r2(total_bp + accumulate_stale_expired_buy_bp(ctx, *local, s, s_bp, monthly, running));
+    }
+    c.stale_expired_checked_mono_ms = now_m;
+    c.stale_expired_session_gen = sess_gen;
+    c.stale_expired_bal_gen = c.gen;
+    c.stale_expired_buy_earmark = total_bp;
+    return total_bp;
+}
+
 Money us_fallback_unexplained_hold(EngineContext& ctx, const storage::AppSettings& s, const BuyReservations& full_res,
                                    const broker::BrokerAccountBalance& bal, Money effective_payable, Money sell_credit) {
     if (!bal.buy_settlements_prefunded || !bal.total_cash) return Money{};
     const Money raw_tot = r2(*bal.total_cash);
     const Money raw_avail = r2(bal.available_cash);
     const Money bp_headroom = us_unsettled_buy_bp_headroom(ctx, s);
-    const Money explained = r2(full_res.broker_open + max_money(effective_payable, Money{}) + bp_headroom);
+    // P1-02 (D12): compute_prefunded_balance_net already subtracted stale_expired_bp before deriving
+    // effective_payable, so effective_payable and stale_expired_bp are strictly disjoint (zero double-count).
+    const Money stale_expired_bp =
+        ctx.balance().fallback_verified_mono_ms > 0
+            ? r2(max_money(ctx.balance().stale_expired_buy_earmark, Money{}))
+            : Money{};
+    const Money explained =
+        r2(full_res.broker_open + max_money(effective_payable, Money{}) + bp_headroom + stale_expired_bp);
     const Money down_hold = r2(max_money(raw_tot + sell_credit - raw_avail - explained, Money{}));
     const Money up_surplus = r2(max_money(raw_avail - (raw_tot + sell_credit), Money{}));
     return max_money(down_hold, up_surplus);
@@ -259,6 +351,8 @@ void mark_zero_balance_maintenance_unverified(EngineContext& ctx, const broker::
     c.verified.reset();
     c.unverified = bal;
     c.settlement_fallback_active = false;
+    c.stale_expired_buy_earmark = Money{};
+    c.stale_expired_checked_mono_ms = 0;
     if (refresh_fail_ttl) c.fail_until_mono_ms = now_m + kFallbackFailTtlMs;
     c.last_fallback_log_mono_ms.reset();
     c.last_fallback_log_reason.clear();
@@ -415,6 +509,8 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
         c.fallback_verified_mono_ms = 0;
         c.fallback_fail_until_mono_ms = now_m + kFallbackFailTtlMs;
         c.fallback_session_gen = sess_gen;
+        c.stale_expired_buy_earmark = Money{};
+        c.stale_expired_checked_mono_ms = 0;
         c.fallback_fail_reason = why;
         return {false, 0, 0, std::move(why)};
     };
@@ -429,6 +525,10 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
     if (!ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) {
         return fail_and_cache("查詢委託紀錄後券商連線降級或世代變更");
     }
+    Money stale_expired_buy_bp;
+    std::set<std::string> seen_stale_expired_ids;
+    std::optional<storage::AppSettings> stale_s_local, stale_s_bp;
+    Money stale_monthly, stale_running;
     for (const auto& tr : trades) {
         const bool zero_terminal = (tr.status == broker::TradeStatus::Cancelled || tr.status == broker::TradeStatus::Rejected) &&
                                    !tr.filled_qty.is_positive() && !tr.has_fractional_fill;
@@ -454,7 +554,23 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
             return fail_and_cache("券商回報已成交但本機尚未入帳，禁止補償計算");
         }
         if (is_broker_working(tr.status) && is_local_closed_unfilled(local->status)) {
-            return fail_and_cache("券商委託仍在途中但本機已結案，禁止補償計算");
+            if (!is_post_close_stale_expired_echo(ctx, tr, *local)) {
+                const std::string sym_tag =
+                    core::text::sanitize_sensitive_text(tr.symbol.empty() ? tr.broker_order_id : tr.symbol);
+                return fail_and_cache("券商仍回報「" + sym_tag +
+                                      "」委託進行中但本機已註記撤單或失效，為防重複扣款暫停帳本補償（系統將持續對帳，或請至券商 App 確認該單是否已撤銷）");
+            }
+            if (ctx.market() == core::Market::US && local->action == core::Action::Buy &&
+                seen_stale_expired_ids.insert(local->id).second) {
+                if (!stale_s_local) {
+                    stale_s_local = ctx.settings();
+                    stale_s_bp = us_statutory_bp_settings(*stale_s_local);
+                    stale_monthly = ctx.monthly_volume();
+                }
+                stale_expired_buy_bp = r2(
+                    stale_expired_buy_bp +
+                    accumulate_stale_expired_buy_bp(ctx, *local, *stale_s_local, *stale_s_bp, stale_monthly, stale_running));
+            }
         }
     }
 
@@ -490,8 +606,75 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
     c.fallback_bal_gen = c.gen;
     c.fallback_positions_checked = pos_checked;
     c.fallback_trades_checked = trades.size();
+    c.stale_expired_buy_earmark = stale_expired_buy_bp;
+    c.stale_expired_checked_mono_ms = now_m;
+    c.stale_expired_session_gen = sess_gen;
+    c.stale_expired_bal_gen = c.gen;
     c.fallback_fail_reason.clear();
     return {true, pos_checked, trades.size(), ""};
+}
+
+void note_settlement_verification(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                  bool fallback_active, const std::string& fallback_blocked_reason,
+                                  std::size_t fallback_positions_checked, std::size_t fallback_trades_checked) {
+    auto& c = ctx.balance();
+    const std::int64_t now_m = ctx.mono_ms();
+    const std::string acct(core::to_string(ctx.account()));
+    if (!bal.settlement_verified) {
+        const std::string reason = bal.settlement_error.empty() ? std::string("unknown") : bal.settlement_error;
+        if (fallback_active) {
+            c.settlement_fallback_active = true;
+            c.last_settle_warn_mono_ms.reset();
+            c.last_settle_warn_reason.clear();
+            if (!c.last_fallback_log_mono_ms || c.last_fallback_log_reason != reason ||
+                (now_m - *c.last_fallback_log_mono_ms) >= 60'000) {
+                c.last_fallback_log_mono_ms = now_m;
+                c.last_fallback_log_reason = reason;
+                log_event(core::LogLevel::Info, "settlement_fallback_active",
+                          {{"account", acct},
+                           {"currency", bal.currency},
+                           {"reason", reason},
+                           {"positions_checked", static_cast<std::int64_t>(fallback_positions_checked)},
+                           {"trades_checked", static_cast<std::int64_t>(fallback_trades_checked)}});
+            }
+            return;
+        }
+        c.settlement_fallback_active = false;
+        c.last_fallback_log_mono_ms.reset();
+        c.last_fallback_log_reason.clear();
+        if (!c.last_settle_warn_mono_ms || c.last_settle_warn_reason != reason ||
+            (now_m - *c.last_settle_warn_mono_ms) >= 60'000) {
+            c.last_settle_warn_mono_ms = now_m;
+            c.last_settle_warn_reason = reason;
+            if (fallback_blocked_reason.empty()) {
+                log_event(core::LogLevel::Warn, "settlement_unverified",
+                          {{"account", acct}, {"currency", bal.currency}, {"reason", reason}});
+            } else {
+                log_event(core::LogLevel::Warn, "settlement_unverified",
+                          {{"account", acct},
+                           {"currency", bal.currency},
+                           {"reason", reason},
+                           {"fallback_blocked_reason", fallback_blocked_reason}});
+            }
+        }
+        return;
+    }
+    if (!c.last_settle_warn_reason.empty() || c.unverified.has_value() || c.settlement_fallback_active ||
+        !c.last_fallback_log_reason.empty()) {
+        c.last_settle_warn_mono_ms.reset();
+        c.last_settle_warn_reason.clear();
+        c.settlement_fallback_active = false;
+        c.last_fallback_log_mono_ms.reset();
+        c.last_fallback_log_reason.clear();
+        c.fallback_verified_mono_ms = 0;
+        c.fallback_fail_until_mono_ms = 0;
+        c.stale_expired_buy_earmark = Money{};
+        c.stale_expired_checked_mono_ms = 0;
+        log_event(core::LogLevel::Info, "settlement_verified_recovered",
+                  {{"account", acct},
+                   {"currency", bal.currency},
+                   {"rows", static_cast<std::int64_t>(bal.settlement_rows.size())}});
+    }
 }
 
 }  // namespace gt::engine

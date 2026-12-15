@@ -1,6 +1,7 @@
 // GridTrader route C - M4-B compensation queue processor (see comp_exec.hpp).
 #include "engine/comp_exec.hpp"
 
+#include "core/text.hpp"
 #include "engine/bot_eval_sell.hpp"
 #include "engine/bot_legs.hpp"
 #include "engine/bot_rules.hpp"
@@ -667,10 +668,13 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
         open_price = ref.is_positive() ? ref : (quote->prev_close.is_positive() ? quote->prev_close : quote->price);
         if (!open_price.is_positive() || quote->is_halted) return;
     } else {
-        // V-P1-13 + P1-02 + CRO-P1-03: sell comps allow quote_exit_tradable + us_exit_trigger_grade on thin/limit-down symbols.
+        // V-P1-13 + P1-02 + CRO-P1-03 + P1-04 (D12): sell comps allow exit-grade; active/rolled/BestOpen buy comps allow US thin-RTH.
+        const bool buy_thin = item.source == storage::CompSource::Spot || item.cap_mode == storage::CapMode::BestOpen ||
+                              !item.rolled_order_ids.empty();
         const bool tradable = item.action == core::Action::Sell
                                   ? (quote_exit_tradable(ctx, *quote, x.sess) && us_exit_trigger_grade(ctx, *quote, x.sess))
-                                  : (quote_tradable(ctx, *quote, true) && us_trigger_grade(ctx, *quote, x.sess));
+                                  : ((quote_tradable(ctx, *quote, true) && us_trigger_grade(ctx, *quote, x.sess)) ||
+                                     (buy_thin && x.sess.is_rth && us_thin_rth_tradable(ctx, *quote, x.sess)));
         if (!tradable) return;
         open_price = quote->price;
     }
@@ -732,8 +736,9 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
             finalize_with_existing_order(ctx, item, *existing);
             return;
         }
-        if (requeue_waiting(ctx, item, std::string("尚未送出委託：執行異常 ") + e.what() + "（意圖保留，5 分鐘後自動重試）", 300) == RestoreOutcome::Restored) {
-            notify_waiting_throttled(ctx, item, e.what());
+        const std::string friendly = core::text::user_facing_broker_error(e.what());
+        if (requeue_waiting(ctx, item, "尚未送出委託：執行異常（" + friendly + "，意圖保留，5 分鐘後自動重試）", 300) == RestoreOutcome::Restored) {
+            notify_waiting_throttled(ctx, item, friendly);
         }
     }
 }

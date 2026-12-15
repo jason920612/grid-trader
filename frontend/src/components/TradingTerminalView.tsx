@@ -73,6 +73,7 @@ import {
   type Instrument,
 } from '../utils/botInstrument'
 import { useAppDialog } from './AppDialogProvider'
+import { isTwT0UnconfirmedError, shouldShowTwT0ConfirmAction } from '../utils/cashDisplay'
 import { mergeQuoteWithLive, type TimedLiveQuote } from '../utils/liveQuotePatch'
 import { CashDeficitAckModal } from './CashDeficitAckModal'
 import { CustomETFChart } from './CustomETFChart'
@@ -281,18 +282,42 @@ export function TradingTerminalView({
     }
   }
 
-  const handleApplyCashSync = async () => {
+  const handleApplyCashSync = async (confirmTwT0Settled = false) => {
+    if (confirmTwT0Settled) {
+      const t0Amt = dashboard.reconciliation?.cash?.tw_t0_pending_amount_twd
+      const t0Side = dashboard.reconciliation?.cash?.tw_t0_pending_side
+      const sideAction = t0Side === 'recv' ? '應收交割款已實際入帳' : '應付交割款已實際扣款'
+      const amtLine =
+        t0Amt && t0Amt > 0 ? `今日待確認交割金額：${fmtMoney(t0Amt, ccy)}（${t0Side === 'recv' ? '賣出應收' : '買進應付'}）\n\n` : ''
+      const ok = await dialog.confirm({
+        title: `確認今日台股交割${t0Side === 'recv' ? '已入帳' : '已扣款'}並套用餘額`,
+        message: `${amtLine}請先確認永豐網銀已完成今日${sideAction}，確認後將立即套用最新券商交割戶餘額。`,
+        confirmText: `我已確認${t0Side === 'recv' ? '已入帳' : '已扣款'}，立即套用`,
+        tone: 'warning',
+      })
+      if (!ok) return
+    }
     setApplyingCashSync(true)
+    let triggerT0Prompt = false
     try {
-      const res = await api.applyBrokerCashSync(acctId)
+      const res = await api.applyBrokerCashSync(acctId, confirmTwT0Settled)
       await onRefresh()
       onNotify(
         `已套用券商交割戶餘額：${fmtMoney(res.previous_broker_cash_usd, ccy)} → ${fmtMoney(res.new_broker_cash_usd, ccy)}（差額 ${fmtSignedMoney(res.delta_usd, ccy)}）`
       )
     } catch (e) {
-      onNotify(`套用資金失敗：${(e as Error).message}`)
+      const msg = (e as Error).message
+      await onRefresh().catch(() => {})
+      if (!confirmTwT0Settled && isTw && isTwT0UnconfirmedError(msg)) {
+        triggerT0Prompt = true
+      } else {
+        onNotify(`套用資金失敗：${msg}`)
+      }
     } finally {
       setApplyingCashSync(false)
+    }
+    if (triggerT0Prompt) {
+      await handleApplyCashSync(true)
     }
   }
 
@@ -946,10 +971,20 @@ export function TradingTerminalView({
               <button
                 type="button"
                 disabled={applyingCashSync}
-                onClick={handleApplyCashSync}
+                onClick={() => void handleApplyCashSync(false)}
                 className="inline-flex items-center gap-1 rounded-md bg-[#2B2F36] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#363B44] disabled:opacity-50"
               >
                 套用券商資金餘額
+              </button>
+            )}
+            {shouldShowTwT0ConfirmAction(isTw, recon.cash) && (
+              <button
+                type="button"
+                disabled={applyingCashSync}
+                onClick={() => void handleApplyCashSync(true)}
+                className="inline-flex items-center gap-1 rounded-md bg-amber-500/25 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/40 disabled:opacity-50"
+              >
+                確認今日交割已完成並套用
               </button>
             )}
             <button
@@ -1935,6 +1970,7 @@ export function TradingTerminalView({
                   showMainAccountFooter={true}
                   onRefresh={onRefresh}
                   onOpenWallet={onOpenWallet}
+                  onOpenCashDeficitAck={isLiveAccount(acctId) ? () => setDeficitAckOpen(true) : undefined}
                   onManageEtf={onManageCustomETF}
                   onDeleteEtf={onDeleteCustomETF}
                   deletingEtf={deletingCustomEtfId === activeCustomEtf.id}
@@ -2655,12 +2691,22 @@ export function TradingTerminalView({
                       <button
                         type="button"
                         disabled={applyingCashSync}
-                        onClick={handleApplyCashSync}
+                        onClick={() => void handleApplyCashSync(false)}
                         className="inline-flex items-center gap-1 rounded-md bg-[#F96A24] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#FF7A38] disabled:opacity-50"
                       >
                         套用券商資金
                       </button>
                     )}
+                  {shouldShowTwT0ConfirmAction(isTw, dashboard.reconciliation?.cash) && (
+                    <button
+                      type="button"
+                      disabled={applyingCashSync}
+                      onClick={() => void handleApplyCashSync(true)}
+                      className="inline-flex items-center gap-1 rounded-md bg-amber-500/25 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/40 disabled:opacity-50"
+                    >
+                      確認今日交割並套用
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={syncingBroker}
@@ -3102,6 +3148,9 @@ export function TradingTerminalView({
         brokerCash={recon?.cash?.effective_broker_cash_usd ?? recon?.cash?.broker_total_cash_usd ?? null}
         localExpected={recon?.cash?.local_expected_broker_usd ?? null}
         diffAmount={showCashDeficitDetails ? reconCashDiff : null}
+        twT0Unconfirmed={Boolean(isTw && recon?.cash?.tw_t0_debit_unconfirmed)}
+        twT0PendingAmount={recon?.cash?.tw_t0_pending_amount_twd ?? null}
+        twT0PendingSide={recon?.cash?.tw_t0_pending_side ?? ''}
         onAcknowledged={async (res) => {
           await onRefresh()
           onNotify(res.message)

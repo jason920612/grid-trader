@@ -583,8 +583,15 @@ HttpResponse broker_sync(AppContext& ctx, const HttpRequest& req, const RoutePar
 
 HttpResponse apply_cash_sync(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
     const BrokerType a = ctx.account_of(req);
-    Json res = ctx.mutate(a, {}, [](engine::EngineContext& e, engine::OrderGateway&) {
-        Json r = engine::apply_broker_cash_sync(e);
+    bool confirm_t0 = false;
+    if (!req.body.empty()) {
+        const Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_object() && body.contains("confirm_tw_t0_settled") && body["confirm_tw_t0_settled"].is_boolean()) {
+            confirm_t0 = body["confirm_tw_t0_settled"].get<bool>();
+        }
+    }
+    Json res = ctx.mutate(a, {}, [confirm_t0](engine::EngineContext& e, engine::OrderGateway&) {
+        Json r = engine::apply_broker_cash_sync(e, confirm_t0);
         e.touch();
         return r;
     });
@@ -610,6 +617,7 @@ HttpResponse acknowledge_cash_deficit(AppContext& ctx, const HttpRequest& req, c
     const std::string reason = m.str("reason", std::nullopt, 512);
     const bool reduce_capital = m.boolean("reduce_total_capital", true);
     const bool deduct_skimmed = m.boolean("deduct_skimmed_first", false);
+    const bool confirm_t0 = m.boolean("confirm_tw_t0_settled", false);
     const auto body_key = m.opt_str("idempotency_key", 128);
     v.check();
     const std::string key = require_idempotency_key(req, body_key);
@@ -617,10 +625,10 @@ HttpResponse acknowledge_cash_deficit(AppContext& ctx, const HttpRequest& req, c
         MutationOptions o;
         o.idempotency_key = key;
         auto db_replayed = std::make_shared<std::atomic<bool>>(false);
-        Json res = ctx.mutate(a, o, [reason, reduce_capital, deduct_skimmed, key, db_replayed](engine::EngineContext& e, engine::OrderGateway&) {
+        Json res = ctx.mutate(a, o, [reason, reduce_capital, deduct_skimmed, confirm_t0, key, db_replayed](engine::EngineContext& e, engine::OrderGateway&) {
             bool local_replayed = false;
             std::vector<engine::EngineEvent> synced_evs;
-            Json r = engine::acknowledge_cash_deficit(e, reason, reduce_capital, key, deduct_skimmed, &local_replayed, &synced_evs);
+            Json r = engine::acknowledge_cash_deficit(e, reason, reduce_capital, key, deduct_skimmed, &local_replayed, &synced_evs, confirm_t0);
             db_replayed->store(local_replayed, std::memory_order_relaxed);
             if (!synced_evs.empty()) r["synced_events"] = events_to_json(synced_evs);
             e.touch();

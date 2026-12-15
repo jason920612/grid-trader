@@ -960,6 +960,8 @@ export interface CustomETFTradePreview {
   local_free_cash_usd?: number
   active_bots_reserve_usd?: number
   protect_active_bot_reserve?: boolean
+  anti_default_block_code?: string
+  anti_default_block_reason?: string
   sufficient_funds: boolean
   has_untradable_quotes?: boolean
   open_orders_count: number

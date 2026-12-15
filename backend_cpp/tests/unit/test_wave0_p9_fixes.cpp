@@ -488,7 +488,8 @@ TEST_SUITE("wave0.p9.fixes") {
     TEST_CASE("V-09 & V-10: UsTick nested freshness.stale / updates_last / Exchange halt, and IntlSettlement.settlement_date") {
         // V-10: Shioaji 1.8.0 IntlSettlement uses settlement_date
         {
-            const broker::FeedJson bal = broker::FeedJson::array({broker::FeedJson{{"currency", "USD"}, {"balance", "10000"}}});
+            const broker::FeedJson bal = broker::FeedJson::array(
+                {broker::FeedJson{{"currency", "USD"}, {"buying_power", "10000"}, {"balance", "10000"}}});
             const broker::FeedJson rows = broker::FeedJson::array({
                 broker::FeedJson{{"currency", "USD"}, {"net_amount", "5000"}, {"settlement_date", "2026-12-09"}},
             });

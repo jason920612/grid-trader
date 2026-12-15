@@ -1183,13 +1183,20 @@ export const api = {
       { method: 'POST' },
       accountId
     ),
-  applyBrokerCashSync: (accountId?: BrokerType) =>
+  applyBrokerCashSync: (accountId?: BrokerType, confirmTwT0Settled = false) =>
     request<{
       previous_broker_cash_usd: number
       new_broker_cash_usd: number
       delta_usd: number
       reconciliation: Record<string, unknown>
-    }>('/api/broker/apply-cash-sync', { method: 'POST' }, accountId),
+    }>(
+      '/api/broker/apply-cash-sync',
+      {
+        method: 'POST',
+        body: JSON.stringify({ confirm_tw_t0_settled: confirmTwT0Settled }),
+      },
+      accountId
+    ),
   getSafeWithdrawable: (accountId?: BrokerType, refresh = false, signal?: AbortSignal) =>
     request<SafeWithdrawableInfo>(
       `/api/wallet/withdrawable${refresh ? '?refresh=true' : ''}`,
@@ -1197,7 +1204,12 @@ export const api = {
       accountId
     ),
   acknowledgeCashDeficit: (
-    payload: { reason: string; reduce_total_capital?: boolean; deduct_skimmed_first?: boolean },
+    payload: {
+      reason: string
+      reduce_total_capital?: boolean
+      deduct_skimmed_first?: boolean
+      confirm_tw_t0_settled?: boolean
+    },
     accountId?: BrokerType,
     idempotencyKey?: string
   ) =>

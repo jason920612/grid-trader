@@ -2,6 +2,7 @@
 #include "engine/order_guards.hpp"
 
 #include "core/text.hpp"
+#include "engine/bot_rules.hpp"
 #include "market/lot.hpp"
 #include "market/odd_lot_pricing.hpp"
 #include "market/tick_size.hpp"
@@ -55,6 +56,9 @@ Px round_market_price(EngineContext& ctx, Px price, const std::string& symbol, c
         o.clamp_action = clamp_action;
         return market::round_tw_price(price, symbol, direction, o);
     }
+    if (!price.is_positive()) return Px{};
+    // D02-P3-01: honor US <$1 $0.0001 sub-dollar tick spec (SEC Rule 612) while preserving >=$1 HalfEven 2dp parity.
+    if (price < Px::from_units(1)) return market::snap_price(price, core::Market::US, symbol, direction).px();
     return r2(price);
 }
 
@@ -191,7 +195,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
             } catch (const std::exception&) {
                 if (!prof.paper) {
                     refuse(BlockCode::BrokerUnhealthy,
-                           "無法查詢 " + req.symbol + " 今日漲跌停範圍（券商回應異常），為防越界委託已暫停送單（Fail-Closed）");
+                           "無法查詢 " + req.symbol + " 今日漲跌停範圍（券商回應異常），為防越界委託已暫停送單（待行情恢復後自動解除）");
                 }
             }
             const auto& [ld, lu] = band;
@@ -219,19 +223,23 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
             quote_fetched = false;
         }
         if (quote_fetched && q.is_halted) {
-            refuse(BlockCode::InvalidOrder, req.symbol + " 目前暫停交易（halted），下單閘道已攔截委託（未送出）");
+            refuse(BlockCode::InvalidOrder, req.symbol + " 目前暫停交易，下單閘道已攔截委託（待恢復交易後自動解除）");
         }
-        // V-P1-05 + P1-02 + P1-03: reject Synthetic/Snapshot/SimulatedTick, enforce ShioajiUs source on live/sim US,
-        // cross-check against independent BBO/reference price to break circular collar self-validation, and guard MKT SELL.
-        const bool non_market_quote = !quote_fetched || q.origin == feeds::QuoteOrigin::Synthetic ||
+        // V-P1-05 + P1-02 + P1-03 + D02-P2-01: reject Synthetic/Snapshot/SimulatedTick/display_only/is_simtrade,
+        // require valid ts_utc_ms > 0 and Yahoo RTH session readiness + same-day date on non-paper accounts.
+        const bool non_market_quote = !quote_fetched || q.display_only || q.is_simtrade ||
+                                      q.origin == feeds::QuoteOrigin::Synthetic ||
                                       q.source == feeds::QuoteSource::Snapshot || q.source == feeds::QuoteSource::SimulatedTick;
         const bool us_shioaji = prof.shioaji && !prof.tw();
+        const bool yahoo_rth_ok = q.source != feeds::QuoteSource::Yahoo || !session.is_rth ||
+                                  (q.rth_session_ready && q.ts_utc_ms > 0 &&
+                                   (session.et_date_str.empty() || quote_market_date(ctx, q.ts_utc_ms) == session.et_date_str));
         const bool source_ok = us_shioaji ? (q.source == feeds::QuoteSource::ShioajiUs &&
                                              q.extended_session == feeds::ExtendedSession::None &&
                                              feeds::origin_trigger_grade(q.origin))
-                                          : feeds::is_tradable_source(q.source);
+                                          : (feeds::is_tradable_source(q.source) && yahoo_rth_ok);
         const std::int64_t now_utc = ctx.now_ms();
-        const bool ts_fresh = q.ts_utc_ms <= 0 ||
+        const bool ts_fresh = q.ts_utc_ms > 0 &&
                               (us_shioaji ? (now_utc - q.ts_utc_ms <= 60'000 && q.ts_utc_ms - now_utc <= 60'000)
                                           : (now_utc - q.ts_utc_ms <= 900'000 && q.ts_utc_ms - now_utc <= 60'000));
         Px bbo_mid;
@@ -272,15 +280,19 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
         const auto cross_check_snapshot = [&]() -> bool {
             try {
                 const auto snap = ctx.broker().verify_live_snapshot_quote(req.symbol);
-                if (!snap || !snap->price.is_positive() || snap->is_stale) return false;
+                if (!snap || !snap->price.is_positive() || snap->is_stale || snap->display_only || snap->is_simtrade) return false;
                 if (snap->is_halted) {
-                    refuse(BlockCode::InvalidOrder, req.symbol + " 目前暫停交易（halted），下單閘道已攔截委託（未送出）");
+                    refuse(BlockCode::InvalidOrder, req.symbol + " 目前暫停交易，下單閘道已攔截委託（待恢復交易後自動解除）");
                 }
+                const bool snap_yahoo_ok =
+                    snap->source != feeds::QuoteSource::Yahoo || !session.is_rth ||
+                    (snap->rth_session_ready && snap->ts_utc_ms > 0 &&
+                     (session.et_date_str.empty() || quote_market_date(ctx, snap->ts_utc_ms) == session.et_date_str));
                 const bool snap_src_ok = us_shioaji ? (snap->source == feeds::QuoteSource::ShioajiUs &&
                                                        snap->extended_session == feeds::ExtendedSession::None)
-                                                    : feeds::is_tradable_source(snap->source);
+                                                    : (feeds::is_tradable_source(snap->source) && snap_yahoo_ok);
                 const bool snap_ts_ok =
-                    snap->ts_utc_ms <= 0 ||
+                    snap->ts_utc_ms > 0 &&
                     (us_shioaji ? (now_utc - snap->ts_utc_ms <= 60'000 && snap->ts_utc_ms - now_utc <= 60'000)
                                 : (now_utc - snap->ts_utc_ms <= 900'000 && snap->ts_utc_ms - now_utc <= 60'000));
                 if (!snap_src_ok || !snap_ts_ok) return false;
@@ -336,12 +348,12 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
                 if (bbo_mid.is_positive() && bbo_mid != collar_ref) check_collar(bbo_mid);
             } else if (!has_tw_band) {
                 refuse(BlockCode::BrokerUnhealthy,
-                       req.symbol + " 即時報價無法取得或無有效市場基準（合成／過期／缺參考價），無法驗證防胖手指上限，委託未送出（Fail-Closed）");
+                       req.symbol + " 即時報價暫時無法取得或缺少市場基準價，無法驗證防胖手指上限，委託未送出（待行情恢復後自動解除）");
             }
         } else {
             if (non_market_quote || !source_ok || !q_fresh || !q.price.is_positive()) {
                 refuse(BlockCode::BrokerUnhealthy,
-                       req.symbol + " 缺乏有效即時市場報價（過期、備援或合成報價），市價單已攔截（未送出，Fail-Closed）");
+                       req.symbol + " 暫無有效即時市場報價，為保護成交價已暫停市價單（待行情恢復後自動解除，或請改用限價單 LMT）");
             }
             if (req.action == core::Action::Sell) {
                 if (bbo_mid.is_positive() && core::checked_mul(q.price.raw(), 100) < core::checked_mul(bbo_mid.raw(), 92)) {

@@ -88,7 +88,7 @@ void annotate_single_spot_note(EngineContext& ctx, Json& result, const std::stri
 Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderRequest& req) {
     if (!req.idempotency_key.empty()) {
         if (auto cached = storage::get_idempotency_result(ctx.db(), req.idempotency_key)) {
-            if (cached->value("kind", "") != "spot") throw EngineError("此 X-Idempotency-Key 已被其他操作或自組 ETF 使用，請勿重複沿用");
+            if (cached->value("kind", "") != "spot") throw EngineError("此下單請求識別碼已被其他操作或自組 ETF 使用，請重新發起下單");
             if ((*cached)["result"].value("queued", false)) {
                 Json r = (*cached)["result"];
                 r["idempotent_replay"] = true;
@@ -139,10 +139,14 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
                                  ? tw_preopen_lmt_reference(ctx, sym, quote, sess)
                                  : std::nullopt;
     const bool us_thin_ok = !prof.tw() && !will_queue && sess.is_rth && us_thin_rth_tradable(ctx, quote, sess);
+    const bool yahoo_rth_ok =
+        will_queue || quote.source != feeds::QuoteSource::Yahoo || !sess.is_rth ||
+        (quote.rth_session_ready && quote.ts_utc_ms > 0 &&
+         (sess.et_date_str.empty() || quote_market_date(ctx, quote.ts_utc_ms) == sess.et_date_str));
     const bool quote_fresh_ok =
-        will_queue ? (!quote.is_stale || !sess.is_rth) : (!quote.is_stale || preopen_ref.has_value() || us_thin_ok);
+        will_queue ? (!quote.is_stale || !sess.is_rth) : ((!quote.is_stale && quote.ts_utc_ms > 0 && yahoo_rth_ok) || preopen_ref.has_value() || us_thin_ok);
     const bool quote_ok = preopen_ref.has_value() ||
-                          (quote.price.is_positive() && !quote.is_halted &&
+                          (quote.price.is_positive() && !quote.is_halted && !quote.display_only && !quote.is_simtrade &&
                            (prof.paper || (feeds::is_tradable_source(quote.source) && quote_fresh_ok)));
     if (!quote_ok && (req.order_type == OrderKind::Mkt || !prof.paper)) {
         throw EngineError(will_queue ? "無法取得有效真實報價或標的暫停交易，" + std::string(prof.strict_acct_zh()) + "禁止預約下單"
@@ -336,10 +340,28 @@ Json execute_queued_spot(EngineContext& ctx, OrderGateway& gw, const std::string
     } catch (const std::exception&) {
         q = feeds::Quote{};
     }
-    const bool q_ok = q.price.is_positive() && !q.is_halted && (ctx.profile().paper || (feeds::is_tradable_source(q.source) && !q.is_stale));
-    const Px ref = q_ok ? q.price : Px{};
-    Px limit;
+    const market::MarketSessionInfo sess = ctx.session(&s);
     const bool buy = c->action == core::Action::Buy;
+    Px ref;
+    if (ctx.profile().tw() && sess.is_preopen_auction) {
+        Px pre_ref;
+        try {
+            pre_ref = ctx.broker().get_reference_price(c->symbol).value_or(Px{});
+        } catch (const std::exception&) {
+            pre_ref = Px{};
+        }
+        if (!q.is_halted && (pre_ref.is_positive() || ctx.profile().paper)) {
+            ref = pre_ref.is_positive() ? pre_ref : (q.prev_close.is_positive() ? q.prev_close : q.price);
+        }
+    } else {
+        const bool q_ok =
+            q.price.is_positive() && !q.is_halted && !q.display_only && !q.is_simtrade &&
+            (buy ? ((quote_tradable(ctx, q, sess.is_rth) && (!sess.is_rth || us_trigger_grade(ctx, q, sess))) ||
+                    (sess.is_rth && us_thin_rth_tradable(ctx, q, sess)))
+                 : (quote_exit_tradable(ctx, q, sess) && (!sess.is_rth || us_exit_trigger_grade(ctx, q, sess))));
+        if (q_ok) ref = q.price;
+    }
+    Px limit;
     const bool is_best_open = c->cap_mode == storage::CapMode::BestOpen;
     Shares exec_qty = c->planned_exec_qty.value_or(c->quantity);
     storage::TifType exec_tif = normalize_tif_for_market(ctx.market(), c->tif);

@@ -111,8 +111,13 @@ std::optional<EngineEvent> complete_cancelled_mkt_reprice(EngineContext& ctx, Or
     const auto q = safe_quote(ctx, o->symbol);
     const storage::AppSettings s = ctx.settings();
     const market::MarketSessionInfo sess_rp = ctx.session(&s);
-    // P2-09: enforce us_trigger_grade on live/sim US accounts so 15-min Yahoo fallback never drives BestOpen repricing
-    if (!q || !quote_tradable(ctx, *q, true) || !us_trigger_grade(ctx, *q, sess_rp)) return std::nullopt;
+    // P2-09 + P1-04 (D12): Sell repricing uses exit-grade liveness so a cancelled SELL is never abandoned on >60s no-trade;
+    // Buy repricing (already bounded by anchor +/-5%) accepts healthy US thin-RTH quotes.
+    const bool q_ok = q && (o->action == core::Action::Sell
+                                ? (quote_exit_tradable(ctx, *q, sess_rp) && us_exit_trigger_grade(ctx, *q, sess_rp))
+                                : ((quote_tradable(ctx, *q, true) && us_trigger_grade(ctx, *q, sess_rp)) ||
+                                   (sess_rp.is_rth && us_thin_rth_tradable(ctx, *q, sess_rp))));
+    if (!q_ok) return std::nullopt;
     const Px live_px = q->price;
     const Px anchor = (o->mkt_reprice_anchor_price && o->mkt_reprice_anchor_price->is_positive())
                           ? *o->mkt_reprice_anchor_price
@@ -404,7 +409,13 @@ std::vector<EngineEvent> drive_open_mkt_reprices(EngineContext& ctx, OrderGatewa
             }
         }
         const auto q = safe_quote(ctx, o.symbol);
-        if (!q || !quote_tradable(ctx, *q, true) || !us_trigger_grade(ctx, *q, ctx.session()) || !q->price.is_positive()) continue;
+        const market::MarketSessionInfo sess_now = ctx.session();
+        const bool q_ok = q && q->price.is_positive() &&
+                          (o.action == core::Action::Sell
+                               ? (quote_exit_tradable(ctx, *q, sess_now) && us_exit_trigger_grade(ctx, *q, sess_now))
+                               : ((quote_tradable(ctx, *q, true) && us_trigger_grade(ctx, *q, sess_now)) ||
+                                  (sess_now.is_rth && us_thin_rth_tradable(ctx, *q, sess_now))));
+        if (!q_ok) continue;
         const Px live_px = q->price;
         const std::int64_t next_attempt = o.reprice_attempts + 1;
         const Px anchor = (o.mkt_reprice_anchor_price && o.mkt_reprice_anchor_price->is_positive())

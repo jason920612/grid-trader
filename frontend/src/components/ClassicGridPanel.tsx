@@ -25,6 +25,7 @@ import type {
   PoolAllocation,
 } from '../types'
 import { accountCurrency, fmtMoney, fmtPrice, isLiveAccount, isPaperAccount, isTwAccount } from '../utils/format'
+import { resolveEffectiveFreeCash } from '../utils/cashDisplay'
 import { accountShortLabel, orderCheckPlace } from '../utils/marketCopy'
 import { useAppDialog } from './AppDialogProvider'
 import type { ClassicGridChartOverlay } from './GridChart'
@@ -51,6 +52,8 @@ interface ClassicGridPanelProps {
   brokerType: BrokerType
   pools: PoolAllocation
   stagedBuyReservedUsd?: number
+  effectiveFreeCashUsd?: number
+  cashBlockActive?: boolean
   activeCompSig?: string
   openOrdersCount?: number
   killSwitch: boolean
@@ -95,6 +98,8 @@ export function ClassicGridPanel({
   brokerType,
   pools,
   stagedBuyReservedUsd = 0,
+  effectiveFreeCashUsd,
+  cashBlockActive = false,
   activeCompSig = '',
   openOrdersCount = 0,
   killSwitch,
@@ -106,7 +111,12 @@ export function ClassicGridPanel({
   const isTw = isTwAccount(brokerType)
   const isPaper = isPaperAccount(brokerType)
   const ccy = accountCurrency(brokerType)
-  const freeCash = Math.max(0, (pools.broker_cash_usd || 0) - (stagedBuyReservedUsd || 0))
+  const freeCash = resolveEffectiveFreeCash({
+    brokerCashUsd: pools.broker_cash_usd || 0,
+    stagedBuyReservedUsd,
+    effectiveFreeCashUsd,
+    cashBlockActive,
+  })
 
   const [lowerStr, setLowerStr] = useState('')
   const [upperStr, setUpperStr] = useState('')
@@ -882,8 +892,10 @@ export function ClassicGridPanel({
       {/* Live Preview Stats */}
       <div className="space-y-1 rounded border border-[#1E2128] bg-[#0E1013] px-2.5 py-2 font-mono-num text-[11px]">
         <div className="flex justify-between">
-          <span className="text-[#848E9C]">可用資金</span>
-          <span className="text-[#EAECEF]">{fmtMoney(freeCash, ccy)}</span>
+          <span className="text-[#848E9C]">實際可下單自由資金</span>
+          <span className="text-[#EAECEF]">
+            {cashBlockActive ? `${fmtMoney(0, ccy)}（待餘額驗證或對齊）` : fmtMoney(freeCash, ccy)}
+          </span>
         </div>
         <div className="flex justify-between">
           <span className="text-[#848E9C]">每格套利額</span>

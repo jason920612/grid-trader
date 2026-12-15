@@ -29,14 +29,15 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
 Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                  std::optional<std::uint64_t> expected_gen, bool allow_confirm_if_other_pools_zero,
                                  bool manual_bank_sync, bool confirm_tw_t0_settled = false);
-Json apply_broker_cash_sync(EngineContext& ctx);
+Json apply_broker_cash_sync(EngineContext& ctx, bool confirm_tw_t0_settled = false);
 Json sync_broker_balance_to_pools(EngineContext& ctx, bool confirm_tw_t0_settled = false);
 // Read-only safe withdrawable bank cash (deducting payables, open buy reservations, and separately showing bot reserves).
 Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh = false);
 // Strictly downward live cash alignment when broker net cash < local expected (e.g. external bank withdrawal).
 Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, bool reduce_total_capital,
                               const std::string& idempotency_key, bool deduct_skimmed_first = false,
-                              bool* out_replayed = nullptr, std::vector<EngineEvent>* out_synced_events = nullptr);
+                              bool* out_replayed = nullptr, std::vector<EngineEvent>* out_synced_events = nullptr,
+                              bool confirm_tw_t0_settled = false);
 // TW monthly-rebate T+2 fee-gap state & consumption (implemented in tw_settlement.cpp).
 struct TwFeeRebateState {
     std::map<std::string, Money> budget_by_date;
@@ -56,7 +57,8 @@ struct RestingSyncPolicy {
 RestingSyncPolicy resting_sync_policy(EngineContext& ctx, const broker::BrokerAccountBalance& bal);
 bool tw_resting_sync_allowed(const EngineContext& ctx, const broker::BrokerAccountBalance& bal);
 bool is_tw_resting_order_safe(const storage::OrderRecord& o);
-bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting, const std::vector<storage::OrderRecord>& open_orders);
+bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting, const std::vector<storage::OrderRecord>& open_orders,
+                            std::string* out_detail = nullptr);
 bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                              std::uint64_t gen_before, std::string* out_err = nullptr);
 bool confirm_tw_t0_settlement_manually(EngineContext& ctx, const broker::BrokerAccountBalance& bal,

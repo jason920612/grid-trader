@@ -104,14 +104,67 @@ bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out, boo
             }
         }
     }
-    if (has_blocking_post_snap(ctx, !prefunded && allow_safe_buy, open_s.valid)) {
-        reason_out = "剛送出或剛成交之買進委託尚待券商更新餘額，請約 30–60 秒後再重試登記資金短少";
+    std::string ps_detail;
+    if (has_blocking_post_snap(ctx, !prefunded && allow_safe_buy, open_s.valid, &ps_detail)) {
+        reason_out = ps_detail;
         return true;
     }
     return false;
 }
 
+broker::BrokerAccountBalance fetch_and_recheck_balance(EngineContext& ctx, std::uint64_t& out_gen,
+                                                       const char* sync_err_msg, const std::string& no_bal_msg) {
+    bool sync_had_err = false;
+    try {
+        (void)sync_broker_orders(ctx, false, true, &sync_had_err);
+    } catch (const std::exception&) {
+        sync_had_err = true;
+    }
+    if (sync_had_err) throw EngineError(sync_err_msg);
+    out_gen = ctx.balance().gen;
+    const auto bal = ctx.broker().get_account_balance();
+    if (!bal) throw EngineError(no_bal_msg);
+    std::string recheck_err;
+    if (!recheck_tw_resting_orders_after_balance(ctx, *bal, out_gen, &recheck_err)) throw EngineError(recheck_err);
+    return *bal;
+}
+
 }  // namespace
+
+Json apply_broker_cash_sync(EngineContext& ctx, bool confirm_tw_t0_settled) {
+    if (ctx.profile().simulated_cash) throw EngineError("模擬帳號沒有真實銀行餘額，請直接在錢包手動調整模擬資金");
+    // V-P1-02: enforce is_healthy() + recovery_complete() + fresh sync_broker_orders before overwriting local cash!
+    if (!ctx.broker().is_healthy()) {
+        const std::string m = core::text::user_facing_broker_error(ctx.broker().get_status().message);
+        throw EngineError("券商尚未連線或處於降級／補同步狀態（" + (m.empty() ? std::string("請稍後重試") : m) +
+                          "），禁止覆寫交割戶餘額以防遲來成交雙重記帳");
+    }
+    if (!ctx.recovery_complete()) throw EngineError("啟動復原尚未完成，禁止此時覆寫交割戶餘額");
+    std::uint64_t gen = 0;
+    const auto bal = fetch_and_recheck_balance(
+        ctx, gen, "券商委託回報同步異常，禁止此時覆寫交割戶餘額以防遲來成交雙重記帳",
+        "目前券商模式未回傳實盤 " + std::string(ctx.profile().currency()) + " 餘額，無法自動套用");
+    return apply_verified_balance_sync(ctx, bal, std::nullopt, false, false, confirm_tw_t0_settled);
+}
+
+Json sync_broker_balance_to_pools(EngineContext& ctx, bool confirm_tw_t0_settled) {
+    const AccountProfile& prof = ctx.profile();
+    if (prof.paper) throw EngineError("紙上模擬帳號沒有外部券商銀行餘額，請直接手動調整資金池");
+    if (!core::is_live(ctx.account())) {
+        throw EngineError(std::string("永豐模擬環境不提供真實銀行交割戶餘額，請直接在錢包手動調整模擬資金；真實銀行現金請切換至「") +
+                          (prof.tw() ? "永豐台股實盤" : "永豐美股實盤") + "」讀取");
+    }
+    if (!ctx.broker().is_healthy()) {
+        const std::string m = core::text::user_facing_broker_error(ctx.broker().get_status().message);
+        throw EngineError("券商尚未連線（" + (m.empty() ? std::string("請先檢查 API Key 與 CA 憑證設定") : m) + "），無法讀取銀行交割戶餘額");
+    }
+    if (!ctx.recovery_complete()) throw EngineError("啟動復原尚未完成，禁止此時同步銀行交割戶餘額");
+    std::uint64_t gen = 0;
+    const auto bal = fetch_and_recheck_balance(
+        ctx, gen, "券商委託回報同步異常，禁止此時同步銀行交割戶餘額以防遲來成交雙重記帳",
+        "永豐 API 目前未回傳 " + std::string(prof.currency()) + " 銀行交割戶餘額，請確認帳戶權限或稍後重試");
+    return apply_verified_balance_sync(ctx, bal, gen, true, true, confirm_tw_t0_settled);
+}
 
 Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     const AccountProfile& prof = ctx.profile();
@@ -203,7 +256,9 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     if (!bal->settlement_verified) {
         const auto fb = evaluate_settlement_fallback(ctx, *bal, {force_refresh, force_refresh, std::nullopt, 0});
         if (!fb.allowed) {
-            const std::string why = bal->settlement_error.empty() ? std::string() : ("（" + bal->settlement_error + "）");
+            const std::string why = bal->settlement_error.empty()
+                                        ? std::string()
+                                        : ("（" + core::text::user_facing_broker_error(bal->settlement_error) + "）");
             const std::string fb_why = fb.reason.empty() ? std::string() : ("；補償核對未通過：" + fb.reason);
             return fail_closed("券商 " + std::string(prof.settle_label()) + " 未交割應付款明細暫無法確認" + why + fb_why +
                                "，暫不顯示可安全轉出金額以防違約交割");
@@ -241,9 +296,16 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     const auto& us_sell = pf.us_sell;
     const Money pf_buy = bal->buy_settlements_prefunded ? pf.recent_buy_fills : recent.first;
     const std::optional<Money> pf_pay = bal->buy_settlements_prefunded ? std::optional<Money>(pf.payable) : std::nullopt;
+    const std::optional<Money> pf_recv = bal->buy_settlements_prefunded ? std::optional<Money>(pf.receivable) : std::nullopt;
+    const Money pf_t0_recv = bal->buy_settlements_prefunded ? pf.t0_receivable : Money{};
+    const Money pf_fut_pay = bal->buy_settlements_prefunded ? pf.future_payable : Money{};
+    const Money pf_fut_loc = bal->buy_settlements_prefunded ? pf.future_local_buy : Money{};
+    const Money stale_bp = us_verified_stale_expired_buy_earmark(
+        ctx, s, *bal, res.broker_open, r2(pf_recv.value_or(Money{}) + pf_t0_recv + pf.unposted_sell.value_or(Money{})));
     const LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, local_expected, Money{}, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
-        pf.unposted_sell, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay);
+        pf.unposted_sell, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay, stale_bp, pf_recv,
+        pf_t0_recv, pf_fut_pay, pf_fut_loc);
     if (const auto hold_err = validate_balance_maintenance_or_fallback_hold(
             ctx, s, *bal, local_expected, pf_pay.value_or(payable), bnd.effective_payable,
             pf.unposted_sell.value_or(Money{}), {}, res, tolerance_of(s), using_fallback, false)) {
@@ -289,7 +351,9 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     out["safe_after_bots_usd"] = money_json(safe_after_bots);
     out["effective_broker_cash_usd"] = money_json(r2(local_expected + bnd.cash_diff));
     const Money disp_receivable =
-        (tw_p && tw_p->has_adjusted_broker_receivable) ? tw_p->adjusted_broker_receivable : receivable;
+        (tw_p && tw_p->has_adjusted_broker_receivable)
+            ? tw_p->adjusted_broker_receivable
+            : (bal->buy_settlements_prefunded ? bnd.effective_receivable : receivable);
     out["pending_payable_usd"] = money_json(safe_payable);
     out["pending_receivable_usd"] = money_json(disp_receivable);
     out["cash_diff_usd"] = money_json(bnd.cash_diff);
@@ -301,7 +365,7 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
 
 Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, bool reduce_total_capital,
                               const std::string& idempotency_key, bool deduct_skimmed_first, bool* out_replayed,
-                              std::vector<EngineEvent>* out_synced_events) {
+                              std::vector<EngineEvent>* out_synced_events, bool confirm_tw_t0_settled) {
     if (out_replayed != nullptr) *out_replayed = false;
     if (out_synced_events != nullptr) out_synced_events->clear();
     const AccountProfile& prof = ctx.profile();
@@ -328,7 +392,8 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
     try {
         synced_evs = sync_broker_orders(ctx, false, true, &sync_had_err);
     } catch (const std::exception& ex) {
-        throw EngineError("對齊資金短少前無法同步券商委託狀態，請稍後重試：" + std::string(ex.what()));
+        log_event(core::LogLevel::Warn, "cash_deficit_sync_orders_failed", {{"error", ex.what()}});
+        throw EngineError("對齊資金短少前無法同步券商委託狀態，請稍後重試：" + core::text::user_facing_broker_error(ex.what()));
     }
     if (sync_had_err) throw EngineError("對齊資金短少前券商委託同步存在未結算異常，請待系統同步完成後再試");
     if (out_synced_events != nullptr) *out_synced_events = synced_evs;
@@ -343,7 +408,8 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
     try {
         bal = ctx.broker().get_account_balance();
     } catch (const std::exception& e) {
-        throw EngineError("無法即時讀取券商餘額以核對短少金額：" + std::string(e.what()));
+        log_event(core::LogLevel::Warn, "cash_deficit_balance_failed", {{"error", e.what()}});
+        throw EngineError("無法即時讀取券商餘額以核對短少金額：" + core::text::user_facing_broker_error(e.what()));
     }
     if (!bal) throw EngineError("券商目前未回傳實盤 " + ccy + " 交割戶餘額，無法對齊資金短少");
     if (core::text::ascii_upper(bal->currency) != ccy) {
@@ -367,7 +433,9 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
     if (!bal->settlement_verified) {
         const auto fb = evaluate_settlement_fallback(ctx, *bal, {true, true, std::nullopt, 0});
         if (!fb.allowed) {
-            const std::string why = bal->settlement_error.empty() ? std::string() : ("（" + bal->settlement_error + "）");
+            const std::string why = bal->settlement_error.empty()
+                                        ? std::string()
+                                        : ("（" + core::text::user_facing_broker_error(bal->settlement_error) + "）");
             const std::string fb_why = fb.reason.empty() ? std::string() : ("；補償核對未通過：" + fb.reason);
             throw EngineError("券商 " + settle + " 未交割款明細暫無法確認" + why + fb_why + "，禁止對齊資金短少以免誤判金額");
         }
@@ -387,22 +455,33 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
     const auto recent = recent_unsettled_fill_cashflows(ctx, 0, 0);
     std::optional<TwCombinedPayable> tw_p;
     if (!bal->buy_settlements_prefunded && ctx.market() == core::Market::TW && !prof.paper && !prof.simulated_cash) {
+        if (confirm_tw_t0_settled) {
+            std::string cerr;
+            if (!confirm_tw_t0_settlement_manually(ctx, *bal, &cerr)) throw EngineError(cerr);
+        }
         const Money pend0 = r2(bal->pending_settlement);
         const Money pay0 = r2(max_money(bal->pending_payable, max_money(-pend0, Money{})));
         tw_p = tw_combined_payable(ctx, *bal, pay0);
         if (tw_p->t0_debit_unconfirmed) throw EngineError(tw_t0_unconfirmed_message(ctx, true));
     }
     const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, *bal);
-    const Money recv = r2(max_money(bal->pending_receivable, max_money(r2(bal->pending_settlement), Money{})));
+    const Money eff_raw_recv = r2(pf.receivable + pf.t0_receivable);
     const std::optional<Money> ack_unposted =
-        (pf.us_sell && pf.us_sell->unkeyed_fallback && recv.is_positive())
-            ? std::optional<Money>(r2(max_money(pf.us_sell->future_sell - recv, Money{})))
+        (pf.us_sell && pf.us_sell->unkeyed_fallback && eff_raw_recv.is_positive())
+            ? std::optional<Money>(r2(max_money(pf.us_sell->future_sell - eff_raw_recv, Money{})))
             : pf.unposted_sell;
     const Money pf_buy = bal->buy_settlements_prefunded ? pf.recent_buy_fills : recent.first;
     const std::optional<Money> pf_pay = bal->buy_settlements_prefunded ? std::optional<Money>(pf.payable) : std::nullopt;
+    const std::optional<Money> pf_recv = bal->buy_settlements_prefunded ? std::optional<Money>(pf.receivable) : std::nullopt;
+    const Money pf_t0_recv = bal->buy_settlements_prefunded ? pf.t0_receivable : Money{};
+    const Money pf_fut_pay = bal->buy_settlements_prefunded ? pf.future_payable : Money{};
+    const Money pf_fut_loc = bal->buy_settlements_prefunded ? pf.future_local_buy : Money{};
+    const Money stale_bp = us_verified_stale_expired_buy_earmark(
+        ctx, s, *bal, res.broker_open, r2(pf_recv.value_or(Money{}) + pf_t0_recv + ack_unposted.value_or(Money{})));
     const LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, prev_total, prev_skimmed, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
-        ack_unposted, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay);
+        ack_unposted, us_prefunded_bp_earmark_headroom(ctx, s), res.broker_open, pf_pay, stale_bp, pf_recv,
+        pf_t0_recv, pf_fut_pay, pf_fut_loc);
     const Money tol = tolerance_of(s);
     const Money raw_pay = r2(max_money(bal->pending_payable, max_money(-r2(bal->pending_settlement), Money{})));
     if (const auto hold_err = validate_balance_maintenance_or_fallback_hold(

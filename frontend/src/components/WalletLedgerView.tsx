@@ -20,6 +20,11 @@ import {
 import { api, createIdempotencyKey, downloadLedgerCsv, isDefiniteRejectionError } from '../api'
 import { useAppDialog } from './AppDialogProvider'
 import { CashDeficitAckModal } from './CashDeficitAckModal'
+import {
+  isTwT0UnconfirmedError,
+  resolveVerifiedBrokerNetCash,
+  shouldShowTwT0ConfirmAction,
+} from '../utils/cashDisplay'
 import { EtfBadge } from './EtfBasketLegs'
 import { GlobalLiveBreakdown, useConfirmedLiveSwitch } from './GlobalLiveBreakdown'
 import { summarizeProtectionPlan } from './PositionProtectionModal'
@@ -129,11 +134,7 @@ export function WalletLedgerView({
   const [syncingBankBalance, setSyncingBankBalance] = useState(false)
   const withdrawInFlightRef = useRef(false)
 
-  const brokerBankCash =
-    dashboard.reconciliation?.cash?.effective_broker_cash_usd ??
-    dashboard.anti_default_guard?.broker_available_cash_usd ??
-    dashboard.reconciliation?.cash?.broker_available_cash_usd ??
-    null
+  const brokerBankCash = resolveVerifiedBrokerNetCash(dashboard.reconciliation?.cash)
 
   const handleSyncBankBalance = async (confirmTwT0Settled = false) => {
     if (syncingBankBalance) return
@@ -152,16 +153,26 @@ export function WalletLedgerView({
       if (!ok) return
     }
     setSyncingBankBalance(true)
+    let triggerT0Prompt = false
     try {
       const res = await api.syncBrokerBalance(acctId, confirmTwT0Settled)
       await onRefresh()
       onNotify?.(res.message || '已同步永豐銀行交割戶可用現金')
     } catch (e) {
       const msg = (e as Error).message
-      if (onNotify) onNotify(`同步銀行餘額失敗：${msg}`)
-      else await dialog.alert({ title: '同步銀行餘額失敗', message: msg })
+      await onRefresh().catch(() => {})
+      if (!confirmTwT0Settled && isTw && isTwT0UnconfirmedError(msg)) {
+        triggerT0Prompt = true
+      } else if (onNotify) {
+        onNotify(`同步銀行餘額失敗：${msg}`)
+      } else {
+        await dialog.alert({ title: '同步銀行餘額失敗', message: msg })
+      }
     } finally {
       setSyncingBankBalance(false)
+    }
+    if (triggerT0Prompt) {
+      await handleSyncBankBalance(true)
     }
   }
   const [tab, setTab] = useState<'ledger' | 'orders'>('ledger')
@@ -650,40 +661,46 @@ export function WalletLedgerView({
               )}
               {brokerBankCash != null ? (
                 <span className="font-mono-num text-sky-300">
-                  永豐銀行即時餘額：{hideBalance ? '••••' : fmtMoney(brokerBankCash, ccy)}
+                  {pools.skimmed_cash_pool_usd > 0 ? '券商交割淨總額（含抽水保留）' : '券商交割淨總額'}：
+                  {hideBalance ? '••••' : fmtMoney(brokerBankCash, ccy)}
+                </span>
+              ) : reconCash?.status === 'unverified' ? (
+                <span className="text-amber-300/90">
+                  券商交割明細待對帳驗證（系統將自動重試恢復）
                 </span>
               ) : broker.connected && !broker.degraded ? (
                 <span className="text-amber-300/90">
-                  尚未取得永豐銀行餘額，點上方「同步永豐銀行」查詢
+                  尚未取得永豐銀行交割淨總額，點上方「同步永豐銀行」查詢
                 </span>
               ) : !broker.connected ? (
                 <span className="text-amber-300/90">
                   {broker.message || '尚未設定實盤 API 憑證或未連線'}
                 </span>
               ) : null}
-              {isTw &&
-                reconCash?.tw_t0_debit_unconfirmed &&
-                (reconCash.tw_t0_manual_confirm_recommended || reconCash.status === 'mismatch') && (
-                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded bg-amber-500/12 px-2 py-1 text-[10px] text-amber-200">
-                    <span>
-                      今日交割
-                      {reconCash.tw_t0_pending_amount_twd
-                        ? ` ${fmtNativeTwd(reconCash.tw_t0_pending_amount_twd, 0)}（${
-                            reconCash.tw_t0_pending_side === 'recv' ? '應收' : '應付'
-                          }）`
-                        : ''}
-                      待確認
-                    </span>
-                    <button
-                      type="button"
-                      disabled={syncingBankBalance}
-                      onClick={() => void handleSyncBankBalance(true)}
-                      className="rounded bg-amber-500/25 px-1.5 py-0.5 font-semibold text-amber-200 hover:bg-amber-500/40 disabled:opacity-50"
-                    >
-                      確認今日交割已完成並同步
-                    </button>
-                  </div>
-                )}
+              {shouldShowTwT0ConfirmAction(isTw, reconCash) && (
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded bg-amber-500/12 px-2 py-1 text-[10px] text-amber-200">
+                  <span>
+                    今日交割
+                    {reconCash?.tw_t0_pending_amount_twd
+                      ? ` ${fmtNativeTwd(reconCash.tw_t0_pending_amount_twd, 0)}（${
+                          reconCash.tw_t0_pending_side === 'recv' ? '應收' : '應付'
+                        }）`
+                      : ''}
+                    待確認
+                    {!reconCash?.tw_t0_manual_confirm_recommended && reconCash?.status !== 'mismatch'
+                      ? '（通常 10:00 前自動完成，若已於網銀確認可提前同步）'
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={syncingBankBalance}
+                    onClick={() => void handleSyncBankBalance(true)}
+                    className="rounded bg-amber-500/25 px-1.5 py-0.5 font-semibold text-amber-200 hover:bg-amber-500/40 disabled:opacity-50"
+                  >
+                    確認今日交割已完成並同步
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1512,6 +1529,9 @@ export function WalletLedgerView({
         }
         localExpected={withdrawable?.local_expected_broker_usd ?? reconCash?.local_expected_broker_usd ?? null}
         diffAmount={hasCashDeficit ? effectiveDeficitDiff : null}
+        twT0Unconfirmed={Boolean(isTw && reconCash?.tw_t0_debit_unconfirmed)}
+        twT0PendingAmount={reconCash?.tw_t0_pending_amount_twd ?? null}
+        twT0PendingSide={reconCash?.tw_t0_pending_side ?? ''}
         onAcknowledged={async (res) => {
           await onRefresh()
           onNotify?.(hideBalance ? `已登記資金短少原因「${res.reason}」並完成帳本對齊` : res.message)

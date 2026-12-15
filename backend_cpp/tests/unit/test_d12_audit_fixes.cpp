@@ -15,6 +15,8 @@
 #include "engine/order_guards.hpp"
 #include "engine/position_protections.hpp"
 #include "engine/previews.hpp"
+#include "engine/reconcile.hpp"
+#include "engine/settlement_fallback.hpp"
 #include "engine/spot_orders.hpp"
 #include "engine/t1_lock.hpp"
 #include "engine/trailing_exit.hpp"
@@ -638,6 +640,133 @@ TEST_CASE("CRO-V-P1-01/02 & CRO-V-P2-01..03: delayed US feed blocked, ETF exit_o
         CHECK(rep.json.value("tw_t0_debit_unconfirmed", false));
         CHECK_FALSE(rep.json.value("tw_t0_manual_confirm_recommended", true));
     }
+}
+
+TEST_CASE("D12-P1-06: Settlement fallback tolerates post-close Expired DAY Submitted/PartiallyFilled echo only when safe") {
+    // Reproduces 2026-12-15 06:34 CST (2026-12-14 22:34 UTC): SinoPac US settlements() returns 502 GTRA while
+    // list_all_trades() keeps Mon Dec 14 post-close Expired DAY orders in Submitted overnight.
+    auto mk_exp = [](const std::string& id, const std::string& bid, OrderStatus st, storage::TifType tif,
+                     int qty, int filled, const std::string& created, Action act = Action::Buy) {
+        storage::OrderRecord o;
+        o.id = id;
+        o.broker_order_id = bid;
+        o.broker_type = BrokerType::ShioajiLive;
+        o.symbol = "SPCX";
+        o.action = act;
+        o.order_type = storage::OrderKind::Lmt;
+        o.tif = tif;
+        o.quantity = Shares::of(qty);
+        o.filled_quantity = Shares::of(filled);
+        o.limit_price = px("123.00");
+        o.notional_usd = money("2952.00");
+        o.fee_usd = money("2.36");
+        o.status = st;
+        o.submitted_et_date = "2026-12-14";
+        o.created_at = created;
+        o.updated_at = created;
+        return o;
+    };
+    auto mk_tr = [](const std::string& bid, broker::TradeStatus st, int filled) {
+        broker::BrokerTradeStatus t;
+        t.broker_order_id = bid;
+        t.symbol = "SPCX";
+        t.action = Action::Buy;
+        t.status = st;
+        t.filled_qty = Shares::of(filled);
+        return t;
+    };
+    auto mk_502 = [](const char* avail, const char* tot) {
+        broker::BrokerAccountBalance b;
+        b.currency = "USD";
+        b.available_cash = money(avail);
+        b.total_cash = money(tot);
+        b.settlement_verified = false;
+        b.settlement_error = "ServerError: settlements: code: 502, detail: GTRA";
+        b.buy_settlements_prefunded = true;
+        return b;
+    };
+
+    // 1) Post-close 22:34 UTC (17:34 ET): 0-fill Expired DAY BUY ($2,952) + Released earmark (22937.67 / 22937.67)
+    m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-14", 17, 34), false);
+    e.settings.strict_live_balance_check = true;
+    e.settings.auto_sync_broker_cash = true;
+    e.ctx->set_recovery_complete(true);
+    e.set_cash(money("22937.67"));
+    storage::ManualPosition mp;
+    mp.symbol = "SPCX";
+    mp.shares = Shares::of(74);
+    mp.avg_cost = px("134.50");
+    mp.total_cost_basis = money("9953.00");
+    e.ctx->db().save_manual_position(mp, e.ctx->now_iso());
+    e.mock->live_balance_check = true;
+    broker::BrokerPosition bp;
+    bp.symbol = "SPCX";
+    bp.quantity = Shares::of(74);
+    bp.avg_price = px("134.50");
+    e.mock->positions = std::vector<broker::BrokerPosition>{bp};
+
+    e.ledger->save_order(mk_exp("ord-exp-1", "33cf3352", OrderStatus::Expired, storage::TifType::Day, 24, 0,
+                                "2026-12-14T14:32:01Z"));
+    e.mock->all_trades = {mk_tr("33cf3352", broker::TradeStatus::Submitted, 0)};
+    e.mock->balance = mk_502("22937.67", "22937.67");
+    CHECK(engine::evaluate_settlement_fallback(*e.ctx, *e.mock->balance, {true, true, std::nullopt, 0}).allowed);
+    const auto r1 = engine::reconcile_positions(*e.ctx);
+    CHECK(r1["cash"].value("status", "") == "matched");
+    CHECK(r1["cash"].value("settlement_fallback", false));
+    CHECK(engine::evaluate_buy_cash_gate(*e.ctx, money("100.00")).allowed);
+
+    // 2) Overnight stale earmark STILL held in available_cash (19981.24 / 22937.67 -> -$2,956.43) passes within cap,
+    //    while excessive unexplained hold (-$500 extra) fails closed, and real -500 withdrawal triggers CashMismatch!
+    e.clock.advance_ms(65'000);
+    e.mock->balance = mk_502("19981.24", "22937.67");
+    CHECK(engine::build_cash_report(*e.ctx, e.settings, 0, 0).status == "matched");
+    e.mock->balance = mk_502("19480.00", "22937.67");
+    CHECK(engine::build_cash_report(*e.ctx, e.settings, 0, 0).status == "unverified");
+    e.settings.auto_sync_broker_cash = false;
+    e.mock->balance = mk_502("19481.24", "22437.67");
+    const auto rep_wd = engine::build_cash_report(*e.ctx, e.settings, 0, 0);
+    CHECK(rep_wd.status == "mismatch");
+    CHECK(rep_wd.adjusted_diff.value_or(Money{}) == money("-500.00"));
+
+    // 3) Matching PartiallyFilled post-close echo (filled 3 == 3) passes; mismatched qty / Unknown / Cancelled / pre-close fail!
+    e.clock.advance_ms(65'000);
+    e.ledger->save_order(mk_exp("ord-exp-pf", "brk-pf", OrderStatus::Expired, storage::TifType::Day, 10, 3,
+                                "2026-12-14T14:32:01Z"));
+    e.mock->balance = mk_502("22937.67", "22937.67");
+    e.mock->all_trades = {mk_tr("brk-pf", broker::TradeStatus::PartiallyFilled, 3)};
+    CHECK(engine::evaluate_settlement_fallback(*e.ctx, *e.mock->balance, {true, true, std::nullopt, 0}).allowed);
+
+    auto must_block = [&](const std::string& oid, const std::string& bid, OrderStatus lst, storage::TifType tif,
+                          const std::string& created, broker::TradeStatus tst, int tfill, int lfill = 0) {
+        INFO("must_block oid=" << oid);
+        e.clock.advance_ms(15'000);
+        e.ledger->save_order(mk_exp(oid, bid, lst, tif, 10, lfill, created));
+        e.mock->all_trades = {mk_tr(bid, tst, tfill)};
+        const auto v = engine::evaluate_settlement_fallback(*e.ctx, *e.mock->balance, {true, true, std::nullopt, 0});
+        CHECK_FALSE(v.allowed);
+        CHECK_FALSE(v.reason.empty());
+    };
+    must_block("ord-blk-cxl", "brk-c1", OrderStatus::Cancelled, storage::TifType::Day, "2026-12-14T14:32:01Z",
+               broker::TradeStatus::Submitted, 0);
+    must_block("ord-blk-unk", "brk-u1", OrderStatus::Expired, storage::TifType::Day, "2026-12-14T14:32:01Z",
+               broker::TradeStatus::Unknown, 0);
+    must_block("ord-blk-atc", "brk-a1", OrderStatus::Expired, storage::TifType::Atc, "2026-12-14T14:32:01Z",
+               broker::TradeStatus::Submitted, 0);
+    must_block("ord-blk-qty", "brk-q1", OrderStatus::Expired, storage::TifType::Day, "2026-12-14T14:32:01Z",
+               broker::TradeStatus::PartiallyFilled, 2, 3);
+    // Pre-close session check (Dec 15 10:00 ET, before 16:00 close): Expired order STILL blocked!
+    m4a::Env e_open(BrokerType::ShioajiLive, ny("2026-12-15", 10, 0), false);
+    e_open.ctx->set_recovery_complete(true);
+    e_open.set_cash(money("22937.67"));
+    e_open.mock->live_balance_check = true;
+    e_open.mock->positions = std::vector<broker::BrokerPosition>{};
+    e_open.mock->balance = mk_502("22937.67", "22937.67");
+    auto o_today = mk_exp("ord-open-exp", "brk-open-exp", OrderStatus::Expired, storage::TifType::Day, 10, 0,
+                          "2026-12-15T14:32:00Z");
+    o_today.submitted_et_date = "2026-12-15";
+    e_open.ledger->save_order(o_today);
+    e_open.mock->all_trades = {mk_tr("brk-open-exp", broker::TradeStatus::Submitted, 0)};
+    CHECK_FALSE(engine::evaluate_settlement_fallback(*e_open.ctx, *e_open.mock->balance, {true, true, std::nullopt, 0}).allowed);
 }
 
 }  // namespace

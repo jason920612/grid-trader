@@ -16,6 +16,7 @@ import {
   TrendingDown,
 } from 'lucide-react'
 import { useAppDialog } from './AppDialogProvider'
+import { resolveEffectiveFreeCash } from '../utils/cashDisplay'
 import { ClassicGridPanel } from './ClassicGridPanel'
 import { EtfBasketLegs } from './EtfBasketLegs'
 import type { ClassicGridChartOverlay } from './GridChart'
@@ -1081,6 +1082,8 @@ export function RightTradePanel({
                   brokerType={brokerType}
                   pools={pools}
                   stagedBuyReservedUsd={stagedBuyReservedUsd}
+                  effectiveFreeCashUsd={effectiveFreeCashUsd}
+                  cashBlockActive={cashBlockActive}
                   activeCompSig={activeCompSig}
                   openOrdersCount={openOrdersCount}
                   killSwitch={killSwitch}
@@ -1735,13 +1738,24 @@ export function RightTradePanel({
                 <span>
                   {spotAction === 'BUY'
                     ? isTw
-                      ? '自由可用台幣'
-                      : '自由可用美元'
+                      ? '實際可下單自由台幣'
+                      : '實際可下單自由美元'
                     : `可賣手動持倉 ${symbol}`}
                 </span>
                 <span className="font-mono-num text-[#EAECEF]">
                   {spotAction === 'BUY'
-                    ? `${fmtMoney(spotPreview?.broker_cash_usd ?? Math.max(pools.broker_cash_usd - stagedBuyReservedUsd, 0), ccy)} (${(spotPreview?.max_buyable_shares ?? 0).toLocaleString()}股)`
+                    ? cashBlockActive
+                      ? `${fmtMoney(0, ccy)}（待餘額驗證或對齊）`
+                      : `${fmtMoney(
+                          spotPreview?.broker_cash_usd ??
+                            resolveEffectiveFreeCash({
+                              brokerCashUsd: pools.broker_cash_usd,
+                              stagedBuyReservedUsd,
+                              effectiveFreeCashUsd,
+                              cashBlockActive,
+                            }),
+                          ccy
+                        )} (${(spotPreview?.max_buyable_shares ?? 0).toLocaleString()}股)`
                     : `${(spotPreview?.held_shares ?? 0).toLocaleString()} 股`}
                 </span>
               </div>
@@ -2002,10 +2016,20 @@ export function RightTradePanel({
           <div className="space-y-1.5 font-mono-num text-xs">
             <div className="flex items-center justify-between">
               <span className="text-[11px] text-[#848E9C]">
-                {isSimAccount(brokerType) ? '模擬交割戶可用現金' : '交割戶可用現金'}
+                {isSimAccount(brokerType) ? '模擬可下單自由現金' : '實際可下單自由現金'}
               </span>
               <span className="font-bold text-[#00B578]">
-                {fmtMoney(Math.max(pools.broker_cash_usd - stagedBuyReservedUsd, 0), ccy)}
+                {cashBlockActive
+                  ? `${fmtMoney(0, ccy)}（暫停買進）`
+                  : fmtMoney(
+                      resolveEffectiveFreeCash({
+                        brokerCashUsd: pools.broker_cash_usd,
+                        stagedBuyReservedUsd,
+                        effectiveFreeCashUsd,
+                        cashBlockActive,
+                      }),
+                      ccy
+                    )}
               </span>
             </div>
             <div className="flex items-center justify-between">

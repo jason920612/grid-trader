@@ -40,18 +40,16 @@ Shares next_buy_need(const storage::BotConfig& bot) {
 std::optional<Px> tw_resting_price(EngineContext& ctx, const std::string& symbol, Px price, core::Action action) {
     const bool buy = action == core::Action::Buy;
     const Px px = market::round_tw_price(price, symbol, buy ? core::Round::Floor : core::Round::Ceil);
-    const auto [ld, lu] = tw_price_limits(ctx, symbol);
-    if (!ld || !lu || !ld->is_positive() || !lu->is_positive()) {
-        // a broker account never sends without today's verified band; paper has no band concept
-        return ctx.profile().paper ? std::optional<Px>(px) : std::nullopt;
-    }
+    const TwPriceLimitsResult lim = query_tw_price_limits(ctx, symbol);
+    if (!lim.contract_ready) return std::nullopt;  // fail closed when today's contract is not ready / errored
+    if (!lim.has_band()) return px;                // AUD-P1-04: paper OR verified no-price-band TW ETF (00646/00679B)
     if (buy) {
-        if (px < *ld) return std::nullopt;  // below limit-down: cannot fill today
-        return market::round_tw_price(core::min_of(px, *lu), symbol, core::Round::Floor);
+        if (px < *lim.limit_down) return std::nullopt;  // below limit-down: cannot fill today
+        return market::round_tw_price(core::min_of(px, *lim.limit_up), symbol, core::Round::Floor);
     }
-    if (px > *lu) return std::nullopt;  // above limit-up: cannot fill today
+    if (px > *lim.limit_up) return std::nullopt;  // above limit-up: cannot fill today
     // P1-1: never blindly clamp a below-limit-down TP target up to today's limit-down (e.g. unscaled capital reduction)
-    if (px < *ld) return std::nullopt;
+    if (px < *lim.limit_down) return std::nullopt;
     return market::round_tw_price(px, symbol, core::Round::Ceil);
 }
 

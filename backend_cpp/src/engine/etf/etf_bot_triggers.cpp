@@ -277,7 +277,7 @@ std::vector<EngineEvent> fire_etf_tranche(EngineContext& ctx, OrderGateway& gw, 
     storage::BotConfig bot = std::move(*bot_opt);
     if (killed(ctx, s) || bot_paused(bot) || bot.buy_paused) return {};
     const bool must_queue = ctx.must_queue_for_rth(m.session, s);
-    if (!market_blocker(ctx, m, planned_offhours && must_queue && !m.session.is_rth).empty()) return {};
+    if (!market_blocker(ctx, m, planned_offhours && must_queue && !m.session.is_rth, false, true).empty()) return {};
     if (!must_queue && offline(ctx)) return {};
     storage::TrancheState* tr = find_tranche(bot, tranche_index);
     if (tr == nullptr) return {};
@@ -505,11 +505,16 @@ std::vector<EngineEvent> evaluate_etf_bot(EngineContext& ctx, OrderGateway& gw, 
     if (tw && !rth_or_paper_free) return events;
     const bool etf_rth_ready = rth_or_paper_free && !ctx.must_queue_for_rth(session, s);
     bool exit_only = false;
+    bool strict_hwm = false;
     std::optional<EtfMarket> mkt;
     std::string blocker;
     try {
         mkt = snapshot_market(ctx, load_bot_etf(ctx, bot->custom_etf_id.value_or("")), &*bot);
         blocker = market_blocker(ctx, *mkt);
+        strict_hwm = blocker.empty();
+        if (!blocker.empty() && !tw && session.is_rth && market_blocker(ctx, *mkt, false, false, true).empty()) {
+            blocker.clear();  // AUD-P1-05: allow thin US RTH ETF buys (<=15m live broker stream), keep strict HWM gate
+        }
         if (!blocker.empty() && bot->total_shares.is_positive() && mkt->nav_ok && market_blocker(ctx, *mkt, false, true).empty()) {
             blocker.clear();
             exit_only = true;  // Wave 1 (5): stream alive -> exits keep working, buys wait
@@ -526,13 +531,13 @@ std::vector<EngineEvent> evaluate_etf_bot(EngineContext& ctx, OrderGateway& gw, 
     const Px nav = mkt->nav;
     const std::string before = storage::codec::dump_json(storage::codec::encode_bot(*bot));
     if (etf_rth_ready) {
-        if (!exit_only && !bot->total_shares.is_positive() && bot->anchor_mode == storage::AnchorMode::SwingHigh &&
+        if (strict_hwm && !exit_only && !bot->total_shares.is_positive() && bot->anchor_mode == storage::AnchorMode::SwingHigh &&
             nav > bot->reference_high + Px::from_raw(40)) {
             bot->reference_high = r2(nav);
             replan_unfired(ctx, *bot, mkt->etf, mkt->prices, nav);
         }
         if (bot->total_shares.is_positive()) {
-            if (!exit_only) {
+            if (strict_hwm && !exit_only) {
                 if (r2(nav) > bot->trailing_high_price) bot->trailing_high_price = r2(nav);
                 align_etf_avg_cost(*bot, nav, etf_bot_value(*bot, mkt->prices));
                 rebuild_etf_tiers(*bot);

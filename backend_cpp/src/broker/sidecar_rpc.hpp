@@ -35,7 +35,9 @@ namespace gt::broker {
 
 using feeds::FeedJson;
 
-inline constexpr int kRpcPlaceTimeoutMs = 15'000;  // strictly > sidecar order.place timeout_ms (8s) + max_queue_ms (2.5s)
+inline constexpr int kPlaceSdkTimeoutMs = 15'000;   // TW/US place_order & stock.reserve SDK reply wait (handles 08:30 TW open rush)
+inline constexpr int kPlaceMaxQueueMs = 2'500;      // sidecar order-lane queue cap before fail-closed pre-send abort
+inline constexpr int kRpcPlaceTimeoutMs = 20'000;   // strictly > kPlaceSdkTimeoutMs (15s) + kPlaceMaxQueueMs (2.5s) and < kMutationTimeoutMs (25s)
 inline constexpr int kRpcCancelTimeoutMs = 25'000;  // V-P1-14: strictly > sidecar order.cancel total budget (22s)
 inline constexpr int kRpcSyncTimeoutMs = 20'000;
 inline constexpr int kRpcLoginTimeoutMs = 60'000;

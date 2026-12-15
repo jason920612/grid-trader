@@ -454,14 +454,16 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
     const Money local_free = r2(max_money(prev_broker - res.all, Money{}));
     const auto recent = recent_unsettled_fill_cashflows(ctx, 0, 0);
     std::optional<TwCombinedPayable> tw_p;
+    bool confirm_t0_commit = false;
     if (!bal->buy_settlements_prefunded && ctx.market() == core::Market::TW && !prof.paper && !prof.simulated_cash) {
         if (confirm_tw_t0_settled) {
             std::string cerr;
-            if (!confirm_tw_t0_settlement_manually(ctx, *bal, &cerr)) throw EngineError(cerr);
+            if (!validate_tw_t0_manual_confirm(ctx, *bal, &cerr)) throw EngineError(cerr);
+            confirm_t0_commit = true;
         }
         const Money pend0 = r2(bal->pending_settlement);
         const Money pay0 = r2(max_money(bal->pending_payable, max_money(-pend0, Money{})));
-        tw_p = tw_combined_payable(ctx, *bal, pay0);
+        tw_p = tw_combined_payable(ctx, *bal, pay0, confirm_t0_commit);
         if (tw_p->t0_debit_unconfirmed) throw EngineError(tw_t0_unconfirmed_message(ctx, true));
     }
     const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, *bal);
@@ -512,7 +514,43 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
     }
     const Money effective_diff = r2(target_total - prev_total);
     if (effective_diff >= -tol || target_total >= prev_total - kCent) {
-        throw EngineError("目前券商實盤資金並未低於本機帳本（無短少差額），無需登記短少原因");
+        if (!confirm_t0_commit) {
+            throw EngineError("目前券商實盤資金並未低於本機帳本（無短少差額），無需登記短少原因");
+        }
+        // AUD-P1-02: confirming TW T=0 settlement itself cleared the apparent deficit — commit T=0 confirmation
+        // atomically without deducting pools and return 200 OK instead of mutating DB then throwing HTTP 400!
+        Json result = Json::object();
+        ctx.db().atomic([&] {
+            std::string cerr;
+            if (!confirm_tw_t0_settlement_manually(ctx, *bal, &cerr)) throw EngineError(cerr);
+            const bool short_ord = prev_broker < res.all - kCent;
+            result = {{"ok", true}, {"currency", ccy}, {"reason", clean_reason},
+                      {"reduce_total_capital", reduce_total_capital}, {"deduct_skimmed_first", deduct_skimmed_first},
+                      {"tw_t0_confirmed", true}, {"previous_broker_cash_usd", money_json(prev_broker)},
+                      {"new_broker_cash_usd", money_json(prev_broker)}, {"previous_skimmed_pool_usd", money_json(prev_skimmed)},
+                      {"new_skimmed_pool_usd", money_json(prev_skimmed)}, {"delta_usd", money_json(Money{})},
+                      {"effective_broker_cash_usd", money_json(bnd.effective_broker_total)},
+                      {"buy_reservations_usd", money_json(res.all)}, {"short_for_open_orders", short_ord},
+                      {"shortfall_for_open_orders_usd", money_json(short_ord ? r2(res.all - prev_broker) : Money{})},
+                      {"pools", pools_json(cur_pools)}};
+            result["message"] = "已確認今日台股交割完成，券商實盤與本機帳本已一致（無短少差額），無需扣減帳本並已解除警示";
+            if (!idempotency_key.empty()) {
+                Json payload = Json::object();
+                payload["kind"] = "ack_cash_deficit";
+                payload["result"] = result;
+                storage::save_idempotency_result(ctx.db(), idempotency_key, payload, ctx.now_iso());
+            }
+        });
+        seed_live_balance_cache(ctx, *bal, std::nullopt, false);
+        ctx.touch();
+        try {
+            result["reconciliation"] = reconcile_positions(ctx);
+        } catch (const std::exception& ex) {
+            log_event(core::LogLevel::Warn, "cash_deficit_reconcile_failed", {{"error", ex.what()}});
+        }
+        check_cash_block_recovery_after_pool_change(ctx);
+        ctx.emit(make_event("cash_deficit_acknowledged", result));
+        return result;
     }
 
     const Money total_delta = r2(target_total - prev_total);  // strictly < 0
@@ -543,6 +581,10 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
 
     Json result = Json::object();
     ctx.db().atomic([&] {
+        if (confirm_t0_commit) {
+            std::string cerr;
+            if (!confirm_tw_t0_settlement_manually(ctx, *bal, &cerr)) throw EngineError(cerr);
+        }
         storage::AccountPools p = ctx.pools();
         p.broker_cash_usd = new_broker;
         p.skimmed_cash_pool_usd = new_skimmed;

@@ -392,14 +392,15 @@ std::string extract_zh_detail(std::string_view s) {
 
 }  // namespace
 
-std::string user_facing_broker_error(std::string_view raw) {
+std::string user_facing_broker_error(std::string_view raw, bool allow_retry_hint) {
     std::string s = sanitize_sensitive_text(py_strip(raw));
     if (s.empty()) return {};
     strip_keys_clause(s);
     const std::string low = ascii_lower(s);
     if (contains(low, "systemmaintenance")) {
         const std::string det = extract_zh_detail(s);
-        return det.empty() ? std::string("券商系統維護中，請稍候系統自動恢復") : ("券商系統維護中：" + det);
+        return det.empty() ? std::string(allow_retry_hint ? "券商系統維護中，請稍候系統自動恢復" : "券商系統維護中")
+                           : ("券商系統維護中：" + det);
     }
     if (contains(low, "caexpirederror") || contains(low, "caerror")) {
         return "永豐 CA 憑證已過期或驗證異常，請至設定更新憑證後重新連線";
@@ -412,16 +413,16 @@ std::string user_facing_broker_error(std::string_view raw) {
     }
     if (contains(low, "code: 502") || contains(low, "http 502") || contains(low, "detail: gtra") ||
         contains(low, "servererror")) {
-        return "永豐券商伺服器暫時回應異常（502），系統將自動重試恢復";
+        return allow_retry_hint ? "永豐券商伺服器暫時回應異常（502），系統將自動重試恢復" : "永豐券商伺服器暫時回應異常（502）";
     }
     if (contains(low, "http 429") || (contains(low, "429") && contains(low, "rate"))) {
-        return "永豐券商請求頻率暫時受限（429），系統將自動稍後重試";
+        return allow_retry_hint ? "永豐券商請求頻率暫時受限（429），系統將自動稍後重試" : "永豐券商請求頻率暫時受限（429）";
     }
     if (contains(low, "timeout") || contains(low, "timed out") || contains(low, "sdk_timeout")) {
-        return "永豐券商連線回應逾時，系統將自動重試";
+        return allow_retry_hint ? "永豐券商連線回應逾時，系統將自動重試" : "永豐券商連線回應逾時";
     }
     if (contains(low, "rpc error code=")) {
-        return "券商通訊暫時異常，系統將自動重試";
+        return allow_retry_hint ? "券商通訊暫時異常，系統將自動重試" : "券商通訊暫時異常";
     }
     replace_literal(s, "settlements RPC", "券商未交割明細查詢");
     replace_literal(s, "settlements 查詢異常", "券商未交割明細查詢異常");
@@ -430,7 +431,7 @@ std::string user_facing_broker_error(std::string_view raw) {
     if (!has_non_ascii(s) &&
         (contains(low, "p2p/v:") || contains(low, "traceback") || contains(low, "exception") ||
          contains(low, "error:") || contains(low, "http "))) {
-        return "永豐券商暫時回應異常，系統將自動重試";
+        return allow_retry_hint ? "永豐券商暫時回應異常，系統將自動重試" : "永豐券商暫時回應異常";
     }
     return std::string(truncate_utf8_code_points(py_strip(s), 140));
 }

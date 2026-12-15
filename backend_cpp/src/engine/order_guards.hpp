@@ -57,6 +57,17 @@ Px round_market_price(EngineContext& ctx, Px price, const std::string& symbol, c
 // p0_guards._tw_odd_lot_adjusted_limit: odd-lot book pricing for a TW leg below 1,000 shares (live brokers only).
 Px tw_odd_lot_adjusted_limit(EngineContext& ctx, core::Action action, Shares qty, const std::string& symbol,
                              Px intended_limit, Px common_ref);
+// Today's TW price band from the broker contract: distinguishes contract_ready=true with no price band (e.g. TWSE
+// foreign/bond ETFs 00646/00679B) from contract_ready=false (broker contract fetch failed / stale).
+struct TwPriceLimitsResult {
+    bool contract_ready{false};
+    std::optional<Px> limit_down;
+    std::optional<Px> limit_up;
+    [[nodiscard]] bool has_band() const noexcept {
+        return limit_down && limit_up && limit_down->is_positive() && limit_up->is_positive();
+    }
+};
+TwPriceLimitsResult query_tw_price_limits(EngineContext& ctx, const std::string& symbol);
 // Today's TW price band from the broker contract (nullopt / nullopt when unknown or US).
 std::pair<std::optional<Px>, std::optional<Px>> tw_price_limits(EngineContext& ctx, const std::string& symbol);
 

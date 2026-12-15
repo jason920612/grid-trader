@@ -19,6 +19,7 @@ interface CashDeficitAckModalProps {
   twT0Unconfirmed?: boolean
   twT0PendingAmount?: number | null
   twT0PendingSide?: 'pay' | 'recv' | ''
+  onRefresh?: () => Promise<void> | void
   onAcknowledged: (res: AcknowledgeCashDeficitResult) => Promise<void>
 }
 
@@ -49,6 +50,7 @@ export function CashDeficitAckModal({
   twT0Unconfirmed = false,
   twT0PendingAmount = null,
   twT0PendingSide = '',
+  onRefresh,
   onAcknowledged,
 }: CashDeficitAckModalProps) {
   const [reason, setReason] = useState('轉出資金')
@@ -131,6 +133,9 @@ export function CashDeficitAckModal({
         idemRef.current = null
       }
       setError(errMsg)
+      if (onRefresh) {
+        void Promise.resolve(onRefresh()).catch(() => {})
+      }
     } finally {
       setSubmitting(false)
       inFlightRef.current = false

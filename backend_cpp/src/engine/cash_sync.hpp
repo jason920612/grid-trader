@@ -61,6 +61,8 @@ bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting, const std
                             std::string* out_detail = nullptr);
 bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                              std::uint64_t gen_before, std::string* out_err = nullptr);
+bool validate_tw_t0_manual_confirm(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                   std::string* out_err = nullptr);
 bool confirm_tw_t0_settlement_manually(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                        std::string* out_err = nullptr);
 Money tw_unabsorbed_fee_rebate_headroom(EngineContext& ctx, const storage::AppSettings& s,

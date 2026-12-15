@@ -9,7 +9,9 @@
 #include "broker/paper_broker.hpp"
 #include "broker/shioaji_tw.hpp"
 #include "broker/shioaji_us.hpp"
+#include "broker/sidecar_rpc.hpp"
 #include "core/civil_time.hpp"
+#include "core/text.hpp"
 #include "m3_env.hpp"
 #include "m3_mock_http.hpp"
 
@@ -201,6 +203,52 @@ TEST_SUITE("m3.shioaji.pure") {
         CHECK_FALSE(ca.expired);
         CHECK(ca_status_fields(now - 1000, false, now).expired);
         CHECK_FALSE(ca_status_fields(now + 40 * core::kMsPerDay, false, now).warning);
+
+        // Regression (2026-12-15 08:30 TW open rush): SDK place timeout covers 10s+ pre-open gateway bursts while
+        // staying strictly under kRpcPlaceTimeoutMs < kMutationTimeoutMs (25s), and Unknown outcomes never say "系統將自動重試".
+        CHECK(kPlaceSdkTimeoutMs >= 15'000);
+        CHECK(kRpcPlaceTimeoutMs > kPlaceSdkTimeoutMs + kPlaceMaxQueueMs);
+        CHECK(kRpcPlaceTimeoutMs < 25'000);
+        CHECK(core::text::user_facing_broker_error("Timeout Topic: api/v1/order/place_order, Corr: c35, Timeout: 8000ms", false)
+                  .find("自動重試") == std::string::npos);
+        CHECK(core::text::user_facing_broker_error("ServerError: code: 502, detail: GTRA", false)
+                  .find("自動重試") == std::string::npos);
+        CHECK(core::text::user_facing_broker_error("Timeout Topic: x", true).find("自動重試") != std::string::npos);
+
+        struct ExposePlaceClassify final : public ShioajiBrokerBase {
+            ExposePlaceClassify(ShioajiDeps d, ShioajiCredentials c) : ShioajiBrokerBase(std::move(d), std::move(c), core::Market::TW) {}
+            core::BrokerType broker_type() const noexcept override { return core::BrokerType::ShioajiTwLive; }
+            BrokerConnectionStatus get_status() override { return {}; }
+            feeds::Quote get_quote(const std::string&) override { return {}; }
+            feeds::KbarsResult get_kbars_with_source(const std::string&, int, bool, bool, const std::string&) override { return {}; }
+            BrokerOrderResult place_order(const BrokerOrderRequest&) override { return {}; }
+            std::string account_kind() const override { return "stock"; }
+            std::string label() const override { return "永豐台股"; }
+            void on_connected(const FeedJson&) override {}
+            std::optional<BrokerTradeStatus> parse_trade(const FeedJson&) override { return std::nullopt; }
+            BrokerOrderResult call_classify(const RpcError& e, core::Money n) { return classify_place_failure(e, n, label()); }
+        };
+        core::ManualClock ck(tpe("2026-12-15", 8), 1'000'000);
+        market::TwseCalendarRegistry cal;
+        m3test::MockHttp http;
+        market::QuoteBoard board;
+        SessionPool pool;
+        feeds::MarketDataProvider md_tw(feeds::MdpOptions{core::Market::TW, 60'000, false, false}, http, ck, cal);
+        auto sup = std::make_shared<SidecarSupervisor>(m3test::sim_supervisor(5'000), ck);
+        ExposePlaceClassify tw_ex({sup, md_tw, board, ck, cal, pool}, ShioajiCredentials{"K", "S", "", "", "", true});
+        timeout.method = "order.place";
+        timeout.message = "Timeout Topic: api/v1/order/place_order, Corr: c35, Timeout: 15000ms";
+        const auto res_to = tw_ex.call_classify(timeout, money("3078"));
+        CHECK(res_to.status == OrderOutcome::Unknown);
+        INFO("res_to.message=", res_to.message);
+        CHECK(res_to.message.find("自動向券商對帳") != std::string::npos);
+        CHECK(res_to.message.find("自動重試") == std::string::npos);
+        unknown.message = "OrderOutcomeUnknownError: HTTP 409";
+        const auto res_ou = tw_ex.call_classify(unknown, money("3078"));
+        CHECK(res_ou.status == OrderOutcome::Unknown);
+        CHECK(res_ou.error_code == BrokerErrorCode::OutcomeUnknown);
+        CHECK(res_ou.message.find("切勿重複送單") != std::string::npos);
+        CHECK(res_ou.message.find("自動重試") == std::string::npos);
     }
 }
 

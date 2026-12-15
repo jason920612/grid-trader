@@ -46,6 +46,7 @@ std::string sanitize_sensitive_text(std::string_view s, const std::vector<std::s
 std::string order_status_zh(std::string_view status_key);
 
 // D11-P2-03: translates raw broker / RPC / SDK exceptions into plain, secret-scrubbed Traditional Chinese for UI & alerts.
-std::string user_facing_broker_error(std::string_view raw);
+// Pass allow_retry_hint=false for ambiguous/unknown-outcome order submission paths so UI/alerts NEVER claim automatic re-submission.
+std::string user_facing_broker_error(std::string_view raw, bool allow_retry_hint = true);
 
 }  // namespace gt::core::text

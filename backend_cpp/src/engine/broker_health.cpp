@@ -222,13 +222,13 @@ std::vector<EngineEvent> report_corrupt_rows(EngineContext& ctx) {
 }
 
 bool is_telegram_critical_kind(std::string_view kind) noexcept {
-    static constexpr std::array<std::string_view, 20> kKinds{
+    static constexpr std::array<std::string_view, 21> kKinds{
         "broker_unhealthy_alert", "broker_recovered_alert", "ca_expired_alert", "ca_expiry_warning",
         "bot_eval_error", "bot_eval_recovered", "corrupt_row_quarantined", "corrupt_bot_row_detected",
         "corrupt_custom_etf_row_detected", "corrupt_manual_position_row_detected", "corrupt_order_row_detected",
         "corrupt_comp_row_detected", "corrupt_protection_row_detected",
         "cash_overdraft_alert", "compensation_expired", "trailing_stop_unfilled_alert", "order_needs_review",
-        "late_fill_recovered", "position_protection_blocked", "position_protection_failed"};
+        "unknown_order_bound", "late_fill_recovered", "position_protection_blocked", "position_protection_failed"};
     return std::find(kKinds.begin(), kKinds.end(), kind) != kKinds.end();
 }
 

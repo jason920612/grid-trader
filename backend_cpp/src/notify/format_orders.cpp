@@ -62,6 +62,13 @@ std::string order_unknown(const EventView& v) {
            esc(or_(v.get("reason"), get(o, "note")));
 }
 
+std::string unknown_order_bound(const EventView& v) {
+    const Json& o = v.dict("order");
+    const std::string bid = esc(or_(v.get("broker_order_id"), get(o, "broker_order_id")));
+    return "<b>[✅ 委託狀態已自動對帳確認]</b> " + sym_act(o) + " " + esc(get(o, "quantity")) + " 股\n單號：" + bid +
+           "｜系統已自動綁定並恢復追蹤，無需人工操作";
+}
+
 std::string order_needs_review(const EventView& v) {
     const Json& o = v.dict("order");
     return "<b>[⚠️ 跨日未決委託 · 需人工核對]</b> " + sym_act(o) + " " + esc(get(o, "quantity")) + " 股（單號 " +
@@ -190,12 +197,24 @@ std::string compensation_failed(const EventView& v) {
            (py::truthy(reason) ? esc(reason) : sv("未知原因")) + "\n請至 App 確認是否需調整限價或重新下單。";
 }
 
-constexpr std::array<KindEntry, 22> kOrderKinds{{
+std::string open_mkt_reprice_failed(const EventView& v) {
+    return "<b>[🚨 開盤市價追價補單失敗 · 請立即檢查]</b> " + esc(v.get("symbol")) + " " + esc(v.get("action")) + " " +
+           esc(v.get("quantity")) + " 股\n原因：" + esc_or(v.get("reason"), "開盤市價追價補單未送出");
+}
+
+std::string open_mkt_reprice_partial_alert(const EventView& v) {
+    return "<b>[⚠️ 開盤市價追價僅部分送出 · 請立即核對]</b> " + esc(v.get("symbol")) + " " + esc(v.get("action")) +
+           "（已送 " + esc_or(v.get("sent_quantity"), "0") + " 股／未送 " + esc_or(v.get("unsent_quantity"), "0") +
+           " 股）\n說明：" + esc_or(v.get("reason"), "");
+}
+
+constexpr std::array<KindEntry, 25> kOrderKinds{{
     {"order_submitted", &order_submitted},
     {"order_partial_filled", &order_partial_filled},
     {"order_cancelled", &order_cancelled},
     {"order_filled", &order_filled},
     {"order_unknown", &order_unknown},
+    {"unknown_order_bound", &unknown_order_bound},
     {"order_needs_review", &order_needs_review},
     {"order_expired", &order_expired},
     {"late_fill_recovered", &late_fill_recovered},
@@ -213,6 +232,8 @@ constexpr std::array<KindEntry, 22> kOrderKinds{{
     {"trailing_stop_comp_released", &trailing_stop_comp_released},
     {"compensation_partial_shortfall", &compensation_partial_shortfall},
     {"compensation_failed", &compensation_failed},
+    {"open_mkt_reprice_failed", &open_mkt_reprice_failed},
+    {"open_mkt_reprice_partial_alert", &open_mkt_reprice_partial_alert},
 }};
 
 }  // namespace

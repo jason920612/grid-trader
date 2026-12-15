@@ -76,6 +76,26 @@ std::string corrupt_manual_position_row_detected(const EventView& v) {
            " JSON 資料無法解析；為保護可能存在的真實持倉，系統<b>未覆寫或刪除該列</b>，已跳過以避免阻斷看板與對帳，請立即人工檢查資料庫！";
 }
 
+std::string corrupt_order_row_detected(const EventView& v) {
+    return "<b>[🚨 委託帳本異常列警示]</b> 委託列 " + esc(v.get("order_id")) + " （" + esc(v.get("symbol")) +
+           "）JSON 資料無法解析；為避免遺失在途委託或重複送單，系統<b>未覆寫或刪除該列</b>，請立即人工檢查資料庫並核對委託紀錄！";
+}
+
+std::string corrupt_comp_row_detected(const EventView& v) {
+    return "<b>[🚨 預約補償佇列異常列警示]</b> 補償列 " + esc(v.get("comp_id")) + " （" + esc(v.get("symbol")) +
+           "）JSON 資料無法解析；系統<b>已隔離跳過該列</b>，未覆寫或刪除資料，請立即人工檢查資料庫並核對待送委託！";
+}
+
+std::string corrupt_protection_row_detected(const EventView& v) {
+    return "<b>[🚨 持倉止盈止損規則異常列警示]</b> 保護計畫 " + esc(or_(v.get("symbol"), v.get("key"))) +
+           " JSON 資料無法解析，<b>該標的自動止損／止盈保護目前無法執行</b>！請立即登入檢查持倉與掛單並修復資料庫！";
+}
+
+std::string startup_recovery_corrupt_orders(const EventView& v) {
+    return "<b>[🚨 啟動復原異常 · 已鎖定交易閘門]</b> " +
+           esc_or(v.get("reason"), "啟動復原偵測到損毀在途委託列，已鎖定送單待人工核對資料庫");
+}
+
 std::string position_protection_blocked(const EventView& v) {
     const std::string sym = esc(v.get("symbol"));
     const std::string label = esc_or(v.get("label"), "");
@@ -103,7 +123,7 @@ std::string position_protection_failed(const EventView& v) {
            esc_or(v.get("reason"), "");
 }
 
-const std::array<KindEntry, 33> kAlertKinds{{
+const std::array<KindEntry, 37> kAlertKinds{{
     {"trailing_exit_started", [](const EventView& v) { return titled("🛡️ 移動停利出場中", bot_or_symbol(v), v); }},
     {"trailing_exit_reverted", [](const EventView& v) { return titled("✅ 站回停利線 · 撤回出場續抱", bot_or_symbol(v), v); }},
     {"disposition_buy_hold", [](const EventView& v) { return titled("⚠️ 處置股暫停買進 · 意圖保留", v.get("symbol"), v); }},
@@ -153,6 +173,10 @@ const std::array<KindEntry, 33> kAlertKinds{{
     {"corrupt_bot_row_detected", &corrupt_bot_row_detected},
     {"corrupt_custom_etf_row_detected", &corrupt_custom_etf_row_detected},
     {"corrupt_manual_position_row_detected", &corrupt_manual_position_row_detected},
+    {"corrupt_order_row_detected", &corrupt_order_row_detected},
+    {"corrupt_comp_row_detected", &corrupt_comp_row_detected},
+    {"corrupt_protection_row_detected", &corrupt_protection_row_detected},
+    {"startup_recovery_corrupt_orders", &startup_recovery_corrupt_orders},
     {"position_protection_blocked", &position_protection_blocked},
     {"position_protection_triggered", &position_protection_triggered},
     {"position_protection_failed", &position_protection_failed},

@@ -29,18 +29,26 @@ std::int64_t ms_between(std::chrono::steady_clock::time_point a, std::chrono::st
 }  // namespace
 
 bool is_critical_event_kind(std::string_view kind) noexcept {
-    static constexpr std::array<std::string_view, 16> kCritical{
+    static constexpr std::array<std::string_view, 24> kCritical{
         "kill_switch_engaged",
         "cancel_failed_alert",
         "cash_overdraft_alert",
         "sell_overfill_alert",
         "order_unknown",
         "order_needs_review",
+        "late_fill_recovered",
+        "reconcile_mismatch_alert",
         "position_protection_failed",
         "position_protection_blocked",
         "corrupt_bot_row_detected",
         "corrupt_custom_etf_row_detected",
         "corrupt_manual_position_row_detected",
+        "corrupt_order_row_detected",
+        "corrupt_comp_row_detected",
+        "corrupt_protection_row_detected",
+        "startup_recovery_corrupt_orders",
+        "open_mkt_reprice_failed",
+        "open_mkt_reprice_partial_alert",
         "ca_expired_alert",
         "broker_unhealthy_alert",
         "compensation_failed",

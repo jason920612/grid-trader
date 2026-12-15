@@ -294,6 +294,22 @@ bool us_exit_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const mark
     return !us_live_trigger_gated(ctx) || us_exit_trigger_ok(ctx, q, s);
 }
 
+bool us_buy_trigger_ok(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
+    if (us_rth_trigger_ok(ctx, q, s)) return true;
+    const storage::AppSettings st = ctx.settings();
+    if (ctx.must_queue_for_rth(s, st)) return false;
+    if (!s.is_rth || !s.can_execute_rth_now) return false;
+    if (q.extended_session != feeds::ExtendedSession::None) return false;
+    if (q.ts_utc_ms <= 0 || ctx.now_ms() - q.ts_utc_ms > 15 * core::kMsPerMinute || q.ts_utc_ms - ctx.now_ms() > 60'000) {
+        return false;
+    }
+    return quote_exit_tradable(ctx, q, s);
+}
+
+bool us_buy_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
+    return !us_live_trigger_gated(ctx) || us_buy_trigger_ok(ctx, q, s);
+}
+
 bool us_thin_rth_tradable(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
     if (ctx.market() != core::Market::US || !s.is_rth || !s.can_execute_rth_now) return false;
     if (quote_tradable(ctx, q, true)) return true;

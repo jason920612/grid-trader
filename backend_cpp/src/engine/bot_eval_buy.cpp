@@ -203,7 +203,10 @@ LegRun handle_buy_trigger(EngineContext& ctx, OrderGateway& gw, const std::strin
     // Wave 2 (A1/A5): off-hours nothing fires - the TW tranche rests as a real ROD from 08:30, the US one waits for a
     // regular-session print, an immediate first tranche re-places itself every trading day at its own daily cap.
     if (ctx.must_queue_for_rth(session, s)) return run;
-    if (!quote_tradable(ctx, quote, session.is_rth) || !us_trigger_grade(ctx, quote, session)) return run;
+    const bool buy_quote_ok =
+        quote_tradable(ctx, quote, session.is_rth) ||
+        (ctx.market() == core::Market::US && session.is_rth && us_buy_trigger_ok(ctx, quote, session));
+    if (!buy_quote_ok || !us_buy_trigger_grade(ctx, quote, session)) return run;
     if (has_queued_comp_for_leg(ctx, bot->id, core::Action::Buy, storage::LegType::Tranche, tranche_index)) return run;
     const Shares rem = remaining_tranche_shares(ctx, *bot, *tr);
     if (!rem.is_positive()) return run;

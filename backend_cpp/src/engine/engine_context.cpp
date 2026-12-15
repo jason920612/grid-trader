@@ -126,13 +126,14 @@ bool starts_with(std::string_view s, std::string_view pre) noexcept {
 
 std::optional<core::LogLevel> alert_log_level(std::string_view kind) noexcept {
     if (kind == "broker_recovered_alert" || kind == "reconcile_recovered_alert" || kind == "bot_eval_recovered" ||
-        kind == "buy_cash_recovered") {
+        kind == "buy_cash_recovered" || kind == "unknown_order_bound") {
         return core::LogLevel::Info;
     }
     if (kind == "cash_overdraft_alert" || kind == "ca_expired_alert" || kind == "order_unknown" ||
         kind == "order_needs_review" || kind == "bot_eval_error" || kind == "trailing_stop_unfilled_alert" ||
         kind == "position_protection_failed" || kind == "kill_switch_triggered" || kind == "kill_switch_engaged" ||
-        starts_with(kind, "corrupt_")) {
+        kind == "startup_recovery_corrupt_orders" || kind == "open_mkt_reprice_failed" ||
+        kind == "open_mkt_reprice_partial_alert" || starts_with(kind, "corrupt_")) {
         return core::LogLevel::Error;
     }
     if (is_telegram_critical_kind(kind) || kind == "account_mismatch" || kind == "reconcile_mismatch_alert" ||

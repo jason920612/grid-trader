@@ -14,7 +14,8 @@
 
 namespace gt::engine {
 
-TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable) {
+TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable,
+                                      bool assume_today_t0_confirmed) {
     if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash) {
         const Money raw_recv = r2(max_money(bal.pending_receivable, max_money(r2(bal.pending_settlement), Money{})));
         return {broker_payable, broker_payable, {}, {}, {}, false, false, broker_payable, false, raw_recv, false, {}, "", false};
@@ -102,10 +103,11 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
     } catch (const std::exception& ex) {
         log_event(core::LogLevel::Warn, "tw_t0_confirmed_dates_read_failed", {{"error", ex.what()}});
     }
+    if (assume_today_t0_confirmed) confirmed_dates.insert(today_iso);
     // CRO-P2-04: atomic dual-KV persistence for watch + confirmed_dates; returns false on DB error so caller fails closed.
     const auto persist_tw_watch = [&](const std::optional<Json>& watch_obj, const std::string& confirm_date,
                                       const char* kv_key = kT0WatchKv) -> bool {
-        if (ctx.db().read_only()) return true;
+        if (ctx.db().read_only() || assume_today_t0_confirmed) return true;
         std::set<std::string> next_cd = confirmed_dates;
         bool cd_changed = false;
         if (confirm_date.size() >= 10 && next_cd.count(confirm_date) == 0) {
@@ -657,15 +659,18 @@ bool tw_resting_sync_allowed(const EngineContext& ctx, const broker::BrokerAccou
            !bal.buy_settlements_prefunded && bal.total_cash.has_value();
 }
 
-// CRO-P1-05: safe resting SELL orders (e.g. US TP1/TP2 take-profit sells) reserve $0 cash and never block bank sync;
-// US safe resting BUY orders also unlock sync when total_cash + verified settlements + zero unsettled buy payables.
+// CRO-P1-05 + AUD-P1-03: safe resting SELLs never block sync; US safe resting 0-fill BUYs unlock sync when
+// settlements are verified and no BUY fill occurred within the 90s balance propagation window (post_snap + recheck guard races).
 RestingSyncPolicy resting_sync_policy(EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
     if (ctx.profile().paper || ctx.profile().simulated_cash || !bal.total_cash.has_value()) return {};
     if (tw_resting_sync_allowed(ctx, bal)) return {true, true};
     if (bal.buy_settlements_prefunded) {
-        const PrefundedSettlementInputs pf = prefunded_settlement_inputs(ctx, bal);
-        const bool buy_ok = bal.settlement_verified && pf.payable.is_zero() && pf.recent_buy_fills.is_zero();
-        return {true, buy_ok};
+        if (!bal.settlement_verified) return {true, false};
+        bool fresh_buy_fill = false;
+        for (const auto& r : ctx.db().list_recent_order_fills(core::format_iso_utc(ctx.now_ms() - 90'000))) {
+            if (r.action == "BUY") { fresh_buy_fill = true; break; }
+        }
+        return {true, !fresh_buy_fill};
     }
     return {};
 }
@@ -727,12 +732,9 @@ bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::B
     return true;
 }
 
-bool confirm_tw_t0_settlement_manually(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
-                                       std::string* out_err) {
+bool validate_tw_t0_manual_confirm(EngineContext& ctx, const broker::BrokerAccountBalance& bal, std::string* out_err) {
     if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash ||
-        bal.buy_settlements_prefunded) {
-        return true;
-    }
+        bal.buy_settlements_prefunded) return true;
     if (!bal.settlement_verified) {
         if (out_err) *out_err = "券商未交割明細查詢異常，暫無法確認今日交割狀態，請待恢復後再試";
         return false;
@@ -744,15 +746,23 @@ bool confirm_tw_t0_settlement_manually(EngineContext& ctx, const broker::BrokerA
         if (out_err) *out_err = "永豐交割戶目前回傳餘額為 NT$0.00（疑似夜間維護），禁止確認今日交割並覆寫餘額";
         return false;
     }
+    return true;
+}
+
+bool confirm_tw_t0_settlement_manually(EngineContext& ctx, const broker::BrokerAccountBalance& bal, std::string* out_err) {
+    if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash ||
+        bal.buy_settlements_prefunded) return true;
+    if (!validate_tw_t0_manual_confirm(ctx, bal, out_err)) return false;
+    const Money raw_bank = bal.total_cash ? r2(*bal.total_cash) : r2(bal.available_cash);
+    const storage::AccountPools p = ctx.pools();
+    const Money loc = r2(max_money(p.broker_cash_usd, Money{}) + max_money(p.skimmed_cash_pool_usd, Money{}));
     const std::string today_iso = core::to_iso(core::to_taipei(ctx.now_ms()).local.date);
     std::set<std::string> dates;
     try {
         if (const auto raw_cd = ctx.db().get_kv("tw_t0_confirmed_dates")) {
             const Json arr = Json::parse(*raw_cd, nullptr, false);
             if (arr.is_array()) {
-                for (const auto& v : arr) {
-                    if (v.is_string()) dates.insert(v.get<std::string>());
-                }
+                for (const auto& v : arr) { if (v.is_string()) dates.insert(v.get<std::string>()); }
             }
         }
         dates.insert(today_iso);

@@ -2137,6 +2137,7 @@ export default function App() {
           twT0Unconfirmed={Boolean(currentIsTw && dashboard.reconciliation?.cash?.tw_t0_debit_unconfirmed)}
           twT0PendingAmount={dashboard.reconciliation?.cash?.tw_t0_pending_amount_twd ?? null}
           twT0PendingSide={dashboard.reconciliation?.cash?.tw_t0_pending_side ?? ''}
+          onRefresh={loadAll}
           onAcknowledged={async (res) => {
             await loadAll()
             notify(res.message)

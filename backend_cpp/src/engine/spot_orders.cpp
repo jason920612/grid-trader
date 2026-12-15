@@ -159,6 +159,16 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
             : ((offhours_spot_queue && !quote.is_override && quote.extended_price && quote.extended_price->is_positive())
                    ? *quote.extended_price
                    : quote.price);
+    // M4-Fix-2 P1-21 (strategy_engine place_spot_order Wave 2 A4): a TW disposition stock needing prepayment -> the
+    // manual buy intent waits in the queue (never reserve_earmarking); the queue resumes it once the hold clears.
+    if (prof.tw() && req.action == core::Action::Buy && disposition_blocks_buy(ctx, sym, req.quantity)) {
+        will_queue = true;
+        wait_code = "disposition_buy_hold";
+    }
+    // CRO-P2-04 + P2-10: TW odd/mixed-lot & closing-auction MKT orders are converted to bounded protective LMT+ROD
+    // (never raw exchange MKT), so evaluate them BEFORE requiring contract limit_up (unlocks no-band TW ETFs).
+    const bool tw_protective_mkt =
+        prof.tw() && !will_queue && req.order_type == OrderKind::Mkt && (!whole || sess.is_closing_auction);
     Px unit;
     if (req.order_type == OrderKind::Lmt) {
         const Px raw = *req.limit_price;
@@ -179,6 +189,11 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
                 wait_code = "band_wait";
             }
         }
+    } else if (tw_protective_mkt) {
+        unit = best_open_marketable_price(ctx, sym, req.action, req.quantity, quote.price, 0, quote.price);
+        if (!unit.is_positive()) {
+            throw EngineError("無法計算台股零股／收盤集合競價之保護限價，請改用限價 ROD（未送出）");
+        }
     } else if (req.action == core::Action::Buy && (prof.tw() || will_queue)) {
         // P1-5 / P0-7 (M4-Fix-1 P0-1) / off-hours best_open MKT: reserve today's CONTRACT limit-up in TW session,
         // or the queued order's gap-chase reserve bound off-hours (both TW & US)
@@ -191,12 +206,6 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
         }
     } else {
         unit = quote.price;
-    }
-    // M4-Fix-2 P1-21 (strategy_engine place_spot_order Wave 2 A4): a TW disposition stock needing prepayment -> the
-    // manual buy intent waits in the queue (never reserve_earmarking); the queue resumes it once the hold clears
-    if (prof.tw() && req.action == core::Action::Buy && disposition_blocks_buy(ctx, sym, req.quantity)) {
-        will_queue = true;
-        wait_code = "disposition_buy_hold";
     }
     if (req.action == core::Action::Sell) {
         if (!will_queue) {
@@ -283,21 +292,13 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
         ctx.emit(make_event("compensation_queued", result["compensation"]));
         return result;
     }
-    // CRO-P2-04: honor frontend/preview contract by converting TW odd/mixed-lot & closing-auction MKT orders into
-    // protective marketable LMT+ROD (aligned with BestOpen + tw_odd_lot_adjusted_limit) instead of blanket-rejecting.
-    const bool tw_protective_mkt =
-        prof.tw() && req.order_type == OrderKind::Mkt && (!whole || sess.is_closing_auction);
     OrderKind submit_kind = req.order_type;
     TifType submit_tif = tif;
     Px submit_limit = req.order_type == OrderKind::Lmt ? unit : Px{};
     if (tw_protective_mkt) {
-        const Px prot_lmt = best_open_marketable_price(ctx, sym, req.action, req.quantity, quote.price, 0, quote.price);
-        if (!prot_lmt.is_positive()) {
-            throw EngineError("無法計算台股零股／收盤集合競價之保護限價，請改用限價 ROD（未送出）");
-        }
         submit_kind = OrderKind::Lmt;
         submit_tif = TifType::Rod;
-        submit_limit = prot_lmt;
+        submit_limit = unit;
     }
     storage::OrderRecord base;
     base.leg_type = storage::LegType::Spot;

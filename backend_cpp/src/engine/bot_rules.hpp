@@ -86,6 +86,9 @@ std::optional<feeds::Quote> safe_quote(EngineContext& ctx, const std::string& sy
 // confirms channel health (prevents 61s no-print deadlocks on stop-loss, trailing exit, SL chase, and ETF/manual sells).
 [[nodiscard]] bool us_exit_trigger_ok(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
 [[nodiscard]] bool us_exit_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
+// AUD-P1-05: thin-stock US RTH buy trigger (ShioajiUs live stream <= 15m, never Yahoo fallback / extended hours).
+[[nodiscard]] bool us_buy_trigger_ok(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
+[[nodiscard]] bool us_buy_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
 [[nodiscard]] bool us_thin_rth_tradable(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s);
 // CRO-P1-02: TW 08:30-09:00 pre-open auction accepts LMT+ROD orders before 09:00 first print using today's fresh
 // contract reference price (matching comp_exec.cpp), instead of blocking on yesterday's Snapshot.ts.

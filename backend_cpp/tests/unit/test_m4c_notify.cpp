@@ -37,6 +37,13 @@ const std::vector<std::string> kCppKinds{"kill_switch_engaged",
                                          "cash_reconciled",
                                          "reconcile_mismatch_alert",
                                          "reconcile_recovered_alert",
+                                         "unknown_order_bound",
+                                         "corrupt_order_row_detected",
+                                         "corrupt_comp_row_detected",
+                                         "corrupt_protection_row_detected",
+                                         "startup_recovery_corrupt_orders",
+                                         "open_mkt_reprice_failed",
+                                         "open_mkt_reprice_partial_alert",
                                          "position_protection_blocked",
                                          "position_protection_triggered",
                                          "position_protection_failed"};
@@ -133,6 +140,20 @@ TEST_SUITE("m4c_notify_format") {
         CHECK(fmt(with(expired, "shioaji_tw_live")) ==
               tw + "<b>[收盤自然失效 · 已本機結案]</b> SYM BUY 已成交 0/10 股 @ 限價 NT$12.50\n說明：收盤失效");
         CHECK(fmt(ev("order_unknown", "shioaji_tw_live")) == tw + "<b>[⚠️ 委託狀態不明 · 已鎖定批次]</b> SYM BUY 10 股\n說明：N");
+        CHECK(fmt(ev("unknown_order_bound", "shioaji_tw_live")) ==
+              tw + "<b>[✅ 委託狀態已自動對帳確認]</b> SYM BUY 10 股\n單號：B-1｜系統已自動綁定並恢復追蹤，無需人工操作");
+        CHECK(fmt(Json{{"event", "corrupt_protection_row_detected"}, {"account_id", "shioaji_tw_live"}, {"symbol", "0050"}})
+                  .find("持倉止盈止損規則異常列警示") != std::string::npos);
+        CHECK(fmt(Json{{"event", "corrupt_order_row_detected"}, {"account_id", "shioaji_live"}, {"order_id", "ord-1"}, {"symbol", "NVDA"}})
+                  .find("委託帳本異常列警示") != std::string::npos);
+        CHECK(fmt(Json{{"event", "corrupt_comp_row_detected"}, {"account_id", "shioaji_live"}, {"comp_id", "comp-1"}, {"symbol", "NVDA"}})
+                  .find("預約補償佇列異常列警示") != std::string::npos);
+        CHECK(fmt(Json{{"event", "startup_recovery_corrupt_orders"}, {"account_id", "shioaji_live"}, {"reason", "損毀 1 筆"}})
+                  .find("啟動復原異常") != std::string::npos);
+        CHECK(fmt(Json{{"event", "open_mkt_reprice_failed"}, {"account_id", "shioaji_live"}, {"symbol", "NVDA"}, {"action", "SELL"}, {"quantity", 5}, {"reason", "拒單"}})
+                  .find("開盤市價追價補單失敗") != std::string::npos);
+        CHECK(fmt(Json{{"event", "open_mkt_reprice_partial_alert"}, {"account_id", "shioaji_live"}, {"symbol", "NVDA"}, {"action", "SELL"}, {"sent_quantity", 3}, {"unsent_quantity", 2}, {"reason", "部分送出"}})
+                  .find("開盤市價追價僅部分送出") != std::string::npos);
         Json rej = neutral_event("order_rejected", "shioaji_tw_live", "SELL");
         CHECK(fmt(rej) == tw + "<b>[⚠️ 券商拒單回報]</b> SYM SELL 10 股\n原因：N");
         rej["message"] = "餘額不足";

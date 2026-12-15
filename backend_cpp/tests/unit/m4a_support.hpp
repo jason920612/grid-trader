@@ -175,7 +175,10 @@ public:
         if (on_balance_call) on_balance_call();
         return balance;
     }
-    std::pair<std::optional<Px>, std::optional<Px>> get_price_limits(const std::string&) override { return limits; }
+    std::pair<std::optional<Px>, std::optional<Px>> get_price_limits(const std::string&) override {
+        if (limits_throws) throw std::runtime_error("mock contract not ready");
+        return limits;
+    }
     std::optional<broker::QuoteLiveness> quote_liveness(const std::string&) override { return liveness_override; }
     std::optional<broker::BestBidAsk> get_best_bid_ask(const std::string& s) override {
         const std::lock_guard<std::mutex> lock(mu);
@@ -285,6 +288,7 @@ public:
     bool cancel_throws{false};
     bool sync_throws{false};
     bool list_trades_throws{false};
+    bool limits_throws{false};
     std::map<std::string, Px> quotes;
     std::deque<broker::BrokerOrderResult> results;
     std::vector<broker::BrokerOrderRequest> placed;

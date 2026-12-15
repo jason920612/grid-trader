@@ -1532,9 +1532,10 @@ export function WalletLedgerView({
         twT0Unconfirmed={Boolean(isTw && reconCash?.tw_t0_debit_unconfirmed)}
         twT0PendingAmount={reconCash?.tw_t0_pending_amount_twd ?? null}
         twT0PendingSide={reconCash?.tw_t0_pending_side ?? ''}
+        onRefresh={onRefresh}
         onAcknowledged={async (res) => {
           await onRefresh()
-          onNotify?.(hideBalance ? `已登記資金短少原因「${res.reason}」並完成帳本對齊` : res.message)
+          onNotify?.(hideBalance ? (res.delta_usd === 0 ? res.message : `已登記資金短少原因「${res.reason}」並完成帳本對齊`) : res.message)
         }}
       />
     </div>

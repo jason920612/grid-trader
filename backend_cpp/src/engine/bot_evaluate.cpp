@@ -189,7 +189,8 @@ std::vector<EngineEvent> evaluate_bot(EngineContext& ctx, OrderGateway& gw, cons
     const auto quote = safe_quote(ctx, bot->symbol);
     if (!quote) return events;
     const bool strict_tradable = quote_tradable(ctx, *quote, session.is_rth);
-    bool strict_ok = strict_tradable;
+    const bool thin_us_buy = !tw && session.is_rth && us_buy_trigger_ok(ctx, *quote, session);
+    bool strict_ok = strict_tradable || thin_us_buy;
     if (!strict_ok && bot->total_shares.is_positive() && quote_exit_tradable(ctx, *quote, session)) {
         strict_ok = true;  // Wave 1 (5): stream alive + today's contract -> exits keep working, new buys stay blocked
         exit_only = true;

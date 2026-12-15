@@ -364,8 +364,8 @@ BrokerOrderResult ShioajiTWBroker::place_order(const BrokerOrderRequest& request
     p["price"] = mkt ? std::string("0") : core::to_string(price);
     p["quantity"] = odd ? qty.count() : qty.count() / 1000;  // Common: LOTS (exact: validated multiple of 1,000)
     if (!req.custom_field.empty()) p["custom_field"] = req.custom_field;
-    p["timeout_ms"] = 8'000;
-    p["max_queue_ms"] = 2'500;
+    p["timeout_ms"] = kPlaceSdkTimeoutMs;
+    p["max_queue_ms"] = kPlaceMaxQueueMs;
     const core::Px ref_px = mkt ? req.limit_or_zero() : price;
     const core::Money notional = core::round_to(core::notional(ref_px, qty), 2, core::Round::HalfEven);
     auto r = rpc("order.place", std::move(p), kRpcPlaceTimeoutMs);
@@ -561,8 +561,8 @@ std::pair<bool, std::string> ShioajiTWBroker::reserve_stock(const std::string& s
     }
     p["code"] = normalize_code(symbol);
     p["share"] = shares.count();
-    p["timeout_ms"] = 8'000;
-    p["max_queue_ms"] = 2'500;
+    p["timeout_ms"] = kPlaceSdkTimeoutMs;
+    p["max_queue_ms"] = kPlaceMaxQueueMs;
     auto r = rpc("stock.reserve", std::move(p), kRpcPlaceTimeoutMs);
     if (!r) {
         if (r.error().code == -32020) return {false, "找不到 " + symbol + " 合約，無法預收券：" + r.error().message};

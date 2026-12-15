@@ -523,5 +523,59 @@ TEST_SUITE("wave0.p8.fixes") {
             CHECK_FALSE(e.ctx->recovery_complete());
             CHECK(e.ctx->db().get_order_by_id(o.id)->status == OrderStatus::PendingSubmit);  // NOT prematurely flipped!
         }
+
+        // Rule 6 + Rule 7 regression (2026-12-15 08:30 TW open rush): ambiguous place exception never says
+        // "系統將自動重試", and reconcile_unknown_orders emits unknown_order_bound recovery notification ONCE!
+        {
+            m4a::Env e(BrokerType::ShioajiTwLive, tpe("2026-12-15", 9, 30), false);
+            e.mock->live_balance_check = true;
+            e.mock->balance = tw_bal(50000, 0, "2026-12-15", e.ctx->now_ms());
+            e.set_cash(money("50000"));
+            e.mock->quotes["0050"] = px("85.50");
+            e.mock->limits = {px("77.00"), px("94.00")};  // {limit_down, limit_up}
+            e.mock->throw_on_place = true;
+
+            engine::SubmitIntent in;
+            in.origin = engine::OrderOrigin::Spot;
+            in.draft.symbol = "0050";
+            in.draft.action = Action::Buy;
+            in.draft.quantity = Shares::of(36);
+            in.draft.order_type = storage::OrderKind::Lmt;
+            in.draft.tif = storage::TifType::Rod;
+            in.draft.limit_price = px("85.50");
+            in.draft.leg_type = storage::LegType::Spot;
+            const auto sub = e.gw->submit(in);
+            INFO("blocked msg=", sub.message);
+            REQUIRE(sub.kind == engine::SubmitKind::Unknown);
+            CHECK(sub.order.note.find("自動重試") == std::string::npos);
+            CHECK(sub.order.note.find("自動向券商對帳") != std::string::npos);
+            CHECK(sub.message.find("自動重試") == std::string::npos);
+            CHECK(sub.message.find("自動向券商對帳") != std::string::npos);
+
+            REQUIRE(e.mock->placed.size() == 1U);
+            broker::BrokerTradeStatus tr;
+            tr.broker_order_id = "5424a22b";
+            tr.symbol = "0050";
+            tr.action = Action::Buy;
+            tr.status = broker::TradeStatus::Submitted;
+            tr.order_qty = Shares::of(36);
+            tr.limit_price = px("85.50");
+            tr.order_type = storage::OrderKind::Lmt;
+            tr.tif = storage::TifType::Rod;
+            tr.custom_field = e.mock->placed[0].custom_field;
+            tr.order_datetime_ms = e.ctx->now_ms();
+            e.mock->all_trades = {tr};
+            e.mock->statuses["5424a22b"] = tr;
+            e.notified.clear();
+
+            const auto rec_evs = engine::reconcile_unknown_orders(*e.ctx, true);
+            REQUIRE(rec_evs.size() >= 1U);
+            CHECK(rec_evs[0].type == "unknown_order_bound");
+            CHECK(rec_evs[0].payload.value("broker_order_id", "") == "5424a22b");
+            CHECK(rec_evs[0].payload.value("_notified", false) == true);
+            CHECK(e.ledger->get_order_by_id(sub.order.id)->status == OrderStatus::Submitted);
+            CHECK(e.notified.size() == 1U);
+            CHECK(e.notified[0].type == "unknown_order_bound");
+        }
     }
 }

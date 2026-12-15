@@ -1289,6 +1289,7 @@ export function CustomETFTradePanel({
           twT0Unconfirmed={Boolean(isTw && dashboard.reconciliation?.cash?.tw_t0_debit_unconfirmed)}
           twT0PendingAmount={dashboard.reconciliation?.cash?.tw_t0_pending_amount_twd ?? null}
           twT0PendingSide={dashboard.reconciliation?.cash?.tw_t0_pending_side ?? ''}
+          onRefresh={onRefresh}
           onAcknowledged={async (res) => {
             await onRefresh()
             onNotify(res.message)

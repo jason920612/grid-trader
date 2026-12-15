@@ -359,7 +359,7 @@ std::int64_t SessionPool::streams_in_use(const std::string& sid) const {
 BrokerOrderResult ShioajiBrokerBase::classify_place_failure(const RpcError& e, core::Money notional, const std::string& prefix) {
     BrokerOrderResult r;
     const std::string msg = e.message;
-    const std::string friendly = core::text::user_facing_broker_error(msg);
+    const std::string friendly = core::text::user_facing_broker_error(msg, /*allow_retry_hint=*/false);
     const std::string detail = friendly.empty() ? std::string() : ("：" + friendly);
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     switch (classify_rpc_place_error(e)) {
@@ -398,13 +398,13 @@ BrokerOrderResult ShioajiBrokerBase::classify_place_failure(const RpcError& e, c
         case PlaceFailure::OutcomeUnknownClass:
             r.status = OrderOutcome::Unknown;
             r.notional = notional;
-            r.message = prefix + "回報委託結果不明（可能已送達，已鎖定待自動對帳，切勿重複送單）" + detail;
+            r.message = prefix + "回報委託結果不明（可能已送達，系統已鎖定防重複送單，約 10 秒內將自動向券商對帳確認，切勿重複送單）" + detail;
             r.error_code = BrokerErrorCode::OutcomeUnknown;
             break;
         case PlaceFailure::Ambiguous:
             r.status = OrderOutcome::Unknown;
             r.notional = notional;
-            r.message = prefix + "下單逾時或連線異常（委託可能已送達，已鎖定待自動對帳）" + detail;
+            r.message = prefix + "下單逾時或連線異常（委託可能已送達，系統已鎖定防重複送單，約 10 秒內將自動向券商對帳確認，無需人工操作）" + detail;
             break;
     }
     if (r.status == OrderOutcome::Unknown) trades_dirty_ = true;

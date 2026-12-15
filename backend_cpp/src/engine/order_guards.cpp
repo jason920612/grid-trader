@@ -35,13 +35,20 @@ bool tw_code_shape(std::string_view s) {
 
 }  // namespace
 
-std::pair<std::optional<Px>, std::optional<Px>> tw_price_limits(EngineContext& ctx, const std::string& symbol) {
-    if (ctx.market() != core::Market::TW || symbol.empty()) return {std::nullopt, std::nullopt};
+TwPriceLimitsResult query_tw_price_limits(EngineContext& ctx, const std::string& symbol) {
+    if (ctx.market() != core::Market::TW || symbol.empty()) return {};
+    if (ctx.profile().paper) return {true, std::nullopt, std::nullopt};
     try {
-        return ctx.broker().get_price_limits(symbol);
+        const auto [ld, lu] = ctx.broker().get_price_limits(symbol);
+        return {true, ld, lu};
     } catch (const std::exception&) {
-        return {std::nullopt, std::nullopt};
+        return {};
     }
+}
+
+std::pair<std::optional<Px>, std::optional<Px>> tw_price_limits(EngineContext& ctx, const std::string& symbol) {
+    const TwPriceLimitsResult r = query_tw_price_limits(ctx, symbol);
+    return {r.limit_down, r.limit_up};
 }
 
 Px round_market_price(EngineContext& ctx, Px price, const std::string& symbol, core::Round direction, bool clamp_limits,

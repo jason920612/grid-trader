@@ -217,8 +217,14 @@ std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw
         Json bp = Json::object();
         bp["order"] = order_json(*bound_row);
         bp["broker_order_id"] = t.broker_order_id;
+        bp["order_id"] = bound_row->id;
+        bp["symbol"] = bound_row->symbol;
+        bp["message"] = "不明委託已自動對帳確認並綁定券商單號 " + t.broker_order_id + "（目前狀態：" +
+                        core::text::order_status_zh(core::to_string(bound_row->status)) + "），無需人工操作";
         evs.push_back(make_event("unknown_order_bound", std::move(bp)));
         ctx.emit(evs.back());
+        // Already dispatched cleanly by ctx.emit (critical recovery kind -> Telegram); prevent caller ctx.notify(evs) duplicate.
+        evs.back().payload["_notified"] = true;
         try {
             if (auto ev = process_single_order_update(ctx, t)) evs.push_back(*ev);
         } catch (const std::exception& e) {

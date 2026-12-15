@@ -676,6 +676,7 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
 
     // Directly compute exact post-settlement net cash instead of hard-blocking normal T+1 / T+2 settlements!
     Money settled_broker_total = broker_total;
+    bool confirm_t0_commit = false;
     if (bal.buy_settlements_prefunded) {
         // D01-P1-01 + P2-01: unified prefunded net calculation matching compute_live_balance_bounds; conservative
         // unposted sell deduction on unkeyed fallback so already-settled T-1 sells are never double-counted.
@@ -717,9 +718,10 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
     } else if (ctx.market() == core::Market::TW && !prof.paper && !prof.simulated_cash) {
         if (confirm_tw_t0_settled) {
             std::string cerr;
-            if (!confirm_tw_t0_settlement_manually(ctx, bal, &cerr)) throw EngineError(cerr);
+            if (!validate_tw_t0_manual_confirm(ctx, bal, &cerr)) throw EngineError(cerr);
+            confirm_t0_commit = true;
         }
-        const TwCombinedPayable tw_p = tw_combined_payable(ctx, bal, payable);
+        const TwCombinedPayable tw_p = tw_combined_payable(ctx, bal, payable, confirm_t0_commit);
         if (tw_p.t0_debit_unconfirmed) throw EngineError(tw_t0_unconfirmed_message(ctx, false));
         settled_broker_total =
             tw_p.has_reconcile_net ? r2(broker_total + tw_p.net_for_reconcile) : r2(broker_total + receivable - tw_p.recorded);
@@ -744,6 +746,10 @@ Json apply_verified_balance_sync(EngineContext& ctx, const broker::BrokerAccount
     }
     storage::AccountPools saved;
     ctx.db().atomic([&] {
+        if (confirm_t0_commit) {
+            std::string cerr;
+            if (!confirm_tw_t0_settlement_manually(ctx, bal, &cerr)) throw EngineError(cerr);
+        }
         saved = ctx.save_pools(pools, confirm);
         if (prev > new_cash) mark_tw_fee_rebate_absorbed_up_to(ctx, s, r2(prev - new_cash));
     });

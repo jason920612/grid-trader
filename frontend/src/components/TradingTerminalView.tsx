@@ -3151,6 +3151,7 @@ export function TradingTerminalView({
         twT0Unconfirmed={Boolean(isTw && recon?.cash?.tw_t0_debit_unconfirmed)}
         twT0PendingAmount={recon?.cash?.tw_t0_pending_amount_twd ?? null}
         twT0PendingSide={recon?.cash?.tw_t0_pending_side ?? ''}
+        onRefresh={onRefresh}
         onAcknowledged={async (res) => {
           await onRefresh()
           onNotify(res.message)

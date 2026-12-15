@@ -334,7 +334,9 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
             res = broker::BrokerOrderResult{};
             res.status = broker::OrderOutcome::Unknown;
             res.error_code = broker::BrokerErrorCode::OutcomeUnknown;
-            res.message = "送單過程發生異常，結果不明，已鎖定待券商對帳確認：" + core::text::user_facing_broker_error(e.what());
+            const std::string friendly = core::text::user_facing_broker_error(e.what(), false);
+            res.message = "送單過程發生異常，委託可能已送達（系統已鎖定防重複送單，約 10 秒內將自動向券商對帳確認，無需人工操作）" +
+                          (friendly.empty() ? std::string() : ("：" + friendly));
         }
     }
     return finish(in, res, gate, est);

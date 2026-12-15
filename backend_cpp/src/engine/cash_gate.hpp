@@ -92,7 +92,8 @@ struct TwCombinedPayable {
 // D01-P1-02: true if any unabsorbed post_snap BUY entry already has filled shares (full or partial) or is missing in DB.
 bool has_unabsorbed_filled_post_snap(EngineContext& ctx);
 
-TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable);
+TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable,
+                                      bool assume_today_t0_confirmed = false);
 
 // Conservative BUY cash reserve: on TW live monthly-rebate accounts (where T+2 debits statutory 0.1425% and rebates
 // the discount next month), reserves statutory fee_discount=1.0; all other accounts return calc_fees net_settlement.

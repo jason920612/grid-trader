@@ -5,6 +5,7 @@
 #include "engine/bot_rules.hpp"
 #include "engine/calculator.hpp"
 #include "engine/cash_gate.hpp"
+#include "engine/comp_exec.hpp"
 #include "engine/etf/etf_bot_plan.hpp"
 #include "engine/order_gateway.hpp"
 #include "engine/order_guards.hpp"
@@ -375,9 +376,17 @@ Json preview_spot_order(EngineContext& ctx, const ManualOrderRequest& req) {
     const market::MarketSessionInfo sess = ctx.session(&s);
     const bool preopen_spot = prof.tw() && sess.is_preopen_auction;
     const bool will_queue = req.queue_for_open || ctx.must_queue_for_rth(sess, s) || (preopen_spot && req.order_type == OrderKind::Mkt);
+    const bool whole = req.quantity.count() % Shares::kTwLot == 0;
+    const bool tw_protective_mkt =
+        prof.tw() && !will_queue && req.order_type == OrderKind::Mkt && (!whole || sess.is_closing_auction);
     Px unit;
     if (req.order_type == OrderKind::Mkt || !req.limit_price || !req.limit_price->is_positive()) {
-        if (buy && req.order_type == OrderKind::Mkt && (prof.tw() || will_queue)) {
+        if (tw_protective_mkt) {
+            unit = best_open_marketable_price(ctx, sym, req.action, req.quantity, quote.price, 0, quote.price);
+            if (!unit.is_positive()) {
+                throw EngineError("無法計算台股零股／收盤集合競價之保護限價，請改用限價 ROD（未送出）");
+            }
+        } else if (buy && req.order_type == OrderKind::Mkt && (prof.tw() || will_queue)) {
             // P1-5 / P0-7 / off-hours best_open MKT: today's CONTRACT limit-up in TW session, or the queued order's
             // own gap-chase reserve bound off-hours (both TW & US)
             const Px ref_p = (will_queue && !sess.is_rth && !quote.is_override && quote.extended_price && quote.extended_price->is_positive())

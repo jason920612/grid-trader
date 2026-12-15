@@ -97,8 +97,8 @@ std::vector<EngineEvent> evaluate_us_buys(EngineContext& ctx, OrderGateway& gw, 
     if (!bot || bot->tranches.empty()) return events;
     const storage::AppSettings s = ctx.settings();
     const ProximityBands bands = proximity_bands(s);
-    const bool rth_ready = us_rth_trigger_ok(ctx, quote, session);
-    const bool grade = us_trigger_grade(ctx, quote, session);  // P1-13: live / sim == rth_ready; paper true (unchanged)
+    const bool rth_ready = us_buy_trigger_ok(ctx, quote, session);
+    const bool grade = us_buy_trigger_grade(ctx, quote, session);  // AUD-P1-05: live/sim allows thin US RTH <=15m stream; paper true
     const bool kill = ctx.kill().latched() || ctx.kill().is_active(s.kill_switch);
     const bool session_open = us_session_open(ctx, session, s);
     const std::string cur(ctx.profile().cur());
@@ -251,8 +251,8 @@ std::vector<EngineEvent> eval_tp_tier(EngineContext& ctx, OrderGateway& gw, cons
     if (tier == nullptr) return events;
     const storage::AppSettings s = ctx.settings();
     const ProximityBands bands = proximity_bands(s);
-    const bool rth_ready = us_rth_trigger_ok(ctx, quote, session);
-    const bool grade = us_trigger_grade(ctx, quote, session);  // P1-13: live / sim == rth_ready; paper true (unchanged)
+    const bool rth_ready = us_exit_trigger_ok(ctx, quote, session);
+    const bool grade = us_exit_trigger_grade(ctx, quote, session);  // AUD-P1-05: TP1/TP2 exits stay live on thin US RTH streams
     const bool kill = ctx.kill().latched() || ctx.kill().is_active(s.kill_switch);
     const bool session_open = us_session_open(ctx, session, s);
     const std::string cur(ctx.profile().cur());

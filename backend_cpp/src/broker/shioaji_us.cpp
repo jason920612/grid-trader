@@ -682,8 +682,8 @@ BrokerOrderResult ShioajiUSBroker::place_order(const BrokerOrderRequest& request
     p["time_in_force"] = std::string(tif_wire(req.tif));
     p["price"] = core::to_string(wire_price);
     p["quantity"] = req.quantity.count();  // whole shares (複委託)
-    p["timeout_ms"] = 8'000;
-    p["max_queue_ms"] = 2'500;
+    p["timeout_ms"] = kPlaceSdkTimeoutMs;
+    p["max_queue_ms"] = kPlaceMaxQueueMs;
     const core::Money notional = core::round_to(core::notional(limit, req.quantity), 2, core::Round::HalfEven);
     auto r = rpc("order.place", std::move(p), kRpcPlaceTimeoutMs);
     if (!r) {

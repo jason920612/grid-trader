@@ -464,33 +464,41 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         CHECK(ok_pf["ok"].get<bool>());
         CHECK(tw_s.ctx->pools().broker_cash_usd == money("86596.00"));
 
-        // 5) CRO-P1-05: US prefunded live resting Submitted BUY blocks when payable > 0 or unverified,
-        //    and SUCCEEDS when total_cash + settlement_verified + payable==0 + recent_buy_fills==0!
+        // 5) CRO-P1-05 + AUD-P1-03: US prefunded live resting Submitted BUY blocks when settlements are unverified
+        //    OR within the 90s post-fill propagation window, and SUCCEEDS with verified T+1 payables > 90s old!
         m4a::Env us_s(BrokerType::ShioajiLive, ny("2026-12-14", 10, 0), false);
         us_s.mock->live_balance_check = true;
         us_s.ctx->set_recovery_complete(true);
         us_s.set_cash(money("20000.00"));
         broker::BrokerAccountBalance us_bal;
         us_bal.currency = "USD";
-        us_bal.settlement_verified = true;
+        us_bal.settlement_verified = false;
         us_bal.buy_settlements_prefunded = true;
         us_bal.total_cash = money("22000.00");
-        us_bal.available_cash = money("17000.00");
+        us_bal.available_cash = money("15000.00");
         us_bal.pending_payable = money("1000.00");
         us_s.mock->balance = us_bal;
         auto uso = mk_ord("ord-us-rest", "b-us", core::OrderStatus::Submitted);
         uso.broker_type = BrokerType::ShioajiLive;
         uso.symbol = "AAPL";
         us_s.ctx->db().save_order(uso);
-        // With pending_payable > 0, resting US BUY MUST block sync (bp earmark spread affects implied_unapplied).
+        // Unverified settlements with resting US BUY MUST block sync.
         CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*us_s.ctx, us_bal, std::nullopt, true, true),
                         engine::EngineError);
-        // With payable == 0 and no unsettled buy fills, resting US BUY is safe (settled_total = total_cash + recv).
-        us_bal.pending_payable = Money{};
+        // Verified settlements with a BUY fill 30s ago (< 90s propagation window) MUST still block sync.
+        us_bal.settlement_verified = true;
+        us_bal.settlement_rows = {broker::BrokerSettlement{"2026-12-15", money("-1001.50"), std::nullopt, "USD"}};
+        us_bal.pending_payable = money("1001.50");
         us_s.mock->balance = us_bal;
+        add_fill(us_s, "ord-us-recent-buy", core::Action::Buy, "NVDA", 10, "100.00", "100.00", "1000.00", "1.50",
+                 "2026-12-14", core::format_iso_utc(us_s.clock.now_utc_ms() - 30'000));
+        CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*us_s.ctx, us_bal, std::nullopt, true, true),
+                        engine::EngineError);
+        // Once > 90s after the T+1 BUY fill (with verified settlements), resting 0-fill US BUY SUCCEEDS cleanly!
+        us_s.clock.advance_ms(95'000);
         const auto us_ok = engine::apply_verified_balance_sync(*us_s.ctx, us_bal, std::nullopt, true, true);
         CHECK(us_ok["ok"].get<bool>());
-        CHECK(us_s.ctx->pools().broker_cash_usd == money("22000.00"));
+        CHECK(us_s.ctx->pools().broker_cash_usd == money("20998.50"));
     }
 }
 

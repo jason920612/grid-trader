@@ -312,7 +312,7 @@ std::string SecretsStore::master_key(bool create) {
 }
 
 std::optional<std::string> SecretsStore::try_session_signing_key() {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (session_key_) return *session_key_;
     try {
         std::string mk = master_key(false);
@@ -329,7 +329,7 @@ std::optional<std::string> SecretsStore::try_session_signing_key() {
 }
 
 std::string SecretsStore::session_signing_key(bool create) {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (session_key_) return *session_key_;
     try {
         std::string mk = master_key(create);
@@ -350,7 +350,7 @@ std::string SecretsStore::session_signing_key(bool create) {
 }
 
 bool SecretsStore::verify_integrity() {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::error_code ec;
     const bool exists = std::filesystem::exists(enc_path_, ec);
     if (ec) {
@@ -413,7 +413,7 @@ SecretMap SecretsStore::load_stored_strict() {
 }
 
 SecretMap SecretsStore::load_all(std::string_view scope_in, const std::optional<std::string>& legacy) {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
     const std::string_view sc = sanitize_scope(scope_in);
     SecretMap stored;
     try {
@@ -447,7 +447,7 @@ SecretMap SecretsStore::load_all(std::string_view scope_in, const std::optional<
 }
 
 void SecretsStore::save_all(const SecretMap& values, std::string_view scope_in) {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
     const std::string_view sc = sanitize_scope(scope_in);
     SecretMap merged = load_stored_strict();  // P1-19: an unreadable store is never overwritten (throws)
     for (const auto f : codec::kSecretFields) {
@@ -458,7 +458,7 @@ void SecretsStore::save_all(const SecretMap& values, std::string_view scope_in) 
 
 bool SecretsStore::save_changed(const SecretMap& candidate, std::string_view scope_in,
                                 const std::optional<std::string>& legacy) {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
     const std::string_view sc = sanitize_scope(scope_in);
     SecretMap merged;
     try {
@@ -505,7 +505,7 @@ bool SecretsStore::save_changed(const SecretMap& candidate, std::string_view sco
 }
 
 bool SecretsStore::has_legacy_unscoped_broker_secrets() {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
     SecretMap stored;
     try {
         stored = load_stored_strict();
@@ -520,7 +520,7 @@ bool SecretsStore::has_legacy_unscoped_broker_secrets() {
 }
 
 void SecretsStore::rewrite_stored(const SecretMap& raw) {
-    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
     (void)load_stored_strict();  // never overwrite an unreadable store
     SecretMap clean;
     for (const auto& [k, v] : raw) {

@@ -158,6 +158,7 @@ TEST_SUITE("wave0.p8.fixes") {
         t0.broker_order_id = "BRK-U0";
         t0.symbol = "NVDA";
         t0.action = Action::Buy;
+        t0.has_action = true;
         t0.status = broker::TradeStatus::Submitted;
         t0.order_qty = sh(5);
         t0.limit_price = px("100");
@@ -383,7 +384,7 @@ TEST_SUITE("wave0.p8.fixes") {
             auto open_sell = make_ord("ord-rev-sell", "NVDA", Action::Sell, 50, "110", e.ctx->now_iso(), OrderStatus::Submitted, storage::TifType::Day);
             e.ctx->db().save_order(open_sell);
 
-            CHECK_THROWS_AS((void)engine::reverse_manual_fill(*e.ctx, buy.id, "test"), engine::EngineError);
+            CHECK_THROWS_AS((void)engine::reverse_manual_fill(*e.ctx, buy.id, "test", engine::review_revision(*e.ctx->db().get_order_by_id(buy.id))), engine::EngineError);
         }
     }
 
@@ -557,6 +558,7 @@ TEST_SUITE("wave0.p8.fixes") {
             tr.broker_order_id = "5424a22b";
             tr.symbol = "0050";
             tr.action = Action::Buy;
+            tr.has_action = true;
             tr.status = broker::TradeStatus::Submitted;
             tr.order_qty = Shares::of(36);
             tr.limit_price = px("85.50");

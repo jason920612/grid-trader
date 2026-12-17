@@ -323,7 +323,7 @@ std::vector<EngineEvent> eval_tp_tier(EngineContext& ctx, OrderGateway& gw, cons
     }
     if (bands.stage_pct.is_positive() && dist.is_positive() && dist <= bands.stage_pct && !kill && rth_ready) {
         const Px stage_px = round_market_price(ctx, target, bot->symbol, core::Round::Ceil, false, std::nullopt);
-        const Shares qty = first_leg_qty(ctx, min_shares(max_shares(tier->planned_shares - tier->filled_shares, Shares{}),
+        const Shares qty = first_leg_qty(ctx, min_shares(remaining_tier_shares(ctx, *bot, *tier),
                                                          free_bot_sell_shares(ctx, *bot)));
         if (!qty.is_positive()) return events;
         bool staged_now = false;

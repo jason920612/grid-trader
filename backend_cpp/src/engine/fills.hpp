@@ -30,6 +30,8 @@ struct FillDelta {
     std::optional<Money> gross;  // exact delta gross (partial fills with a moving cumulative average)
     std::optional<Money> fee;    // exact delta fee (cumulative fee - booked fee)
     bool is_complete{true};
+    std::string fill_id{};
+    bool check_chronology{false};
 };
 
 struct FillResult {

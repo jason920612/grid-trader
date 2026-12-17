@@ -1,4 +1,6 @@
 // GridTrader route C - M4-C2 read-only previews (see previews.hpp).
+#include "engine/us_fee_timeline.hpp"
+#include "engine/tw_schedule.hpp"
 #include "engine/previews.hpp"
 
 #include "core/civil_time.hpp"
@@ -7,6 +9,7 @@
 #include "engine/cash_gate.hpp"
 #include "engine/comp_exec.hpp"
 #include "engine/etf/etf_bot_plan.hpp"
+#include "engine/manual_orders.hpp"
 #include "engine/order_gateway.hpp"
 #include "engine/order_guards.hpp"
 #include "engine/reservations.hpp"
@@ -30,6 +33,7 @@ struct FeeView {
     Json json;
     Money net_settlement;
     Money cash_delta;
+    Money gross, commission, tax, total_fees;
 };
 
 FeeView compute_fees(EngineContext& ctx, core::Action action, Shares qty, Px price, const std::string& symbol, const FeeArgs& args,
@@ -82,6 +86,10 @@ FeeView compute_fees(EngineContext& ctx, core::Action action, Shares qty, Px pri
         j["net_settlement_usd"] = money_json(b.net_settlement.money());
         j["cash_delta_usd"] = money_json(b.cash_delta.money());
         j["warning"] = nullptr;
+        v.gross = b.gross.money();
+        v.commission = b.commission.money();
+        v.tax = b.tax.money();
+        v.total_fees = b.total_fees.money();
         v.net_settlement = b.net_settlement.money();
         v.cash_delta = b.cash_delta.money();
     } else {
@@ -117,6 +125,9 @@ FeeView compute_fees(EngineContext& ctx, core::Action action, Shares qty, Px pri
         j["net_settlement_usd"] = money_json(b.net_settlement.money());
         j["cash_delta_usd"] = money_json(b.cash_delta.money());
         j["warning"] = b.warning ? Json(*b.warning) : Json(nullptr);
+        v.gross = b.gross.money();
+        v.commission = b.commission.money();
+        v.total_fees = b.total_fees.money();
         v.net_settlement = b.net_settlement.money();
         v.cash_delta = b.cash_delta.money();
     }
@@ -262,18 +273,19 @@ feeds::Quote ensure_live_52w_reference(EngineContext& ctx, const std::string& sy
 }
 
 Shares max_buyable_shares(EngineContext& ctx, Px unit, Money free_cash, Ratio buf_pct, Money other_open_buy_gross,
-                          const std::string& symbol, const storage::AppSettings& s) {
+                          const std::string& symbol, const storage::AppSettings& s, const UsBuyBook* us_book) {
     if (!unit.is_positive() || !free_cash.is_positive()) return Shares{};
     const Ratio buf = core::max_of(buf_pct, Ratio{});
     std::int64_t hi = core::div_round_or_throw(free_cash.raw(), core::max_of(unit, Px::from_raw(100)).raw(), core::Round::Floor);
     if (hi <= 0) return Shares{};
     FeeArgs fa;  // LMT / ROD, the month's volume read once
     fa.extra_monthly_volume = other_open_buy_gross;
-    if (ctx.market() == core::Market::US) fa.monthly_base = ctx.monthly_volume();
+    if (ctx.market() == core::Market::US && !us_book) fa.monthly_base = ctx.monthly_volume();
     std::int64_t lo = 0;
     while (lo < hi) {
         const std::int64_t mid = lo + (hi - lo + 1) / 2;
-        const Money res_net = buy_cash_reserve_net(ctx, Shares::of(mid), unit, symbol, fa, s);
+        const Money res_net = us_book && !ctx.profile().tw() ? us_book->incremental(notional_2dp(unit, Shares::of(mid)), s)
+                                                           : buy_cash_reserve_net(ctx, Shares::of(mid), unit, symbol, fa, s);
         if (with_pct_2dp(res_net, buf) <= free_cash) {
             lo = mid;
         } else {
@@ -375,7 +387,7 @@ Json preview_spot_order(EngineContext& ctx, const ManualOrderRequest& req) {
     const bool buy = req.action == core::Action::Buy;
     const market::MarketSessionInfo sess = ctx.session(&s);
     const bool preopen_spot = prof.tw() && sess.is_preopen_auction;
-    const bool will_queue = req.queue_for_open || ctx.must_queue_for_rth(sess, s) || (preopen_spot && req.order_type == OrderKind::Mkt);
+    bool will_queue = req.queue_for_open || ctx.must_queue_for_rth(sess, s) || (preopen_spot && req.order_type == OrderKind::Mkt);
     const bool whole = req.quantity.count() % Shares::kTwLot == 0;
     const bool tw_protective_mkt =
         prof.tw() && !will_queue && req.order_type == OrderKind::Mkt && (!whole || sess.is_closing_auction);
@@ -406,54 +418,75 @@ Json preview_spot_order(EngineContext& ctx, const ManualOrderRequest& req) {
         // P2-12: tick snap (BUY down / SELL up) without clamping the user's limit into the daily band
         unit = round_market_price(ctx, *req.limit_price, sym, buy ? core::Round::Floor : core::Round::Ceil, false, std::nullopt);
     }
-    Money other_open_buy_gross;
-    if (buy) other_open_buy_gross = buy_reservations(ctx, s, {}, true).open_buy_gross;
+    bool band_wait = false;
+    if (prof.tw() && req.order_type == OrderKind::Lmt && !will_queue) {
+        const auto [ld, lu] = tw_price_limits(ctx, sym);
+        will_queue = (ld && ld->is_positive() && unit < *ld) || (lu && lu->is_positive() && unit > *lu);
+        band_wait = will_queue;
+    }
+    const auto sell = plan_spot_sell(ctx, req, sym, will_queue, tif);
+    if (sell.sufficient()) check_tw_immediate_tif(ctx, req, sess);
+    if (sell.deferred.is_positive() && req.order_type == OrderKind::Mkt && sell.immediate.count() % Shares::kTwLot != 0) {
+        unit = best_open_marketable_price(ctx, sym, req.action, sell.immediate, quote.price, 0, quote.price);
+        if (!unit.is_positive()) throw EngineError("無法計算台股零股保護限價，未送出本日委託。");
+    }
+    UsBuyBook us_book;
+    const auto reserved = buy_reservations(ctx, s, {}, true, buy ? &us_book : nullptr);
+    const Money other_open_buy_gross = buy ? reserved.open_buy_gross : Money{};
     FeeArgs fa;
     fa.extra_monthly_volume = other_open_buy_gross;
     fa.order_type = to_core_order_type(req.order_type, tif);
     fa.tif = to_core_tif(tif);
-    const FeeView fees = compute_fees(ctx, req.action, req.quantity, unit, sym, fa, s);
+    FeeView fees = compute_fees(ctx, req.action, req.quantity, unit, sym, fa, s);
+    if (sell.immediate.is_positive() && sell.deferred.is_positive()) {
+        // Distinct orders on different days incur separate minimum commissions.
+        const auto a = compute_fees(ctx, req.action, sell.immediate, unit, sym, fa, s);
+        const auto b = compute_fees(ctx, req.action, sell.deferred, unit, sym, fa, s);
+        fees.net_settlement = a.net_settlement + b.net_settlement;
+        fees.cash_delta = a.cash_delta + b.cash_delta;
+        fees.json["gross_order_value_usd"] = money_json(a.gross + b.gross);
+        fees.json["commission_usd"] = money_json(a.commission + b.commission);
+        fees.json["tax_usd"] = money_json(a.tax + b.tax);
+        fees.json["total_fees_usd"] = money_json(a.total_fees + b.total_fees);
+        fees.json["net_settlement_usd"] = money_json(fees.net_settlement);
+        fees.json["cash_delta_usd"] = money_json(fees.cash_delta);
+        fees.json["tw_legs"] = a.json.at("tw_legs");
+        for (const auto& leg : b.json.at("tw_legs")) fees.json["tw_legs"].push_back(leg);
+        fees.json["tw_lot_strategy"] = nullptr;
+        fees.json["tw_lot_summary_zh"] = "本日 " + fmt_qty(sell.immediate) + " 股，次一交易日 " + fmt_qty(sell.deferred) + " 股";
+    }
     const storage::AccountPools pools = ctx.pools();
-    const Money all_res = buy_reservations(ctx, s, {}, true).all;
+    const Money all_res = reserved.all;
     const Money free_cash = r2(max_money(pools.broker_cash_usd - all_res, Money{}));
     const auto pos = ctx.db().get_manual_position(sym);
-    const Shares held = pos ? pos->shares : Shares{};
-    const Shares reserved_sell = reserved_manual_sell_shares(ctx, sym);
-    const Shares t0 = prof.tw() ? t0_locked(ctx, T0Owner{std::nullopt, true, std::nullopt, sym}) : Shares{};
-    Shares free_sell = max_shares(held - reserved_sell - t0, Shares{});
-    if (prof.tw()) free_sell = t1_cap(ctx, free_sell, sym);
     const Px held_avg = pos ? pos->avg_cost : Px{};
 
     std::optional<CashGateResult> gate;
     Money eff_free;
     bool sufficient_funds = true;
     Shares max_buyable;
+    Money gate_req;
     if (buy) {
         CashGateOptions go;
         go.symbol = sym;
         go.notify_on_block = false;
         go.read_only = true;
         go.reserve_active_bots = true;
-        const Money gate_req = buy_cash_reserve_net(ctx, req.quantity, unit, sym, fa, s);
+        go.precomputed_reservations = reserved;
+        gate_req = prof.tw() ? buy_cash_reserve_net(ctx, req.quantity, unit, sym, fa, s)
+                             : us_book.incremental(fees.gross, s);
         gate = evaluate_buy_cash_gate(ctx, gate_req, go);
         eff_free = gate->effective_free;
         sufficient_funds = gate->allowed;
         const bool unverifiable = gate->block_code == BlockCode::BalanceUnavailable || gate->block_code == BlockCode::CashMismatch;
         if (!unverifiable && unit.is_positive()) {
-            max_buyable = max_buyable_shares(ctx, unit, eff_free, gate->buffer_pct, other_open_buy_gross, sym, s);
+            max_buyable = max_buyable_shares(ctx, unit, eff_free, gate->buffer_pct, other_open_buy_gross, sym, s, &us_book);
         }
     } else {
         eff_free = free_cash;
         max_buyable = max_buyable_shares(ctx, unit, free_cash, Ratio{}, Money{}, sym, s);
     }
-    const Money remaining_cash = r2(eff_free + fees.cash_delta);
-    const bool sufficient_now = buy || free_sell >= req.quantity;
-    // red-team P1-16: TW shares bought today are not "insufficient" - the part above what is sellable now waits for
-    // the next trading day's 08:30 exit
-    Shares t1_deferred;
-    if (!buy && prof.tw() && req.quantity > free_sell) t1_deferred = max_shares(min_shares(req.quantity - free_sell, t0), Shares{});
-    const bool sufficient_shares = buy || free_sell + t1_deferred >= req.quantity;
-
+    const Money remaining_cash = r2(eff_free + (buy ? -gate->required_net : fees.cash_delta));
     Json j = Json::object();
     j["symbol"] = sym;
     j["quote"] = quote_json(quote);
@@ -469,18 +502,32 @@ Json preview_spot_order(EngineContext& ctx, const ManualOrderRequest& req) {
     j["anti_default_block_reason"] = gate ? gate->reason : std::string();
     j["total_broker_cash_usd"] = money_json(pools.broker_cash_usd);
     j["remaining_cash_after_usd"] = money_json(remaining_cash);
-    j["held_shares"] = free_sell.count();
-    j["total_held_shares"] = held.count();
-    j["reserved_sell_shares"] = reserved_sell.count();
-    j["t0_locked_shares"] = t0.count();
+    j["buy_cash_reserve_usd"] = buy ? money_json(gate_req) : Json(nullptr);
+    j["held_shares"] = sell.free.count();
+    j["total_held_shares"] = sell.held.count();
+    j["reserved_sell_shares"] = sell.reserved.count();
+    j["t0_locked_shares"] = sell.locked.count();
     j["held_avg_cost"] = px_json(held_avg);
     j["sufficient_funds"] = sufficient_funds;
-    j["sufficient_shares"] = sufficient_shares;
-    j["sufficient_shares_now"] = sufficient_now;
-    j["t1_deferred_quantity"] = t1_deferred.count();
-    j["estimated_realized_pnl_usd"] = (!buy && req.quantity.is_positive() && held_avg.is_positive())
-                                          ? money_json(r2(fees.net_settlement - core::notional(held_avg, req.quantity)))
-                                          : Json(nullptr);
+    j["sufficient_shares"] = sell.sufficient();
+    j["sufficient_shares_now"] = buy || sell.free >= req.quantity;
+    j["t1_deferred_quantity"] = sell.deferred.count();
+    if (!sell.sufficient()) j["insufficient_shares_reason"] = sell.reason;
+    if (!buy) j["immediate_quantity"] = sell.immediate.count();
+    if (band_wait && buy) j["wait_code"] = "band_wait";
+    if (sell.deferred.is_positive() || (prof.tw() && will_queue && (buy || sell.sufficient()))) {
+        const auto target = sell.deferred.is_positive() ? sell.target_date : market::target_trading_date_for_session(sess, ctx.market());
+        j["target_et_date"] = target;
+        j["scheduled_open_tw"] = tw_scheduled_open_for_date(core::to_taipei(ctx.now_ms()).local.date, target,
+            tw_comp_open_time(req.order_type, tif), sell.deferred.is_positive() ? TwOpenDate::Iso : TwOpenDate::Relative);
+    }
+    j["estimated_realized_pnl_usd"] = nullptr;
+    if (!buy && req.quantity.is_positive() && pos && (held_avg.is_positive() || pos->total_cost_basis.is_positive())) {
+        const auto sold_cost = pos->total_cost_basis.is_positive() && pos->shares.is_positive()
+            ? mul_frac_2dp(pos->total_cost_basis, req.quantity.count(), pos->shares.count())
+            : notional_2dp(held_avg, req.quantity);
+        j["estimated_realized_pnl_usd"] = money_json(r2(fees.cash_delta - sold_cost));
+    }
     j["max_buyable_shares"] = max_buyable.count();
     return j;
 }

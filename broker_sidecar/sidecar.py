@@ -52,6 +52,7 @@ CONTRACT_NOT_FOUND = -32020
 ORDER_NOT_FOUND = -32021
 ACCOUNT_NOT_FOUND = -32022
 QUEUE_EXPIRED = -32025
+KILL_SWITCH = -32026
 FAULT_INJECTED = -32040
 
 EVENTS = ("evt.tick", "evt.bidask", "evt.order", "evt.trades", "evt.session", "evt.halt", "evt.log")
@@ -66,7 +67,6 @@ UNITS = ("Common", "Share")
 # Protocol 1.1 (M3): US 複委託 (sub-brokerage, account type H).  `account` selects the SDK account object every
 # account-scoped call runs against ("stock" = api.stock_account, the default; "us" = the H account); `region`
 # selects the contract namespace ("TW" default, "US" = contracts.get(code, region="US")).
-ACCOUNT_KINDS = ("stock", "us")
 REGIONS = ("TW", "US")
 US_TIME_IN_FORCE = ("DAY", "ATC")  # 複委託 day order / closing-auction (business rules: C++ ShioajiUSBroker)
 MAX_US_SHARES_PER_ORDER = 1000000  # whole shares only (no lots, no fractional shares)
@@ -200,7 +200,7 @@ def _float_to_wire(x):
 
 def _is_sequence_like(obj):
     """Generic iterable *sequence* (e.g. Shioaji's DealsView): __iter__ + __len__, not a string/bytes/mapping."""
-    if isinstance(obj, (str, bytes, bytearray, dict)):
+    if isinstance(obj, (str, bytes, bytearray, dict, set, frozenset)) or callable(getattr(obj, "keys", None)):
         return False
     return callable(getattr(obj, "__iter__", None)) and callable(getattr(obj, "__len__", None))
 
@@ -241,7 +241,8 @@ def _public_attrs(obj):
             continue
         try:
             value = getattr(obj, name)
-        except Exception:
+        except Exception as exc:
+            _raise_if_session_invalid(exc)
             continue
         if callable(value):
             continue
@@ -300,18 +301,18 @@ def to_wire(obj, _depth=0, naive_suffix=SDK_NAIVE_TZ_SUFFIX):
         if callable(fn):
             try:
                 return sub(fn())
-            except Exception:
-                pass
+            except Exception as exc:
+                _raise_if_session_invalid(exc)
     if callable(keys):
         try:
             return dict((str(k), sub(obj[k])) for k in keys())
-        except Exception:
-            pass
+        except Exception as exc:
+            _raise_if_session_invalid(exc)
     if _is_sequence_like(obj):
         try:
             return [sub(v) for v in obj]
-        except Exception:
-            pass
+        except Exception as exc:
+            _raise_if_session_invalid(exc)
     try:
         attrs = vars(obj)
     except TypeError:
@@ -439,7 +440,10 @@ def validate_order_params(params):
 
 
 def p_account(params):
-    return p_str(params, "account", required=False, choices=ACCOUNT_KINDS, default="stock")
+    kind = canonical_account_type(p_str(params, "account", required=False, default="stock"))
+    if kind not in ("S", "H"):
+        raise RpcError(INVALID_PARAMS, "unknown account type")
+    return "us" if kind == "H" else "stock"
 
 
 def p_region(params):
@@ -472,22 +476,47 @@ def validate_us_order_params(params):
     return order
 
 
+def canonical_account_type(raw):
+    value = getattr(raw, "value", raw)
+    s = str(value or "").strip().upper()
+    if s.startswith("ACCOUNTTYPE."):
+        s = s[len("ACCOUNTTYPE."):]
+    if s in ("H", "INTL", "SUBBROKERAGE", "US"):
+        return "H"
+    if s in ("S", "STOCK", "TW"):
+        return "S"
+    return s
+
+
+def _canonical_acct_type(acct):
+    raw = acct.get("account_type") if isinstance(acct, dict) else getattr(acct, "account_type", None)
+    return canonical_account_type(raw)
+
+
+def _find_account(preferred, accounts, kind):
+    if _canonical_acct_type(preferred) == kind:
+        return preferred
+    matches = [a for a in (accounts or []) if _canonical_acct_type(a) == kind]
+    return next((a for a in matches if _field_of(a, "signed") is True), matches[0] if matches else None)
+
+
 def find_us_account(api, accounts):
-    """The H (複委託) account: api.us_account, else the first account whose class name contains INTL or whose
-    account_type is H (backend/brokers/shioaji_us.py L172-180)."""
-    acc = getattr(api, "us_account", None)
-    if acc is not None:
-        return acc
-    for a in (accounts or []):
-        at = getattr(a, "account_type", None)
-        raw = str(getattr(at, "value", at) or "").upper()
-        if "INTL" in type(a).__name__.upper() or raw == "H" or str(at).upper().endswith(".H"):
-            return a
-    return None
+    return _find_account(getattr(api, "us_account", None), accounts, "H")
+
+
+def _account_wire(obj, expected_type=None):
+    row = to_wire(obj)
+    if isinstance(row, dict) and row.get("account_type") is not None:
+        kind = canonical_account_type(row["account_type"])
+        if expected_type and kind and kind != expected_type:
+            raise RpcError(ACCOUNT_NOT_FOUND, "broker returned another account type")
+        row["account_type"] = kind
+    return row
 
 
 MAX_EXC_MRO = 16
 MUTATION_METHODS = ("order.place", "order.cancel", "stock.reserve")
+KILL_GATED_METHODS = ("order.place", "stock.reserve")
 # Mutation errors default to `outcome_unknown: true` (red-team P1-2): the request may have reached the exchange.
 # `false` ONLY for exception classes that prove the request was never sent - the same "definitely not sent" set
 # backend/brokers/shioaji_common.classify_place_order_exception uses (maintenance, CA, rate limit, auth, local
@@ -499,12 +528,12 @@ SDK_MODULE_PREFIX = "shioaji"
 OUTCOME_UNKNOWN_EXC_NAMES = ("OrderOutcomeUnknownError",)
 NOT_SENT_EXC_NAMES = (
     "SystemMaintenance", "CaError", "CaExpiredError", "AccountNotSignError", "AccountNotProvideError",
-    "RateLimitError", "TooManyRequestsError", "MarketDataQueryUsageLimitError", "AuthError", "TokenError",
+    "RateLimitError", "TooManyRequestsError", "MarketDataQueryUsageLimitError",
     "ShioajiValueError", "ShioajiTypeError", "BadRequestError", "ValidationError",
 )
 # Sidecar-side RPC errors of a mutation raised BEFORE any SDK call: provably not sent.
 NOT_SENT_RPC_CODES = (INVALID_PARAMS, SESSION_NOT_FOUND, CONTRACT_NOT_FOUND, ORDER_NOT_FOUND, ACCOUNT_NOT_FOUND,
-                      SDK_UNAVAILABLE, SHUTTING_DOWN, QUEUE_EXPIRED)
+                      SDK_UNAVAILABLE, SHUTTING_DOWN, QUEUE_EXPIRED, KILL_SWITCH)
 
 
 def exc_mro_names(exc):
@@ -529,12 +558,16 @@ def exc_proves_not_sent(exc, status):
 
 
 def exc_status_code(exc):
-    """A structured integer HTTP status (`status_code` / `http_status`) or None - message text is never parsed."""
-    for attr in ("status_code", "http_status"):
+    """Structured HTTP status only. Message text cannot prove a mutation was unsent."""
+    for attr in ("status_code", "http_status", "response"):
         try:
             val = getattr(exc, attr, None)
+            if attr == "response":
+                val = getattr(val, "status_code", None)
         except Exception:
             val = None
+        if val in ("401", "403"):
+            return int(val)
         if isinstance(val, int) and not isinstance(val, bool):
             return val
     return None
@@ -707,26 +740,47 @@ def sdk_error(exc, mutation=False):
     connection = isinstance(exc, ConnectionError)
     data = {"exc_type": type(exc).__name__, "exc_module": type(exc).__module__, "exc_mro": names}
     status = exc_status_code(exc)
-    if status is not None:
+    raw_msg = str(exc) or type(exc).__name__
+    # Session recovery is independent of dispatch evidence. Never use text to prove a mutation unsent.
+    compact = "".join(raw_msg.lower().split()).replace("_", "")
+    codes = (compact.partition(prefix)[2].lstrip(":=") for prefix in ("statuscode", "http", "httpstatus", "httperror"))
+    http_401 = (compact == "401" or compact.startswith(("401unauthorized", "401:unauthorized", "401clienterror")) or
+                any(code.startswith("401") and not code[3:4].isdigit() for code in codes))
+    dead = (status in (401, 403) or http_401 or "tokenisexpired" in compact or
+            any(token in compact for token in ("sessionnotestablished", "notconnected")) or
+            any(name in ("AuthError", "TokenError") or name.startswith(("SessionNotEstablished", "NotConnected"))
+                for name in names))
+    if dead:
+        data["status_code"] = 403 if status == 403 else 401
+        data["session_invalid"] = True
+    elif status is not None:
         data["status_code"] = status
     if mutation:
-        forced_unknown = any(n in OUTCOME_UNKNOWN_EXC_NAMES for n in names)
+        forced_unknown = dead or any(n in OUTCOME_UNKNOWN_EXC_NAMES for n in names)
         not_sent = exc_proves_not_sent(exc, status)
         data["retryable"] = False
         data["outcome_unknown"] = bool(forced_unknown or not not_sent)
     else:
-        data["retryable"] = bool(timeout or connection)
+        data["retryable"] = bool(timeout or connection) and not data.get("session_invalid", False)
         data["outcome_unknown"] = False
-    raw_msg = str(exc) or type(exc).__name__
     return RpcError(SDK_TIMEOUT if timeout else SDK_ERROR, sanitize_sdk_error(raw_msg), data)
 
 
-def mutation_error_data(code, data):
+def _raise_if_session_invalid(exc, mutation=False):
+    """A fallback for missing SDK data must never conceal a dead session."""
+    err = exc if isinstance(exc, RpcError) else sdk_error(exc, mutation)
+    if isinstance(err.data, dict) and err.data.get("session_invalid"):
+        raise err
+
+
+def mutation_error_data(code, data, method=None):
     """Error `data` of a mutation method: always `retryable:false` and an explicit `outcome_unknown` - false only
     for sidecar-side errors raised before any SDK call (NOT_SENT_RPC_CODES); sdk_error() values are kept."""
     out = dict(data) if isinstance(data, dict) else {}
     out.setdefault("retryable", False)
     out.setdefault("outcome_unknown", code not in NOT_SENT_RPC_CODES)
+    if method == "order.cancel" and out["outcome_unknown"] is False:
+        out.setdefault("cancel_dispatched", False)
     return out
 
 
@@ -777,8 +831,32 @@ class Sidecar:
         self.lane_state = {}
         self.lane_state_lock = threading.Lock()
         self._lane_seq = 0
+        self.kill_lock = threading.Lock()
+        self.kill_gates = {}  # account ("stock"|"us"|"all") -> (seq, active)
         self.broker = broker_factory(self)
         self.methods = dict(self.broker.methods())
+
+    def set_kill_gate(self, account, active, seq=0):
+        acct = account if account in ("stock", "us", "all") else "stock"
+        with self.kill_lock:
+            prev_seq, prev_active = self.kill_gates.get(acct, (0, False))
+            if (seq == 0 and prev_seq == 0) or seq > prev_seq:
+                new_seq = seq if seq > 0 else prev_seq + 1
+                self.kill_gates[acct] = (new_seq, bool(active))
+                return new_seq, bool(active)
+            return prev_seq, bool(prev_active)
+
+    def is_kill_active(self, account="stock"):
+        acct = "us" if canonical_account_type(account) == "H" else "stock"
+        with self.kill_lock:
+            if self.kill_gates.get("all", (0, False))[1]:
+                return True
+            return self.kill_gates.get(acct, (0, False))[1]
+
+    @staticmethod
+    def kill_error_data():
+        return {"outcome_unknown": False, "retryable": False, "exc_type": "KillSwitchError",
+                "exc_mro": ["KillSwitchError"]}
 
     # ---- logging / events -------------------------------------------------------------------------------
     def log(self, level, message):
@@ -964,8 +1042,17 @@ class Sidecar:
             return None
         self.token = None  # one-time: no later connection can ever authenticate
         self.authenticated = True
+        hello_bytes = encode_line({"jsonrpc": "2.0", "id": rid, "result": to_wire(self._hello_result(params))})
+        # Close the single-client listener before acknowledging sys.hello so a peer cannot race
+        # a second TCP connect against the brief gap before the accept loop tears down.
+        if self.listener is not None:
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+            self.listener = None
         conn.settimeout(None)
-        conn.sendall(encode_line({"jsonrpc": "2.0", "id": rid, "result": to_wire(self._hello_result(params))}))
+        conn.sendall(hello_bytes)
         return rest
 
     def _writer(self):
@@ -1001,9 +1088,14 @@ class Sidecar:
             raw = q.get()
             rid, method, fn, params, enqueued_mono = raw[2] if name == "order" else raw
             queued_ms = int(max(0.0, (time.monotonic() - enqueued_mono) * 1000.0))
+            if method in KILL_GATED_METHODS and isinstance(params, dict):
+                if self.is_kill_active(params.get("account") or "stock"):
+                    self._reply_error(rid, KILL_SWITCH, "全域急停（Kill Switch）已啟動，已於送出前攔截",
+                                      self.kill_error_data())
+                    continue
             if (method in MUTATION_METHODS or method == "order.sync") and isinstance(params, dict):
                 is_mut = method in MUTATION_METHODS
-                qdata = lambda extra: mutation_error_data(QUEUE_EXPIRED, extra) if is_mut else dict(
+                qdata = lambda extra: mutation_error_data(QUEUE_EXPIRED, extra, method) if is_mut else dict(
                     extra, retryable=True, outcome_unknown=False)
                 max_q = params.get("max_queue_ms")
                 if isinstance(max_q, int) and not isinstance(max_q, bool) and max_q > 0 and queued_ms > max_q:
@@ -1030,9 +1122,13 @@ class Sidecar:
                 if result is not NO_REPLY:
                     self._reply(rid, result, method)
             except RpcError as exc:
-                data = mutation_error_data(exc.code, exc.data) if method in MUTATION_METHODS else exc.data
+                data = mutation_error_data(exc.code, exc.data, method) if method in MUTATION_METHODS else exc.data
                 self._reply_error(rid, exc.code, exc.message, data)
             except Exception as exc:  # sidecar bug: never let a lane die
+                err = sdk_error(exc, mutation=method in MUTATION_METHODS)
+                if err.data.get("session_invalid"):
+                    self._reply_error(rid, err.code, err.message, err.data)
+                    continue
                 data = {"exc_type": type(exc).__name__, "exc_module": type(exc).__module__}
                 if method in MUTATION_METHODS:
                     # e.g. the SDK accepted the order but converting the Trade failed: the order may exist.
@@ -1060,7 +1156,7 @@ class Sidecar:
             "python": sys.version.split()[0],
             "transport": self.transport,
             "sdk": self.broker.sdk_info(),
-            "methods": sorted(list(self.methods.keys()) + ["sys.hello", "sys.ping", "sys.shutdown"]),
+            "methods": sorted(list(self.methods.keys()) + ["sys.hello", "sys.ping", "sys.shutdown", "sys.kill_gate"]),
             "events": list(EVENTS),
             "max_line_bytes": MAX_LINE_BYTES,
             "server_time_ns": time.time_ns(),
@@ -1092,7 +1188,7 @@ class Sidecar:
         method = msg["method"]
 
         def mdata(code):  # a mutation refused here never reached the SDK: outcome_unknown false
-            return mutation_error_data(code, None) if method in MUTATION_METHODS else None
+            return mutation_error_data(code, None, method) if method in MUTATION_METHODS else None
 
         if not isinstance(params, dict):
             self._reply_error(rid, INVALID_PARAMS, "params must be a JSON object", mdata(INVALID_PARAMS))
@@ -1111,6 +1207,20 @@ class Sidecar:
                 "stats": dict(self.stats, queue_depth=self.outq.qsize(), sessions=self.broker.session_count()),
                 "lanes": self._lane_telemetry(),
             })
+        elif method == "sys.kill_gate":
+            acct = params.get("account") if isinstance(params.get("account"), str) else "stock"
+            if acct not in ("stock", "us", "all"):
+                self._reply_error(rid, INVALID_PARAMS, "param 'account' must be stock, us, or all")
+                return
+            active = params.get("active")
+            if not isinstance(active, bool):
+                self._reply_error(rid, INVALID_PARAMS, "param 'active' must be a boolean")
+                return
+            seq = params.get("seq", 0)
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+                seq = 0
+            applied_seq, applied_active = self.set_kill_gate(acct, active, seq)
+            self._reply(rid, {"ok": True, "account": acct, "active": applied_active, "seq": applied_seq})
         elif method == "sys.shutdown":
             self._reply(rid, {"ok": True, "reason": "sys.shutdown"})
             self.request_shutdown("sys.shutdown", 0)
@@ -1118,6 +1228,10 @@ class Sidecar:
             entry = self.methods.get(method)
             if entry is None:
                 self._reply_error(rid, METHOD_NOT_FOUND, "unknown method '%s'" % method)
+                return
+            if method in KILL_GATED_METHODS and self.is_kill_active(params.get("account") or "stock"):
+                self._reply_error(rid, KILL_SWITCH, "全域急停（Kill Switch）已啟動，已於送出前攔截",
+                                  self.kill_error_data())
                 return
             lane, fn = entry
             item = (rid, method, fn, params, time.monotonic())
@@ -1179,11 +1293,12 @@ class Sidecar:
                     return 4
                 continue
             self.sock = conn
-        try:
-            self.listener.close()  # single client for the lifetime of the process
-        except OSError:
-            pass
-        self.listener = None
+        if self.listener is not None:
+            try:
+                self.listener.close()  # single client for the lifetime of the process
+            except OSError:
+                pass
+            self.listener = None
         threading.Thread(target=self._writer, name="sidecar-writer", daemon=True).start()
         self.log("info", "client authenticated over %s" % self.transport)
 
@@ -1241,7 +1356,8 @@ def accepts_kwarg(cls, name):
     for attr in ("model_fields", "__fields__"):
         try:
             fields = getattr(cls, attr, None)
-        except Exception:
+        except Exception as exc:
+            _raise_if_session_invalid(exc)
             fields = None
         if isinstance(fields, dict):
             return name in fields
@@ -1282,35 +1398,116 @@ def sdk_unit(sj, name):
 # (ShioajiTWBroker / ShioajiUSBroker parse_trade, inspect_cancel_response, the account filter) - never a full
 # to_wire(trade) dump with the whole Contract, so hundreds of trades stay far below max_line_bytes.
 TRADE_WIRE_FIELDS = {
+    "trade": ("avg_price",),
     "contract": ("code", "exchange", "security_type", "currency"),
-    "order": ("id", "seqno", "ordno", "action", "price", "quantity", "price_type", "order_type", "time_in_force",
-              "order_lot", "order_cond", "custom_field"),
+    "order": ("id", "seqno", "ordno", "action", "price", "quantity", "avg_price", "price_type", "order_type", "time_in_force", "tif",
+              "order_lot", "order_cond", "custom_field", "currency", "trade_date", "session", "all_or_none"),
     "account": ("account_id", "account_type", "broker_id"),
     "status": ("id", "status", "status_code", "msg", "order_quantity", "deal_quantity", "cancel_quantity",
-               "avg_price", "modified_price", "order_datetime"),
-    "deal": ("seq", "price", "quantity", "ts"),
+               "quantity", "price",
+               "avg_price", "modified_price", "order_datetime", "order_ts", "canonical_trade_date",
+               "raw_status", "malformed_deals", "deal_conflict", "deal_data_anomaly", "price_conflict", "identity_conflict",
+               "unverified_cancel", "cancel_evidence_conflict"),
+    "deal": ("seq", "seqno", "price", "quantity", "ts"),
 }
 _ABSENT = object()
 
 
-def _field_of(obj, name):
+def _field_of(obj, name, strict=False):
     if obj is None:
         return _ABSENT
     if isinstance(obj, dict):
         return obj.get(name, _ABSENT)
     try:
         return getattr(obj, name, _ABSENT)
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise
+        _raise_if_session_invalid(exc)
         return _ABSENT
 
 
 def _pick_fields(obj, kind):
     out = {}
+    if kind in ("order", "status", "deal"):
+        marker = _field_of(obj, "invalid_numeric_fields", strict=True)
+        if marker is not _ABSENT and marker is not None and marker is not False:
+            out["invalid_numeric_fields"] = True
     for name in TRADE_WIRE_FIELDS[kind]:
-        value = _field_of(obj, name)
+        value = _field_of(obj, name, strict=True)
         if value is not _ABSENT:
             out[name] = to_wire(value)
+            # Preserve raw conversion failures separately from genuinely absent/optional values.
+            if value is not None and out[name] is None and name in (
+                    "quantity", "price", "order_quantity", "deal_quantity", "cancel_quantity", "avg_price"):
+                out["invalid_numeric_fields"] = True
     return out
+
+
+def _slim_deals(deals, status):
+    try:
+        if _is_sequence_like(deals):
+            items = [_pick_fields(item, "deal") for item in list(deals)]
+            if any(item.get("invalid_numeric_fields") for item in items):
+                status["invalid_numeric_fields"] = True
+            return items
+    except Exception as exc:
+        _raise_if_session_invalid(exc)
+    status["malformed_deals"] = True
+    return None
+
+
+def _account_key(acct):
+    kind = _canonical_acct_type(acct)
+    ids = [_field_of(acct, key) for key in ("broker_id", "account_id")]
+    if kind not in ("H", "S") or any(not isinstance(v, str) or not v.strip() for v in ids):
+        return None
+    return kind, ids[0].strip(), ids[1].strip()
+
+
+def _tw_lot_multiplier(raw):
+    lot = str(getattr(raw, "value", raw) or "").strip().upper()
+    if lot.startswith(("STOCKORDERLOT.", "ORDERLOT.")):
+        lot = lot.split(".", 1)[1]
+    if lot in ("INTRADAYODD", "ODD"):
+        return 1
+    if lot in ("COMMON", "FIXING", "BLOCKTRADE"):
+        return 1000
+    return None
+
+
+def _order_terms(order, is_us):
+    """Normalize the SDK's optional aliases without letting one field hide a contradiction."""
+    kind = tif = None
+    for key in ("price_type", "time_in_force", "tif", "order_type"):
+        raw = order.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, str):
+            return None
+        token = raw.strip().upper()
+        if not token:
+            continue
+        if token.startswith(("STOCKPRICETYPE.", "PRICETYPE.", "ORDERTYPE.", "TIMEINFORCE.", "TIF.")):
+            token = token.split(".", 1)[1]
+        if token in PRICE_TYPES:
+            if key in ("time_in_force", "tif") or (kind and kind != token):
+                return None
+            kind = token
+        else:
+            # Legacy order_type also carries ROD/IOC/FOK/DAY/ATC on some SDK versions.
+            if key == "price_type" or token not in TIME_IN_FORCE + US_TIME_IN_FORCE:
+                return None
+            if token in ("DAY", "ROD"):
+                token = "DAY" if is_us else "ROD"
+            if tif and tif != token:
+                return None
+            tif = token
+    if tif == "ATC":
+        if not is_us or kind == "MKT":
+            return None
+        kind = "LMT"
+    return kind, tif
 
 
 def trade_to_slim_wire(trade):
@@ -1318,24 +1515,35 @@ def trade_to_slim_wire(trade):
     def present(v):
         return v is not _ABSENT and v is not None
 
-    out = {}
+    # Keep each reported average as a decimal wire value. Never replace it with a rounded order price.
+    out = _pick_fields(trade, "trade")
     contract, order, status = (_field_of(trade, k) for k in ("contract", "order", "status"))
     if present(contract):
         out["contract"] = _pick_fields(contract, "contract")
     if present(order):
         o = _pick_fields(order, "order")
         account = _field_of(order, "account")
-        if present(account):
-            o["account"] = _pick_fields(account, "account")
+        # Never supply missing ownership from the session. list_trades can span accounts.
+        a_wire = {}
+        for key in TRADE_WIRE_FIELDS["account"]:
+            value = _field_of(account, key)
+            if key == "account_type" and present(value):
+                value = canonical_account_type(value)
+            a_wire[key] = value.strip() if isinstance(value, str) and value.strip() else None
+        o["account"] = a_wire
         out["order"] = o
     if present(status):
         s = _pick_fields(status, "status")
-        deals = _field_of(status, "deals")
+        if out.get("order", {}).get("invalid_numeric_fields"):
+            s["invalid_numeric_fields"] = True
+        try:
+            deals = _field_of(status, "deals", strict=True)
+        except Exception as exc:
+            _raise_if_session_invalid(exc)
+            deals = _ABSENT
+            s["malformed_deals"] = True
         if present(deals):
-            try:
-                s["deals"] = [_pick_fields(d, "deal") for d in list(deals)]
-            except TypeError:
-                pass
+            s["deals"] = _slim_deals(deals, s)
         out["status"] = s
     return out
 
@@ -1347,7 +1555,7 @@ class _Session:
         self.api = api
         self.simulation = simulation
         self.accounts = accounts
-        self.us_account = us_account
+        self.us_account = us_account if us_account is not None else find_us_account(api, accounts)
         self.login_id = login_id  # per-sidecar login generation (session.open force / expect_login_id, P1-3)
         self.subscriptions = set()
         self.lock = threading.Lock()
@@ -1382,7 +1590,7 @@ class _Session:
 
     @property
     def stock_account(self):
-        return getattr(self.api, "stock_account", None)
+        return _find_account(getattr(self.api, "stock_account", None), self.accounts, "S")
 
 
 class ShioajiBroker:
@@ -1417,6 +1625,8 @@ class ShioajiBroker:
             "account.balance": ("query", self.account_balance),
             "account.settlements": ("query", self.account_settlements),
             "stock.reserve": ("order", self.stock_reserve),
+            "stock.reserve_summary": ("query", self.stock_reserve_summary),
+            "stock.reserve_detail": ("query", self.stock_reserve_detail),
         }
 
     def sdk_info(self):
@@ -1449,6 +1659,7 @@ class ShioajiBroker:
 
     def _session(self, params):
         sid = p_str(params, "session_id", max_len=64)
+        req_lid = p_int(params, "login_id", required=False, minimum=1, maximum=2 ** 62) if isinstance(params, dict) else None
         with self.lock:
             sess = self.sessions.get(sid)
             relogging = sid in self._relogging
@@ -1458,12 +1669,15 @@ class ShioajiBroker:
                 # NOT SESSION_NOT_FOUND (-32011), so it is not spuriously torn down during login/fetch_contracts.
                 raise RpcError(QUEUE_EXPIRED, "session '%s' re-login in progress" % sid[:12],
                                {"outcome_unknown": False})
-            raise RpcError(SESSION_NOT_FOUND, "no open session '%s'" % sid)
+            raise RpcError(SESSION_NOT_FOUND, "no open session '%s'" % sid, {"outcome_unknown": False})
+        if req_lid is not None and sess.login_id > 0 and sess.login_id != req_lid:
+            raise RpcError(SESSION_NOT_FOUND, "session '%s' login_id mismatch (%d != %d)" % (sid[:12], req_lid, sess.login_id),
+                           {"outcome_unknown": False, "retryable": False})
         return sess
 
     def _account(self, sess, kind="stock"):
         if kind == "us":
-            acc = sess.us_account
+            acc = _find_account(sess.us_account, sess.accounts, "H")
             if acc is None:
                 raise RpcError(ACCOUNT_NOT_FOUND, "session has no US (H) sub-brokerage account")
             return acc
@@ -1474,54 +1688,369 @@ class ShioajiBroker:
 
     def _contract(self, sess, code, region="TW"):
         if region == "US":  # protocol 1.1: US 複委託 contracts live in the v2 namespace only
-            v2 = getattr(sess.api, "contracts", None)
-            getter = getattr(v2, "get", None) if v2 is not None else None
+            v2 = self._call(getattr, sess.api, "contracts", None)
+            getter = self._call(getattr, v2, "get", None)
             if not callable(getter):
                 raise RpcError(SDK_UNAVAILABLE, "SDK has no v2 contracts.get (US contracts need Shioaji >= 1.8)")
             try:
                 c = getter(code, region="US")
-            except Exception:
+            except Exception as exc:
+                _raise_if_session_invalid(exc)
                 c = None
             if c is None:
                 raise RpcError(CONTRACT_NOT_FOUND, "US contract '%s' not found (region=US)" % code)
             return c
         api = sess.api
-        v1 = getattr(api, "Contracts", None)
-        stocks = getattr(v1, "Stocks", None) if v1 is not None else None
+        v1 = self._call(getattr, api, "Contracts", None)
+        stocks = self._call(getattr, v1, "Stocks", None)
         if stocks is not None:
             try:
                 c = stocks[code]
                 if c is not None:
                     return c
-            except Exception:
-                pass
-        v2 = getattr(api, "contracts", None)
-        getter = getattr(v2, "get", None) if v2 is not None else None
+            except Exception as exc:
+                _raise_if_session_invalid(exc)
+        v2 = self._call(getattr, api, "contracts", None)
+        getter = self._call(getattr, v2, "get", None)
         if callable(getter):
             try:
                 c = getter(code, region="TW", security_type="STK")
                 if c is not None:
                     return c
-            except Exception:
-                pass
+            except Exception as exc:
+                _raise_if_session_invalid(exc)
         raise RpcError(CONTRACT_NOT_FOUND, "contract '%s' not found (fetch contracts first?)" % code)
 
     @staticmethod
-    def _trade_to_wire(trade):
-        order = getattr(trade, "order", None)
-        status = getattr(trade, "status", None)
-        return {
-            "order_id": getattr(order, "id", None),
-            "seqno": getattr(order, "seqno", None),
-            "ordno": getattr(order, "ordno", None),
-            "status": to_wire(getattr(status, "status", None)),
-            "status_code": getattr(status, "status_code", None),
-            "msg": getattr(status, "msg", None),
-            "order_quantity": to_wire(getattr(status, "order_quantity", None)),
-            "deal_quantity": to_wire(getattr(status, "deal_quantity", None)),
-            "cancel_quantity": to_wire(getattr(status, "cancel_quantity", None)),
-            "trade": trade_to_slim_wire(trade),
-        }
+    def _parse_nonneg_frac(raw):
+        """Parse non-negative decimal without importing `decimal` (sidecar purity rule): returns (int_val, scale) or None."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return (raw, 0) if raw >= 0 else None
+        if not isinstance(raw, (float, str)) and type(raw).__name__ != "Decimal":
+            return None
+        txt = plain_decimal(raw)
+        if txt is None or txt.startswith("-"):
+            return None
+        whole, dot, frac = txt.partition(".")
+        if not whole.isdigit() or (dot and not frac.isdigit()):
+            return None
+        return (int(whole + frac), len(frac) if dot else 0)
+
+    @staticmethod
+    def _add_frac(a, b):
+        s = max(a[1], b[1])
+        return (a[0] * (10 ** (s - a[1])) + b[0] * (10 ** (s - b[1])), s)
+
+    @staticmethod
+    def _cmp_frac(a, b):
+        s = max(a[1], b[1])
+        return a[0] * (10 ** (s - a[1])) - b[0] * (10 ** (s - b[1]))
+
+    @staticmethod
+    def _is_integral_frac(a):
+        return a[1] == 0 or (a[0] % (10 ** a[1])) == 0
+
+    @staticmethod
+    def _wire_frac(value):
+        units, places = value
+        if not places:
+            return str(units)
+        digits = str(units).zfill(places + 1)
+        return (digits[:-places] + "." + digits[-places:]).rstrip("0").rstrip(".")
+
+    @classmethod
+    def _average_matches(cls, reported, gross, quantity, is_us):
+        """Compare a complete execution sum at the adapter's 8 places or the US SDK's 6 places."""
+        numerator = gross[0] * 10 ** (quantity[1] + 8)
+        denominator = quantity[0] * 10 ** gross[1]
+        floor8, remainder = divmod(numerator, denominator)
+        half_even = floor8 + int(2 * remainder > denominator or
+                                 (2 * remainder == denominator and floor8 % 2 == 1))
+        return (cls._cmp_frac(reported, (half_even, 8)) == 0 or
+                (is_us and cls._cmp_frac(reported, ((floor8 + 50) // 100, 6)) == 0))
+
+    @staticmethod
+    def _norm_deal_ts_ms(ts_raw):
+        """Normalize deal timestamp into integer milliseconds (matching C++ shioaji_deals.cpp sec/ms/us/ns rules)."""
+        if ts_raw is None or isinstance(ts_raw, bool):
+            return None
+        s = str(ts_raw).strip()
+        if not s:
+            return None
+        frac = ShioajiBroker._parse_nonneg_frac(ts_raw)
+        if frac is not None:
+            # Convert (int_val, scale) to integer epoch value: handle sec (1e9..1e10), ms (1e12..1e13), us, ns
+            whole = frac[0] // (10 ** frac[1])
+            if 100_000_000 <= whole < 10_000_000_000:
+                # Seconds (possibly fractional) -> milliseconds
+                if frac[1] <= 3:
+                    return str(frac[0] * (10 ** (3 - frac[1])))
+                return str(frac[0] // (10 ** (frac[1] - 3)))
+            if 10_000_000_000_000 <= whole < 10_000_000_000_000_000:
+                return str(whole // 1000)  # microseconds -> ms
+            if whole >= 10_000_000_000_000_000:
+                return str(whole // 1_000_000)  # nanoseconds -> ms
+            return str(whole)
+        utc_ms = ShioajiBroker._iso_epoch_ms(s, require_zone=True)
+        return str(utc_ms) if utc_ms is not None else s
+
+    @classmethod
+    def _enforce_cancel_evidence_on_wire(cls, wire, is_us):
+        """P1-05B + C01 + M15 + R11-11: mirror native/C++ cancel & deal-conflict verification on default Python sidecar."""
+        if not isinstance(wire, dict):
+            return wire
+        trade_obj = wire.get("trade") if isinstance(wire.get("trade"), dict) else {}
+        order_obj = trade_obj.get("order") if isinstance(trade_obj.get("order"), dict) else {}
+        st_obj = trade_obj.get("status") if isinstance(trade_obj.get("status"), dict) else {}
+        orig_status = str(wire.get("status") or st_obj.get("status") or "").strip()
+        def status_token(value):
+            tail = str(value or "").rsplit(".", 1)[-1].lower()
+            return "".join(ch for ch in tail if ch not in "_- \t")
+
+        compact = status_token(orig_status)
+        pending_cancel = compact in (
+            "pendingcancel", "pendingcancelation", "pendingcancellation", "cancelling", "canceling",
+            "cancelsubmitted", "cancelrequested", "cancelsent", "precancel", "waitcancel", "cancelpending"
+        )
+        terminal_cancel = compact in ("cancelled", "canceled", "expired")
+        unknown_cancel_like = (not pending_cancel) and (not terminal_cancel) and (("cancel" in compact) or ("expire" in compact))
+        rejection = compact in ("failed", "rejected")
+        contract = trade_obj.get("contract")
+        order_qty = cls._parse_nonneg_frac(order_obj.get("quantity"))
+        shape_ok = (isinstance(st_obj.get("status"), str) and st_obj["status"].strip() and
+                    isinstance(contract, dict) and isinstance(contract.get("code"), str) and
+                    contract["code"].strip() and cls._norm_action(order_obj.get("action")) in ("BUY", "SELL") and
+                    order_qty is not None and order_qty[0] > 0 and cls._is_integral_frac(order_qty))
+        for source in (st_obj, wire):
+            if source.get("deals") is not None and not isinstance(source["deals"], list):
+                source["deals"] = _slim_deals(source["deals"], st_obj)
+        reported_avg = None
+        different_averages = False
+        for source in (wire, trade_obj, order_obj, st_obj):
+            for name in ("quantity", "price", "order_quantity", "deal_quantity", "cancel_quantity", "avg_price"):
+                raw = source.get(name)
+                if raw is None:
+                    continue
+                parsed = cls._parse_nonneg_frac(raw)
+                if parsed is None:
+                    st_obj["invalid_numeric_fields"] = True
+                elif name == "avg_price" and parsed[0] > 0:
+                    if reported_avg and cls._cmp_frac(reported_avg, parsed) != 0:
+                        different_averages = True
+                    reported_avg = parsed
+
+        raw_dq = st_obj.get("deal_quantity")
+        if raw_dq is None:
+            raw_dq = wire.get("deal_quantity")
+        deal_qty_present = raw_dq is not None
+        explicit_dq = cls._parse_nonneg_frac(raw_dq) if deal_qty_present else None
+
+        # R11-11: inspect deals[] EVEN when explicit deal_quantity is present (mirrors C++ shioaji_deals.cpp!).
+        deals = st_obj.get("deals") if st_obj.get("deals") is not None else wire.get("deals")
+        deals_present = isinstance(deals, list)
+        deals_ok = wire.get("deals") is None or isinstance(wire["deals"], list)
+        deals_sum = (0, 0)
+        has_unseq_deal = False
+        has_unseq_dup = False
+        has_deals = False
+        norm_deals = []
+        low = high = None
+        unpriced = False
+        if deals is None or (deals_present and not deals):
+            pass
+        elif deals_present:
+            has_deals = True
+            seen_seqs = {}
+            for item in deals:
+                if not isinstance(item, dict):
+                    deals_ok = False
+                    continue
+                dseq, seqno = (str(v).strip() if v is not None else "" for v in (item.get("seq"), item.get("seqno")))
+                if dseq and seqno and dseq != seqno:
+                    deals_ok = False
+                dseq = dseq or seqno
+                px_raw = item.get("price")
+                px_frac = cls._parse_nonneg_frac(px_raw) if px_raw is not None else None
+                if px_frac and (px_frac[1] > 8 or px_frac[0] * 10 ** (8 - px_frac[1]) > 9223372036854775807):
+                    px_frac = None
+                if item.get("invalid_numeric_fields") or (px_raw is not None and px_frac is None):
+                    st_obj["invalid_numeric_fields"] = True
+                    deals_ok = False
+                px_pos = px_frac if (px_frac is not None and px_frac[0] > 0) else None
+                q = cls._parse_nonneg_frac(item.get("quantity"))
+                if q is None or q[0] <= 0 or q[1] > 8 or (not is_us and not cls._is_integral_frac(q)):
+                    if dseq and px_pos is None:
+                        unpriced = True
+                    deals_ok = False
+                    continue
+                if px_pos:
+                    if low is None or cls._cmp_frac(px_pos, low) < 0:
+                        low = px_pos
+                    if high is None or cls._cmp_frac(px_pos, high) > 0:
+                        high = px_pos
+                ts_norm = cls._norm_deal_ts_ms(item.get("ts"))
+                if dseq:
+                    p_idx = seen_seqs.get(dseq)
+                    if p_idx is not None:
+                        p_q, p_k, _, p_ts = norm_deals[p_idx]
+                        conflict_px = p_k is not None and px_pos is not None and cls._cmp_frac(p_k, px_pos) != 0
+                        if conflict_px and cls._cmp_frac(p_q, q) == 0:
+                            st_obj["price_conflict"] = True
+                        if (cls._cmp_frac(p_q, q) != 0 or conflict_px or
+                                (p_ts is not None and ts_norm is not None and p_ts != ts_norm)):
+                            deals_ok = False
+                            continue
+                        norm_deals[p_idx] = (p_q, p_k or px_pos, dseq, p_ts or ts_norm)
+                        continue
+                    seen_seqs[dseq] = len(norm_deals)
+                norm_deals.append((q, px_pos, dseq, ts_norm))
+                if not dseq:
+                    has_unseq_deal = True
+                deals_sum = cls._add_frac(deals_sum, q)
+            if deals_ok:
+                for i in range(len(norm_deals)):
+                    for j in range(i + 1, len(norm_deals)):
+                        a, b = norm_deals[i], norm_deals[j]
+                        if a[2] and b[2]:
+                            continue
+                        if cls._cmp_frac(a[0], b[0]) != 0:
+                            continue
+                        px_ok = (a[1] is None) or (b[1] is None) or (cls._cmp_frac(a[1], b[1]) == 0)
+                        ts_ok = (a[3] is None) or (b[3] is None) or (a[3] == b[3])
+                        if px_ok and ts_ok:
+                            has_unseq_dup = True
+                            break
+                    if has_unseq_dup:
+                        break
+        else:
+            deals_ok = False
+
+        # Keep broker units on the wire. Only the C++ lot adapter converts TW quantities to shares.
+        priced_qty = gross = (0, 0)
+        for qty, price, _, _ in norm_deals:
+            if price is None:
+                unpriced = True
+            else:
+                priced_qty = cls._add_frac(priced_qty, qty)
+                gross = cls._add_frac(gross, (qty[0] * price[0], qty[1] + price[1]))
+        if low is not None:
+            st_obj["deal_min_price"] = wire["deal_min_price"] = cls._wire_frac(low)
+            st_obj["deal_max_price"] = wire["deal_max_price"] = cls._wire_frac(high)
+        if unpriced:
+            st_obj["unpriced_deals_present"] = wire["unpriced_deals_present"] = True
+            # A cumulative average can lag a sequenced execution. Keep it for diagnosis only.
+            for source in (wire, trade_obj, order_obj, st_obj):
+                if source.get("avg_price") is not None:
+                    source["raw_avg_price"] = source.pop("avg_price")
+
+        if any(src.get(k) for src in (wire, trade_obj, order_obj, st_obj)
+               for k in ("malformed_deals", "invalid_numeric_fields", "deal_conflict", "deal_data_anomaly")):
+            deals_ok = False
+
+        # R19-02: keep the SDK's cumulative deal_quantity independent of validation. A bad
+        # breakdown neither erases a proven fill nor supplies extra shares for reconciliation.
+        excess = explicit_dq is not None and cls._cmp_frac(deals_sum, explicit_dq) > 0
+        if (has_unseq_deal and excess) or (raw_dq is None and has_unseq_dup):
+            deals_ok = False
+        deal_qty = explicit_dq if raw_dq is not None else (0, 0)
+        if deals_ok and (raw_dq is None or excess):
+            deal_qty = deals_sum  # Distinct sequences may precede the cumulative field.
+
+        raw_cq = st_obj.get("cancel_quantity")
+        if raw_cq is None:
+            raw_cq = wire.get("cancel_quantity")
+        cancel_qty = (0, 0) if raw_cq is None else cls._parse_nonneg_frac(raw_cq)
+
+        # Every state must conserve quantity. A working report need not cover the entire order.
+        conserved = (shape_ok and deals_ok and deal_qty is not None and cancel_qty is not None and
+                     (is_us or (cls._is_integral_frac(deal_qty) and cls._is_integral_frac(cancel_qty))) and
+                     cls._cmp_frac(cls._add_frac(deal_qty, cancel_qty), order_qty) <= 0)
+        partial_without_fill = False
+        if deal_qty and deal_qty[0] > 0:
+            # Never compare a partial breakdown or a lagging aggregate with a later fill total.
+            complete = (conserved and not unpriced and not excess and
+                        cls._cmp_frac(priced_qty, deal_qty) == 0)
+            if different_averages or (reported_avg and complete and
+                                      not cls._average_matches(reported_avg, gross, deal_qty, is_us)):
+                st_obj["price_conflict"] = True
+        else:
+            for value in (orig_status, st_obj.get("status"), wire.get("raw_status"), st_obj.get("raw_status")):
+                if status_token(value) in ("partfilled", "partiallyfilled"):
+                    partial_without_fill = True
+                    st_obj["unproven_working"] = wire["unproven_working"] = True
+                    st_obj["status_detail"] = "partial_without_fill"
+                    if not st_obj.get("raw_status"):
+                        st_obj["raw_status"] = value
+                    elif st_obj["raw_status"] != value:
+                        wire["raw_status"] = value
+                    break
+        if st_obj.get("price_conflict"):
+            wire["price_conflict"] = True
+        if not conserved or (rejection and (has_deals or deal_qty[0] > 0)):
+            st_obj["deal_data_anomaly"] = wire["deal_data_anomaly"] = True
+        if wire.get("deal_data_anomaly"):
+            st_obj["deal_conflict"] = wire["deal_conflict"] = True
+            for source in (st_obj, wire):
+                source.pop("priced_filled_qty", None)
+            if not deals_ok:
+                st_obj["malformed_deals"] = True
+        else:
+            st_obj["priced_filled_qty"] = wire["priced_filled_qty"] = cls._wire_frac(priced_qty)
+        terms = _order_terms(order_obj, is_us)
+        if terms is None or st_obj.get("identity_conflict"):
+            st_obj["identity_conflict"] = wire["identity_conflict"] = True
+        verified = not (unknown_cancel_like or wire.get("identity_conflict") or wire.get("deal_conflict") or wire.get("unverified_cancel")
+                        or st_obj.get("unverified_cancel") or wire.get("cancel_evidence_conflict")
+                        or st_obj.get("cancel_evidence_conflict"))
+        if verified and terminal_cancel:
+            verified = cls._cmp_frac(cls._add_frac(deal_qty, cancel_qty), order_qty) == 0
+            if not verified and not is_us and compact in ("cancelled", "canceled"):
+                # Zero remaining does not prove zero fills. Require a reported quantity or an empty execution list.
+                stoq = cls._parse_nonneg_frac(st_obj.get("order_quantity"))
+                verified = (terms[1] in ("IOC", "FOK") and (deal_qty_present or deals_present) and
+                            deal_qty[0] == 0 and not has_deals and
+                            not wire.get("deals") and cancel_qty[0] == 0 and stoq is not None and stoq[0] == 0)
+
+        cancel_context = (pending_cancel or terminal_cancel or unknown_cancel_like or
+                          cancel_qty is None or cancel_qty[0] > 0 or
+                          any("cancel" in token or "expire" in token for token in
+                              map(status_token, (st_obj.get("status"), st_obj.get("raw_status"), wire.get("raw_status")))) or
+                          any(src.get("unverified_cancel") or src.get("cancel_evidence_conflict") or
+                              src.get("cancel_dispatched") for src in (wire, st_obj)) or
+                          (any(src.get("cancel_verified") is False for src in (wire, st_obj)) and
+                           all(src.get("cancel_dispatched") is not False for src in (wire, st_obj))))
+        if unpriced and terminal_cancel:
+            verified = False
+        if not verified and (cancel_context or wire.get("identity_conflict")):
+            wire["unverified_cancel"] = True
+            st_obj["unverified_cancel"] = True
+        if wire.get("deal_conflict") or wire.get("price_conflict"):
+            st_obj["unproven_working"] = wire["unproven_working"] = True
+        if not verified or partial_without_fill or wire.get("price_conflict"):
+            st_obj.setdefault("raw_status", orig_status)
+            wire["status"] = st_obj["status"] = "Unknown"
+            trade_obj["status"] = st_obj
+            wire["trade"] = trade_obj
+        return wire
+
+    @classmethod
+    def _trade_to_wire(cls, trade, is_us=None, *, sync=False, require_branch=True):
+        slim = trade_to_slim_wire(trade)
+        order = slim.get("order", {})
+        status = slim.get("status", {})
+        if is_us is None:
+            is_us = _canonical_acct_type(order.get("account")) == "H"
+        wire = {"order_id": order.get("id"), "seqno": order.get("seqno"), "ordno": order.get("ordno"), "trade": slim}
+        if sync:
+            acct = order.get("account", {})
+            if (_canonical_acct_type(acct) not in ("H", "S") or not acct.get("account_id") or
+                    (require_branch and not acct.get("broker_id"))):
+                slim.setdefault("status", {})["identity_conflict"] = wire["identity_conflict"] = True
+        for key in ("status", "status_code", "msg", "order_quantity", "deal_quantity", "cancel_quantity"):
+            wire[key] = status.get(key)
+        return cls._enforce_cancel_evidence_on_wire(wire, bool(is_us))
 
     def _register_callbacks(self, sess):
         """SDK callbacks -> events.  evt.tick / evt.bidask carry a REQUIRED top-level boolean `simtrade` (TWSE trial
@@ -1616,11 +2145,24 @@ class ShioajiBroker:
                 sc.note_invalid_event("evt.bidask", "us callback exception: %s: %s" % (type(exc).__name__, exc))
 
         def on_us_halt(*args):
-            halt = args[-1]
-            scope = getattr(halt, "scope", None)
-            sc.emit("evt.halt", {"session_id": sid, "region": "US", "code": getattr(halt, "code", None),
-                                 "scope": str(getattr(scope, "value", scope) or ""),
-                                 "is_halted": bool(getattr(halt, "is_halted", False)), "recv_ns": time.time_ns()})
+            try:
+                halt = args[-1]
+                scope = getattr(halt, "scope", None)
+                exch = getattr(halt, "exchange", None)
+                raw_h = getattr(halt, "is_halted", None)
+                # H11: NEVER coerce missing/non-bool is_halted to False (send None so C++ fails closed to halted!)
+                is_h = raw_h if isinstance(raw_h, bool) else None
+                ev = {"session_id": sid, "login_id": sess.login_id, "region": "US",
+                      "code": getattr(halt, "code", None),
+                      "exchange": str(getattr(exch, "value", exch) or ""),
+                      "scope": str(getattr(scope, "value", scope) or ""),
+                      "is_halted": is_h, "recv_ns": time.time_ns()}
+                seq_val = getattr(halt, "seq", None)
+                if seq_val is not None:
+                    ev["seq"] = to_wire(seq_val)
+                sc.emit("evt.halt", ev)
+            except Exception as exc:
+                sc.note_invalid_event("evt.halt", "us callback exception: %s" % type(exc).__name__)
 
         # M4 P1-2: session events carry the login generation of the SDK object that raised them (`sess` is THIS
         # login's object; a forced re-login builds a new one), so a late session_down of an old login never takes
@@ -1675,8 +2217,8 @@ class ShioajiBroker:
                 self.sessions.pop(sid, None)  # nobody can pick up the dead login while we replace it
         if existing is not None and not relogin:
             return {"session_id": sid, "reused": True, "relogin": False, "login_id": existing.login_id,
-                    "simulation": simulation, "accounts": to_wire(existing.accounts),
-                    "stock_account": to_wire(existing.stock_account), "us_account": to_wire(existing.us_account)}
+                    "simulation": simulation, "accounts": [_account_wire(a) for a in (existing.accounts or [])],
+                    "stock_account": _account_wire(existing.stock_account), "us_account": _account_wire(existing.us_account)}
         try:
             if relogin:
                 # V-P1-13: drain in-flight order-lane mutations BEFORE logging out the shared Solace session.
@@ -1746,10 +2288,12 @@ class ShioajiBroker:
         gc.collect()
         gc.freeze()  # long-lived SDK objects -> permanent generation: no GC pauses on the tick path
         self.sc.emit("evt.session", {"session_id": sid, "kind": "relogin" if relogin else "opened",
-                                     "simulation": simulation, "login_id": sess.login_id})
+                                     "simulation": simulation, "login_id": sess.login_id,
+                                     "stock_account": _account_wire(sess.stock_account),
+                                     "us_account": _account_wire(sess.us_account)})
         return {"session_id": sid, "reused": False, "relogin": relogin, "login_id": sess.login_id,
-                "simulation": simulation, "accounts": to_wire(accounts),
-                "stock_account": to_wire(sess.stock_account), "us_account": to_wire(sess.us_account)}
+                "simulation": simulation, "accounts": [_account_wire(a) for a in (accounts or [])],
+                "stock_account": _account_wire(sess.stock_account), "us_account": _account_wire(sess.us_account)}
 
     def _logout(self, sess):
         try:
@@ -1864,10 +2408,13 @@ class ShioajiBroker:
         sess = self._session(params)
         region = p_region(params)
         skip_missing = p_bool(params, "skip_missing", False)
-        contracts, missing = [], []
+        contracts, missing, requested = [], [], set()
+        def norm_code(code):
+            return code.strip().upper() if region == "US" else self._norm_sym(code)
         for code in p_codes(params):
             try:
                 contracts.append(self._contract(sess, code, region))
+                requested.add(norm_code(code))
             except RpcError as exc:
                 if not skip_missing or exc.code != CONTRACT_NOT_FOUND:
                     raise
@@ -1878,23 +2425,48 @@ class ShioajiBroker:
         snaps = self._call(sess.api.snapshots, contracts,
                            timeout=p_int(params, "timeout_ms", required=False, minimum=1, maximum=120000,
                                          default=30000))
-        if region == "US":  # US snapshots already carry a true epoch (backend shioaji_us.py)
-            return dict(extra, snapshots=to_wire(list(snaps or []), naive_suffix=US_NAIVE_TZ_SUFFIX))
-        return dict(extra, snapshots=snapshots_to_wire(snaps))  # P1-4: TW `ts` -> true UTC ns on the wire
+        if region == "US":  # US snapshots already carry a true epoch
+            rows = to_wire(self._call(list, snaps or []), naive_suffix=US_NAIVE_TZ_SUFFIX)
+        else:
+            rows = self._call(snapshots_to_wire, snaps)
+        for row in rows:
+            code = row.get("code") if isinstance(row, dict) else None
+            key = norm_code(code) if isinstance(code, str) else ""
+            if not key or key not in requested:
+                raise RpcError(SDK_ERROR, "snapshot code missing, unexpected or duplicated")
+            requested.remove(key)
+        return dict(extra, snapshots=rows)
 
     # ---- order.* ----
     def _mutate_session(self, sess, fn, *args, **kwargs):
         try:
             return self._mutate(fn, *args, **kwargs)
         except RpcError as exc:
-            # V-P1-13: if session entered draining/relogin concurrently, NEVER mark an AuthError/TokenError as
-            # provably not sent — force outcome_unknown=True so C++ locks the order instead of double-submitting.
+            # A concurrent drain invalidates any claim that the SDK failed before dispatch.
             if sess.draining:
                 data = dict(exc.data) if isinstance(exc.data, dict) else {}
                 data["outcome_unknown"] = True
                 data["retryable"] = False
                 raise RpcError(exc.code, exc.message, data)
             raise
+
+    @classmethod
+    def _place_echo_matches(cls, trade, expected, is_us):
+        order = trade.get("order", {})
+        code = trade.get("contract", {}).get("code")
+        qty = cls._parse_nonneg_frac(order.get("quantity"))
+        terms = _order_terms(order, is_us)
+        if terms is None or not isinstance(code, str) or not qty:
+            return False
+        symbol = code.strip().upper() if is_us else cls._norm_sym(code)
+        want = expected["code"].strip().upper() if is_us else cls._norm_sym(expected["code"])
+        if not is_us and _tw_lot_multiplier(order.get("order_lot")) != _tw_lot_multiplier(expected["order_lot"]):
+            return False
+        kind, tif = terms
+        return (symbol == want and cls._norm_action(order.get("action")) == cls._norm_action(expected["action"])
+                and cls._cmp_frac(qty, (expected["quantity"], 0)) == 0
+                and (kind is None or kind == expected["price_type"])
+                and (tif is None or tif == expected["time_in_force"]))
 
     def order_place(self, params):
         sess = self._session(params)
@@ -1909,6 +2481,14 @@ class ShioajiBroker:
                 kwargs = {"action": o["action"], "price": o["price"], "quantity": o["quantity"],
                           "price_type": o["price_type"], "time_in_force": o["time_in_force"],
                           "account": self._account(sess, "us")}
+                if accepts_kwarg(order_cls, "currency"):
+                    kwargs["currency"] = "USD"
+                elif not sess.simulation:
+                    raise RpcError(
+                        -32020,
+                        "Shioaji SDK StockOrder does not accept explicit currency='USD' on live H order",
+                        {"outcome_unknown": False, "exc_type": "ShioajiValueError", "exc_mro": ["ShioajiValueError"]},
+                    )
             else:
                 o = validate_order_params(params)
                 contract = self._contract(sess, o["code"])
@@ -1921,39 +2501,315 @@ class ShioajiBroker:
             if kind != "us" and o["custom_field"] is not None and accepts_kwarg(order_cls, "custom_field"):
                 kwargs["custom_field"] = o["custom_field"]
             order = self._mutate_session(sess, order_cls, **kwargs)
+            kill_fn = getattr(self.sc, "is_kill_active", None)
+            if callable(kill_fn) and kill_fn(kind):
+                raise RpcError(KILL_SWITCH, "全域急停（Kill Switch）已啟動，已於送出前攔截", self.sc.kill_error_data())
             trade = self._mutate_session(sess, sess.api.place_order, contract, order, timeout=o["timeout_ms"])
-            return self._trade_to_wire(trade)
+            try:
+                wire = self._trade_to_wire(trade, is_us=(kind == "us"))
+                if not self._place_echo_matches(wire["trade"], o, kind == "us"):
+                    # Already dispatched. Preserve the id and original evidence for the next sync, even on rejection.
+                    status = wire["trade"].setdefault("status", {})
+                    status.setdefault("raw_status", wire.get("status"))
+                    status["identity_conflict"] = wire["identity_conflict"] = True
+                    status["unverified_cancel"] = wire["unverified_cancel"] = True
+                    status["status"] = wire["status"] = "Unknown"
+                return wire
+            except Exception as exc:
+                # Conversion runs after place_order returned. No failure here can prove non-delivery.
+                err = exc if isinstance(exc, RpcError) else sdk_error(exc, mutation=True)
+                err.data = dict(err.data or {}, outcome_unknown=True, retryable=False)
+                raise err
         finally:
             sess.end_mutation()
 
-    def _find_trade(self, sess, order_id, call, want_acct=None):
-        want_id = getattr(want_acct, "account_id", None) if want_acct is not None else None
-        want_type = str(getattr(want_acct, "account_type", "") or "").upper() if want_acct is not None else ""
-        for trade in call(sess.api.list_trades) or []:
-            ord_obj = getattr(trade, "order", None)
-            if getattr(ord_obj, "id", None) != order_id:
+    @staticmethod
+    def _norm_sym(sym):
+        s = str(sym or "").strip().upper()
+        for suf in (".TWO", ".TW"):
+            if s.endswith(suf) and len(s) > len(suf):
+                s = s[:-len(suf)]
+        return s
+
+    @staticmethod
+    def _days_from_civil(y, m, d):
+        y -= 1 if m <= 2 else 0
+        era = (y if y >= 0 else y - 399) // 400
+        yoe = y - era * 400
+        doy = (153 * (m + (-3 if m > 2 else 9)) + 2) // 5 + d - 1
+        doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+        return era * 146097 + doe - 719468
+
+    @staticmethod
+    def _civil_from_days(z):
+        z += 719468
+        era = (z if z >= 0 else z - 146096) // 146097
+        doe = z - era * 146097
+        yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+        y = yoe + era * 400
+        doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+        mp = (5 * doy + 2) // 153
+        d = doy - (153 * mp + 2) // 5 + 1
+        m = mp + (3 if mp < 10 else -9)
+        y += 1 if m <= 2 else 0
+        return y, m, d
+
+    @staticmethod
+    def _is_valid_civil_date(y, mo, d):
+        if y < 1900 or y > 2200 or mo < 1 or mo > 12 or d < 1:
+            return False
+        leap = (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+        mdays = (0, 31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        return d <= mdays[mo]
+
+    @classmethod
+    def _exchange_date_str(cls, dt_val, is_us):
+        if dt_val is None:
+            return ""
+        iso = getattr(dt_val, "isoformat", None)
+        raw = _iso_with_zone(dt_val, iso(), SDK_NAIVE_TZ_SUFFIX) if callable(iso) else str(dt_val).strip()
+        raw = raw.strip().replace("/", "-")
+        if not raw:
+            return ""
+        if len(raw) == 8:
+            return cls._norm_trade_date_fallback(raw)
+        if not raw.isascii() or len(raw) < 10 or not (raw[:4] + raw[5:7] + raw[8:10]).isdigit():
+            return ""
+        if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+            try:
+                y, mo, d = int(raw[0:4]), int(raw[5:7]), int(raw[8:10])
+            except Exception:
+                return ""
+            return ("%04d-%02d-%02d" % (y, mo, d)) if cls._is_valid_civil_date(y, mo, d) else ""
+        utc_ms = cls._iso_epoch_ms(raw)
+        return cls._exchange_day_from_epoch(utc_ms // 1000, is_us) if utc_ms is not None else ""
+
+    @classmethod
+    def _iso_epoch_ms(cls, raw, require_zone=False):
+        if (len(raw) < 16 or not raw.isascii() or raw[4] != "-" or raw[7] != "-" or
+                not (raw[:4] + raw[5:7] + raw[8:10]).isdigit() or raw[10] not in ("T", "t", " ")):
+            return None
+        if raw[13] != ":" or not (raw[11:13] + raw[14:16]).isdigit():
+            return None
+        try:
+            y, mo, d = int(raw[0:4]), int(raw[5:7]), int(raw[8:10])
+            hh, mm = int(raw[11:13]), int(raw[14:16])
+            pos = 16
+            ss = 0
+            millis = 0
+            if pos + 3 <= len(raw) and raw[pos] == ":":
+                if not raw[pos + 1:pos + 3].isdigit():
+                    return None
+                ss = int(raw[pos + 1:pos + 3])
+                pos += 3
+            if (not cls._is_valid_civil_date(y, mo, d)) or not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+                return None
+            if pos < len(raw) and raw[pos] == ".":
+                if pos == 16:
+                    return None
+                pos += 1
+                start = pos
+                while pos < len(raw) and raw[pos].isdigit():
+                    pos += 1
+                if not 1 <= pos - start <= 9:
+                    return None
+                millis = int((raw[start:pos] + "000")[:3])
+            tz = raw[pos:].strip()
+            if len(tz) == 3 and tz[0] in ("+", "-") and tz[1:].isdigit():
+                tz += ":00"
+            if not tz:
+                if require_zone:
+                    return None
+                off_sec = 8 * 3600  # Shioaji naive timestamps are Taipei UTC+8
+            elif tz in ("Z", "z"):
+                off_sec = 0
+            elif tz[0] in ("+", "-") and ((len(tz) == 5 and tz[1:].isdigit()) or
+                                           (len(tz) == 6 and tz[3] == ":" and (tz[1:3] + tz[4:]).isdigit())):
+                sign = 1 if tz[0] == "+" else -1
+                th = int(tz[1:3])
+                tm = int(tz[4:6]) if (len(tz) >= 6 and tz[3] == ":") else int(tz[3:5])
+                if not (0 <= th <= 23 and 0 <= tm <= 59):
+                    return None
+                off_sec = sign * (th * 3600 + tm * 60)
+            else:
+                return None
+            utc_sec = cls._days_from_civil(y, mo, d) * 86400 + hh * 3600 + mm * 60 + ss - off_sec
+        except ValueError:
+            return None
+        return utc_sec * 1000 + millis
+
+    @classmethod
+    def _exchange_day_from_epoch(cls, utc_sec, is_us):
+        if not is_us:
+            ly, lm, ld = cls._civil_from_days((utc_sec + 8 * 3600) // 86400)
+            return "%04d-%02d-%02d" % (ly, lm, ld)
+        uy, _, _ = cls._civil_from_days(utc_sec // 86400)
+        mar1 = cls._days_from_civil(uy, 3, 1)
+        dst_start = (mar1 + ((7 - ((mar1 + 4) % 7)) % 7) + 7) * 86400 + 7 * 3600
+        nov1 = cls._days_from_civil(uy, 11, 1)
+        dst_end = (nov1 + ((7 - ((nov1 + 4) % 7)) % 7)) * 86400 + 6 * 3600
+        ny_off = -4 * 3600 if (dst_start <= utc_sec < dst_end) else -5 * 3600
+        ly, lm, ld = cls._civil_from_days((utc_sec + ny_off) // 86400)
+        return "%04d-%02d-%02d" % (ly, lm, ld)
+
+    @staticmethod
+    def _norm_acct_type(acct):
+        return _canonical_acct_type(acct)
+
+    @staticmethod
+    def _norm_action(act):
+        val = getattr(act, "value", act)
+        s = str(val or "").rsplit(".", 1)[-1].strip().upper()
+        if s in ("BUY", "B"):
+            return "BUY"
+        if s in ("SELL", "S"):
+            return "SELL"
+        return s
+
+    @classmethod
+    def _norm_trade_date_fallback(cls, val):
+        if val is None:
+            return ""
+        s = str(val).strip().replace("/", "-")
+        if not s.isascii():
+            return ""
+        if len(s) == 10 and s[4] == "-" and s[7] == "-" and s[0:4].isdigit() and s[5:7].isdigit() and s[8:10].isdigit():
+            y, mo, d = int(s[0:4]), int(s[5:7]), int(s[8:10])
+            return ("%04d-%02d-%02d" % (y, mo, d)) if cls._is_valid_civil_date(y, mo, d) else ""
+        if len(s) == 8 and s.isdigit():
+            y, mo, d = int(s[0:4]), int(s[4:6]), int(s[6:8])
+            return ("%04d-%02d-%02d" % (y, mo, d)) if cls._is_valid_civil_date(y, mo, d) else ""
+        return ""
+
+    @classmethod
+    def _trade_exchange_day(cls, order, status, is_us):
+        """None means invalid or contradictory evidence. An empty string means no evidence."""
+        day = ""
+        for obj, key in ((status, "order_datetime"), (status, "order_ts"),
+                         (order, "trade_date"), (status, "canonical_trade_date")):
+            try:
+                raw = _field_of(obj, key, strict=True)
+            except Exception as exc:
+                _raise_if_session_invalid(exc)
+                return None
+            if raw is _ABSENT or raw is None or (isinstance(raw, str) and not raw.strip()):
                 continue
-            acct = getattr(ord_obj, "account", None)
-            if acct is not None and want_acct is not None:
-                got_id = getattr(acct, "account_id", None)
-                got_type = str(getattr(acct, "account_type", "") or "").upper()
-                if want_id and got_id and str(got_id) != str(want_id):
-                    continue
-                if want_type and got_type and got_type != want_type:
-                    continue
-            return trade
-        return None
+            if key == "order_datetime":
+                parsed = cls._exchange_date_str(raw, is_us)
+            elif key == "order_ts":
+                seconds = str(raw).strip()
+                if len(seconds) != 10 or not seconds.isascii() or not seconds.isdigit():
+                    return None
+                if not 1_000_000_000 <= int(seconds) <= 4_102_444_800:
+                    return None
+                parsed = cls._exchange_day_from_epoch(int(seconds), is_us)
+            else:
+                parsed = cls._norm_trade_date_fallback(raw)
+            if not parsed or (day and day != parsed):
+                return None
+            day = parsed
+        return day
+
+    def _find_trade(self, sess, order_id, call, want_acct=None, expected=None, final_check=True, is_us=None):
+        expected = expected or {}
+        owner = _account_key(want_acct)
+        us = bool(is_us) if is_us is not None else (owner is not None and owner[0] == "H")
+        exp_sym = self._norm_sym(expected.get("symbol"))
+        exp_act = self._norm_action(expected.get("action"))
+        qty = expected.get("quantity")
+        exp_qty = self._parse_nonneg_frac(qty) if qty is not None else None
+        hints = [expected.get("order_date"), expected.get("alt_order_date")]
+        if isinstance(expected.get("order_dates"), (list, tuple)):
+            hints.extend(expected["order_dates"])
+        exp_dates = {self._norm_trade_date_fallback(v) for v in hints if v}
+        unproven = (not owner or owner[0] != ("H" if us else "S") or "" in exp_dates or
+                    (qty is not None and (exp_qty is None or exp_qty[0] <= 0)))
+        seen_id = False
+        narrowed = []
+        for trade in call(sess.api.list_trades) or []:
+            order = _field_of(trade, "order")
+            if _field_of(order, "id") != order_id:
+                continue
+            seen_id = True
+            key = _account_key(_field_of(order, "account"))
+            if key is None:
+                unproven = True
+                continue
+            if key != owner:
+                continue  # another positively identified account
+            try:
+                day = self._trade_exchange_day(order, _field_of(trade, "status", strict=True), us)
+            except Exception as exc:
+                _raise_if_session_invalid(exc)
+                day = None
+            if day and exp_dates and day not in exp_dates:
+                continue
+            mult = 1 if us else _tw_lot_multiplier(_field_of(order, "order_lot"))
+            q = self._parse_nonneg_frac(_field_of(order, "quantity"))
+            action = self._norm_action(_field_of(order, "action"))
+            symbol = _field_of(_field_of(trade, "contract"), "code")
+            if (day is None or (exp_dates and not day) or mult is None or not q or q[0] <= 0 or
+                    (not us and not self._is_integral_frac(q)) or action not in ("BUY", "SELL") or
+                    not isinstance(symbol, str) or not symbol.strip()):
+                unproven = True
+                continue
+            if exp_sym and self._norm_sym(symbol) != exp_sym:
+                continue
+            if exp_act and action != exp_act:
+                continue
+            if exp_qty is not None and self._cmp_frac((q[0] * mult, q[1]), exp_qty) != 0:
+                continue
+            narrowed.append(trade)
+        if len(narrowed) == 1 and not unproven:
+            return narrowed[0]
+        if not final_check or not seen_id:
+            return None
+        raise RpcError(ORDER_NOT_FOUND, "無法唯一確認委託 %s 的帳戶、交易日、標的、方向或股數，已停止撤單" % order_id,
+                       {"outcome_unknown": False, "cancel_dispatched": False, "ambiguous": True})
 
     def order_cancel(self, params):
         t0 = time.monotonic()
-        sess = self._session(params)
-        order_id = p_str(params, "order_id", max_len=64)
-        timeout_ms = p_int(params, "timeout_ms", required=False, minimum=1, maximum=120000, default=22000)
-        account = self._account(sess, p_account(params))
-        sess.begin_mutation()
+        entered = attempted = dispatched = False
+        before = None
+
+        def snapshot_fills():
+            wire = self._trade_to_wire(trade, is_us=is_us)
+            qty = self._parse_nonneg_frac(wire.get("deal_quantity"))
+            if (qty and qty[0]) or wire["trade"].get("status", {}).get("deals") or wire.get("deal_conflict"):
+                return wire
+            return None
+
+        def preserve_error_evidence(data):
+            # The SDK may have updated the live object before raising. Read it locally, without retrying the call.
+            if before is not None:
+                data["cancel_evidence"] = before
+            if not attempted:
+                return
+            try:
+                after = snapshot_fills()
+            except Exception as exc:
+                err = exc if isinstance(exc, RpcError) else sdk_error(exc, mutation=True)
+                if isinstance(err.data, dict) and err.data.get("session_invalid"):
+                    data["session_invalid"] = True
+                return
+            if after is not None and after != before:
+                if before is not None:
+                    after["cancel_evidence"] = before
+                data["cancel_evidence"] = after
+
         try:
+            sess = self._session(params)
+            order_id = p_str(params, "order_id", max_len=64)
+            timeout_ms = p_int(params, "timeout_ms", required=False, minimum=1, maximum=120000, default=22000)
+            kind = p_account(params)
+            is_us = kind == "us"
+            account = self._account(sess, kind)
+            expected = {k: params.get(k) for k in ("symbol", "action", "quantity", "order_date",
+                                                   "alt_order_date", "order_dates")}
+            sess.begin_mutation()
+            entered = True
             call_mut = lambda fn, *a, **kw: self._mutate_session(sess, fn, *a, **kw)
-            trade = self._find_trade(sess, order_id, call_mut, account)
+            trade = self._find_trade(sess, order_id, call_mut, account, expected, final_check=False, is_us=is_us)
             if trade is None:
                 elapsed_ms = int(max(0.0, (time.monotonic() - t0) * 1000.0))
                 rem_ms = timeout_ms - elapsed_ms
@@ -1962,26 +2818,79 @@ class ShioajiBroker:
                                    {"outcome_unknown": False})
                 upd_kw = {"timeout": min(rem_ms, 8000)} if accepts_kwarg(sess.api.update_status, "timeout") else {}
                 self._mutate_session(sess, sess.api.update_status, account, **upd_kw)
-                trade = self._find_trade(sess, order_id, call_mut, account)
+                trade = self._find_trade(sess, order_id, call_mut, account, expected, final_check=True, is_us=is_us)
             if trade is None:
                 raise RpcError(ORDER_NOT_FOUND, "order '%s' not found" % order_id)
+            # Shioaji Trade and DealsView are live objects. Freeze execution evidence before cancel_order
+            # can mutate the same object, even if the request subsequently times out.
+            try:
+                before = snapshot_fills()
+            except Exception as exc:
+                _raise_if_session_invalid(exc)
             # V-P1-14 + V-P1-18: subtract pre-cancel lookup elapsed time; abort (NotSentPreSdk) if < 500ms left!
             elapsed_ms = int(max(0.0, (time.monotonic() - t0) * 1000.0))
             rem_timeout_ms = timeout_ms - elapsed_ms
             if rem_timeout_ms < 500:
                 raise RpcError(QUEUE_EXPIRED, "cancel timeout budget exhausted before cancel_order",
                                {"outcome_unknown": False})
-            result = self._mutate_session(sess, sess.api.cancel_order, trade, timeout=rem_timeout_ms)
-            return self._trade_to_wire(result if result is not None else trade)
+            cancel = sess.api.cancel_order
+            attempted = True
+            result = self._mutate_session(sess, cancel, trade, timeout=rem_timeout_ms)
+            dispatched = True
+            wire = self._trade_to_wire(result if result is not None else trade, is_us=is_us)
+            wire["cancel_dispatched"] = True
+            if wire.get("deal_conflict"):
+                wire["trade"]["status"]["unverified_cancel"] = wire["unverified_cancel"] = True
+            if before is not None:
+                wire["cancel_evidence"] = before
+            return wire
+        except RpcError as exc:
+            data = mutation_error_data(exc.code, exc.data)
+            preserve_error_evidence(data)
+            if dispatched:
+                data.update(outcome_unknown=True, cancel_dispatched=True, retryable=False)
+            elif not attempted or not data["outcome_unknown"]:
+                data.update(outcome_unknown=False, cancel_dispatched=False, retryable=False)
+            exc.data = data
+            raise
+        except Exception as exc:
+            err = sdk_error(exc, mutation=attempted)
+            data = dict(err.data, outcome_unknown=attempted, retryable=False)
+            preserve_error_evidence(data)
+            if not attempted or dispatched:
+                data["cancel_dispatched"] = dispatched
+            if data.get("session_invalid"):
+                raise RpcError(err.code, err.message, data) from exc
+            raise RpcError(INTERNAL_ERROR, "cancel trade lookup or response conversion failed", data) from exc
         finally:
-            sess.end_mutation()
+            if entered:
+                sess.end_mutation()
 
     def order_sync(self, params):
         sess = self._session(params)
         timeout_ms = p_int(params, "timeout_ms", required=False, minimum=1000, maximum=18000, default=15000)
         upd_kw = {"timeout": timeout_ms} if accepts_kwarg(sess.api.update_status, "timeout") else {}
-        self._call(sess.api.update_status, self._account(sess, p_account(params)), **upd_kw)
-        return {"trades": [self._trade_to_wire(t) for t in (self._call(sess.api.list_trades) or [])]}
+        account = self._account(sess, p_account(params))
+        self._call(sess.api.update_status, account, **upd_kw)
+        branch = _field_of(account, "broker_id")
+        require_branch = not sess.simulation or (isinstance(branch, str) and bool(branch.strip()))
+        rows = self._call(sess.api.list_trades)
+        if rows is None or isinstance(rows, (str, bytes, dict)):
+            return {"trades": [], "has_incomplete_batch": True}
+        trades = []
+        try:
+            for row in rows:
+                try:
+                    trades.append(self._trade_to_wire(row, sync=True, require_branch=require_branch))
+                except Exception as exc:
+                    _raise_if_session_invalid(exc)
+                    oid = _field_of(_field_of(row, "order"), "id")
+                    trades.append({"identity_conflict": True, "order_id": oid if type(oid) in (str, int) else None})
+        except Exception as exc:
+            _raise_if_session_invalid(exc)
+            # An interrupted SDK iterator cannot prove that missing orders vanished.
+            return {"trades": trades, "has_incomplete_batch": True}
+        return {"trades": trades}
 
     def stock_reserve(self, params):
         sess = self._session(params)
@@ -1995,19 +2904,63 @@ class ShioajiBroker:
             res_kw = {"account": self._account(sess)}
             if accepts_kwarg(sess.api.reserve_stock, "timeout"):
                 res_kw["timeout"] = timeout_ms
+            kill_fn = getattr(self.sc, "is_kill_active", None)
+            if callable(kill_fn) and kill_fn("stock"):
+                raise RpcError(KILL_SWITCH, "全域急停（Kill Switch）已啟動，已於送出前攔截", self.sc.kill_error_data())
             resp = self._mutate_session(sess, sess.api.reserve_stock, contract, share, **res_kw)
-            return {"response": to_wire(resp)}
+            try:
+                wire = {"response": to_wire(resp)}
+                exchange = _field_of(contract, "exchange")
+            except Exception as exc:
+                err = exc if isinstance(exc, RpcError) else sdk_error(exc, mutation=True)
+                err.data = dict(err.data or {}, outcome_unknown=True, retryable=False)
+                raise err
+            if exchange is not _ABSENT and exchange is not None:
+                wire["exchange"] = to_wire(exchange)
+            return wire
         finally:
             sess.end_mutation()
+
+    def _stock_reserve_query(self, params, fn_name):
+        sess = self._session(params)
+        if p_account(params) != "stock":
+            raise RpcError(INVALID_PARAMS, "%s exists for the TW stock account only" % fn_name)
+        timeout_ms = p_int(params, "timeout_ms", required=False, minimum=1000, maximum=15000, default=12000)
+        fn = getattr(sess.api, fn_name, None)
+        if fn is None:
+            raise RpcError(SDK_ERROR, "shioaji SDK missing %s" % fn_name)
+        q_kw = {"account": self._account(sess)}
+        if accepts_kwarg(fn, "timeout"):
+            q_kw["timeout"] = timeout_ms
+        resp = self._call(fn, **q_kw)
+        wire = to_wire(resp)
+        if not isinstance(wire, dict):
+            raise RpcError(SDK_ERROR, "%s returned non-object" % fn_name)
+        if wire.get("error") is not None:
+            raise RpcError(SDK_ERROR, "%s returned error: %s" % (fn_name, wire.get("error")))
+        inner = wire.get("response")
+        stocks = inner.get("stocks") if isinstance(inner, dict) else wire.get("stocks")
+        if not isinstance(stocks, list):
+            raise RpcError(SDK_ERROR, "%s missing stocks list" % fn_name)
+        return {"stocks": stocks}
+
+    def stock_reserve_summary(self, params):
+        return self._stock_reserve_query(params, "stock_reserve_summary")
+
+    def stock_reserve_detail(self, params):
+        return self._stock_reserve_query(params, "stock_reserve_detail")
 
     # ---- account.* ----
     def account_positions(self, params):
         sess = self._session(params)
         t_kw = {"timeout": 12000} if accepts_kwarg(sess.api.list_positions, "timeout") else {}
-        if p_account(params) == "us":  # 複委託 positions carry no Unit (whole + fractional shares, currency)
-            return {"positions": to_wire(list(self._call(sess.api.list_positions, self._account(sess, "us"), **t_kw) or []))}
-        unit = sdk_unit(self._sdk(), p_str(params, "unit", required=False, choices=UNITS, default="Common"))
-        return {"positions": to_wire(list(self._call(sess.api.list_positions, self._account(sess), unit=unit, **t_kw) or []))}
+        kind = p_account(params)
+        if kind != "us":
+            t_kw["unit"] = sdk_unit(self._sdk(), p_str(params, "unit", required=False, choices=UNITS, default="Common"))
+        rows = self._call(sess.api.list_positions, self._account(sess, kind), **t_kw)
+        if rows is None or isinstance(rows, (dict, str, bytes, bytearray)):
+            raise RpcError(SDK_ERROR, "list_positions returned invalid rows")
+        return {"positions": [_account_wire(row, "H" if kind == "us" else "S") for row in self._call(list, rows)]}
 
     def account_balance(self, params):
         sess = self._session(params)
@@ -2017,12 +2970,13 @@ class ShioajiBroker:
             acc = self._account(sess, "us")
             try:
                 bal = sess.api.account_balance(acc, currency="USD", **t_kw)
-            except TypeError:
+            except TypeError as exc:
+                _raise_if_session_invalid(exc)
                 bal = self._call(sess.api.account_balance, acc, **t_kw)
             except Exception as exc:
                 raise sdk_error(exc, False)
-            return {"balance": to_wire(bal)}
-        return {"balance": to_wire(self._call(sess.api.account_balance, self._account(sess), **t_kw))}
+            return {"balance": _account_wire(bal, "H")}
+        return {"balance": _account_wire(self._call(sess.api.account_balance, self._account(sess), **t_kw), "S")}
 
     def account_settlements(self, params):
         """M3 P1-5: an SDK answer of None means "unknown", so the wire carries JSON null (the C++ side then marks
@@ -2032,7 +2986,7 @@ class ShioajiBroker:
         sdk_to = p_int(params, "timeout_ms", required=False, minimum=2000, maximum=20000, default=12000)
         t_kw = {"timeout": sdk_to} if accepts_kwarg(sess.api.settlements, "timeout") else {}
         rows = self._call(sess.api.settlements, acc, **t_kw)
-        return {"settlements": None if rows is None else to_wire(list(rows))}
+        return {"settlements": None if rows is None else to_wire(self._call(list, rows))}
 
 
 # ------------------------------------------------------------------------------------------------------ CLI

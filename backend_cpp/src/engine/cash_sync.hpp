@@ -38,14 +38,15 @@ Json acknowledge_cash_deficit(EngineContext& ctx, const std::string& reason, boo
                               const std::string& idempotency_key, bool deduct_skimmed_first = false,
                               bool* out_replayed = nullptr, std::vector<EngineEvent>* out_synced_events = nullptr,
                               bool confirm_tw_t0_settled = false);
-// TW monthly-rebate T+2 fee-gap state & consumption (implemented in tw_settlement.cpp).
+// TW monthly-rebate T+2 fee-gap state & consumption (implemented in tw_fee_rebates.cpp).
 struct TwFeeRebateState {
     std::map<std::string, Money> budget_by_date;
     std::map<std::string, Money> absorbed_by_date;
     bool kv_corrupt{false};
 };
 TwFeeRebateState load_tw_fee_rebate_state(EngineContext& ctx, const storage::AppSettings& s,
-                                          const broker::BrokerAccountBalance* bal = nullptr);
+                                          const broker::BrokerAccountBalance* bal = nullptr, bool past_only = false);
+void mark_past_tw_fee_rebates_absorbed(EngineContext& ctx, const storage::AppSettings& s);
 bool consume_tw_fee_rebate_budget(EngineContext& ctx, Money shortfall, const TwFeeRebateState& st);
 // D01-P2-04: consume up to `downward_alignment` from TW live monthly-rebate absorption budget inside an active DB txn.
 void mark_tw_fee_rebate_absorbed_up_to(EngineContext& ctx, const storage::AppSettings& s, Money downward_alignment);
@@ -65,6 +66,7 @@ bool validate_tw_t0_manual_confirm(EngineContext& ctx, const broker::BrokerAccou
                                    std::string* out_err = nullptr);
 bool confirm_tw_t0_settlement_manually(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
                                        std::string* out_err = nullptr);
+Money tw_local_fee_gap(EngineContext& ctx, const storage::AppSettings& s, const std::string& exclude = {});
 Money tw_unabsorbed_fee_rebate_headroom(EngineContext& ctx, const storage::AppSettings& s,
                                         const broker::BrokerAccountBalance* bal = nullptr);
 std::string tw_t0_unconfirmed_message(const EngineContext& ctx, bool for_deficit_ack);

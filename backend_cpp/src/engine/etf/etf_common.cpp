@@ -6,6 +6,7 @@
 #include "engine/bot_rules.hpp"
 #include "engine/reservations.hpp"
 #include "market/fees_tw.hpp"
+#include "storage/ledger_db_engine.hpp"
 
 #include <set>
 
@@ -87,16 +88,13 @@ bool reserved_status(core::OrderStatus s) noexcept {
 std::vector<storage::OrderRecord> reserved_orders(EngineContext& ctx, const std::string& etf_id, const std::string& symbol) {
     const std::string sym = symbol.empty() ? std::string() : upper_strip(symbol);
     std::vector<storage::OrderRecord> out;
-    std::set<std::string> seen;
-    auto take = [&](std::vector<storage::OrderRecord> rows) {
-        for (auto& o : rows) {
-            if (o.bot_id.value_or("") != etf_id || o.leg_type != storage::LegType::CustomEtf) continue;
-            if (!sym.empty() && upper_strip(o.symbol) != sym) continue;
-            if (seen.insert(o.id).second) out.push_back(std::move(o));
-        }
-    };
-    take(ctx.db().list_open_orders());
-    take(ctx.db().list_needs_review_orders());
+    auto safe = ctx.db().list_reserved_orders_safe(true);
+    if (!safe.corrupt.empty()) throw EngineError("委託資料損毀，暫時無法確認自組 ETF 可用股數");
+    for (auto& o : safe.valid) {
+        if (o.bot_id.value_or("") != etf_id || o.leg_type != storage::LegType::CustomEtf) continue;
+        if (!sym.empty() && upper_strip(o.symbol) != sym) continue;
+        if (!core::is_terminal(o.status) || reserved_quantity(ctx, o).is_positive()) out.push_back(std::move(o));
+    }
     return out;
 }
 
@@ -112,15 +110,20 @@ std::string order_et_date(EngineContext& ctx, const storage::OrderRecord& o) {
 
 std::vector<storage::OrderRecord> tentative_orders(EngineContext& ctx, const std::string& etf_id, const std::string& symbol) {
     const std::string sym = symbol.empty() ? std::string() : upper_strip(symbol);
-    const std::string cur = ctx.session().et_date_str;
     const std::string cutoff = core::format_iso_utc(ctx.now_ms() - 5 * core::kMsPerDay);
     std::vector<storage::OrderRecord> out;
+    std::set<std::string> seen;
+    const auto add_if = [&](storage::OrderRecord o) {
+        if (o.bot_id.value_or("") != etf_id || o.leg_type != storage::LegType::CustomEtf) return;
+        if (!sym.empty() && upper_strip(o.symbol) != sym) return;
+        if (seen.insert(o.id).second) out.push_back(std::move(o));
+    };
     for (auto& o : ctx.db().list_orders_needing_sync(cutoff)) {
-        if (o.bot_id.value_or("") != etf_id || o.leg_type != storage::LegType::CustomEtf || !o.tentative_fill_price) continue;
-        if (!sym.empty() && upper_strip(o.symbol) != sym) continue;
-        const std::string d = order_et_date(ctx, o);
-        if (!d.empty() && !cur.empty() && cur > d) continue;
-        out.push_back(std::move(o));
+        if (o.tentative_fill_price && o.filled_quantity.is_positive()) add_if(std::move(o));
+    }
+    // H20: also block custom ETF delete while deals_gross_pending:<oid> is still awaiting exact broker deals!
+    for (const auto& [k, _] : ctx.db().list_kv_prefix("deals_gross_pending:")) {
+        if (auto o = ctx.db().get_order_by_id(k.substr(20))) add_if(std::move(*o));
     }
     return out;
 }
@@ -138,6 +141,14 @@ std::vector<storage::QueuedCompensationOrder> active_comps(EngineContext& ctx, c
     return out;
 }
 
+std::int64_t cancellable_remainders(EngineContext& ctx, const std::string& etf_id) {
+    std::int64_t count = 0;
+    for (const auto& c : ctx.db().list_compensation_orders_safe(std::string("failed")).valid) {
+        if (c.bot_id == etf_id && storage::cancellable_etf_remainder(ctx.db(), c)) ++count;
+    }
+    return count;
+}
+
 Shares free_sell_shares(EngineContext& ctx, const storage::CustomEtf& etf, const std::string& symbol,
                         const std::string& exclude_comp_id) {
     const std::string sym = upper_strip(symbol);
@@ -147,7 +158,7 @@ Shares free_sell_shares(EngineContext& ctx, const storage::CustomEtf& etf, const
     const std::string today_str = tw ? tw_today(ctx) : std::string();
     Shares today_res, future_res;
     for (const auto& o : reserved_orders(ctx, etf.id, sym)) {
-        if (o.action == core::Action::Sell && reserved_status(o.status)) today_res = today_res + remaining(o);
+        if (o.action == core::Action::Sell) today_res = today_res + reserved_quantity(ctx, o);
     }
     for (const auto& comp : active_comps(ctx, etf.id, sym)) {
         if (!exclude_comp_id.empty() && comp.id == exclude_comp_id) continue;

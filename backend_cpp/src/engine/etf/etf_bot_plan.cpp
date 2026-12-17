@@ -5,6 +5,7 @@
 #include "engine/bot_rules.hpp"
 #include "engine/calculator.hpp"
 #include "engine/etf/etf_bot_basket.hpp"
+#include "engine/etf/etf_bot_queue.hpp"
 #include "engine/etf/etf_kbars.hpp"
 #include "engine/order_cancel.hpp"
 
@@ -453,6 +454,38 @@ std::int64_t sync_etf_definition_to_bots(EngineContext& ctx, const storage::Cust
         if (saved) ctx.emit(make_event("bot_updated", bot_json(*saved)));
     }
     return static_cast<std::int64_t>(bots.size());
+}
+
+bool etf_preopen_refs_ready(EngineContext& ctx, const EtfMarket& m) {
+    if (ctx.profile().paper) return true;
+    for (const auto& c : m.etf.constituents) {
+        if (const auto it = m.quotes.find(c.symbol); it != m.quotes.end() && it->second.is_halted) continue;
+        try {
+            const auto ref = ctx.broker().get_reference_price(c.symbol);
+            if (!ref || !ref->is_positive()) return false;
+        } catch (const std::exception&) { return false; }
+    }
+    return true;
+}
+
+bool etf_reference_nav_above_line(EngineContext& ctx, const storage::BotConfig& bot, const EtfMarket* m) {
+    std::optional<storage::CustomEtf> etf;
+    if (m != nullptr) etf = m->etf;
+    else { try { etf = load_bot_etf(ctx, bot.custom_etf_id.value_or("")); } catch (const std::exception&) { return false; } }
+    if (!bot.trailing_high_price.is_positive()) return false;
+    QuoteMap quotes;
+    for (const auto& c : etf->constituents) {
+        feeds::Quote q;
+        if (m != nullptr && m->quotes.count(c.symbol)) q = m->quotes.at(c.symbol);
+        else if (auto sq = safe_quote(ctx, c.symbol)) q = *sq;
+        std::optional<Px> ref;
+        try { ref = ctx.broker().get_reference_price(c.symbol); } catch (const std::exception&) { ref.reset(); }
+        if (!ref || !ref->is_positive()) return false;
+        q.price = *ref;
+        quotes[c.symbol] = q;
+    }
+    const NavEval nav = evaluate_virtual_nav(ctx, *etf, quotes);
+    return !nav.held && nav.nav.is_positive() && nav.nav > stop_line(bot);
 }
 
 }  // namespace gt::engine::etf

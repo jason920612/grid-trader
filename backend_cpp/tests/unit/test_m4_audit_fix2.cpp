@@ -290,7 +290,7 @@ TEST_SUITE("m4fix2.p1_21_disposition_spot") {
         } catch (const std::exception& ex) {
             msg = ex.what();
         }
-        CHECK(msg == "2330 為處置股，賣出前預收券（reserve_stock）失敗，委託未送出：券商圈券額度不足");
+        CHECK(msg == "2330 為處置股，賣出前預收券失敗，委託未送出：券商圈券額度不足");
         CHECK(e.mock->place_calls == 0);
         REQUIRE(e.mock->reserves.size() == 1);
         // the reservation succeeds -> the sell goes out, reserved exactly once for its quantity
@@ -315,7 +315,7 @@ TEST_SUITE("m4fix2.p1_21_disposition_spot") {
         CHECK(row.status == CompStatus::Queued);
         CHECK(row.wait_code == "disposition_reserve_failed");
         CHECK(row.next_retry_at.has_value());
-        CHECK(row.resolution_note.find("賣出前預收券（reserve_stock）失敗，委託未送出：券商圈券額度不足（意圖保留，2 分鐘後自動重試）") !=
+        CHECK(row.resolution_note.find("賣出前預收券失敗，委託未送出：券商圈券額度不足（意圖保留，2 分鐘後自動重試）") !=
               std::string::npos);
         CHECK(e.mock->place_calls == 0);
         // before the retry time nothing happens; after it (reservation OK) the sell is sent
@@ -339,7 +339,7 @@ TEST_SUITE("m4fix2.p1_22_t0_remainder") {
         e.mock->limits = {px("900"), px("1100")};
         set_quote(e, "2330", "1000");
         manual_pos(e, "2330", 2000, "900");
-        e.mock->results.push_back(result(broker::OrderOutcome::Filled, "TW-F1", "成交", broker::BrokerErrorCode::None, px("1000")));
+        e.mock->results.push_back(m4a::filled_result("TW-F1", "2330", core::Action::Buy, core::Shares::of(1000), px("1000"), e.clock.now_utc_ms()));
         REQUIRE(submit(e, draft("2330", Action::Buy, 1000, "1000", storage::OrderKind::Lmt, storage::TifType::Rod)).kind ==
                 engine::SubmitKind::Filled);
         REQUIRE(e.ledger->get_manual_position("2330")->shares == Shares::of(3000));

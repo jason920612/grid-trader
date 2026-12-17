@@ -25,7 +25,8 @@ ServerArgsError fail(std::string msg) { return ServerArgsError{std::move(msg), 2
 
 const char* server_usage_text() noexcept {
     return "usage: gridtrader_cpp [--host H] [--port N] [--data-dir DIR] [--static-dir DIR] [--sidecar-dir DIR]\n"
-           "                      [--python-bin PATH] [--eval-mode poll10s|event] [--poll-interval-ms MS]\n"
+           "                      [--python-bin PATH] [--shioaji-transport python|http] [--shioaji-bin PATH]\n"
+           "                      [--eval-mode poll10s|event] [--poll-interval-ms MS]\n"
            "                      [--no-monitor] [--offline] [--no-sidecars] [--no-seed] [--readonly]\n";
 }
 
@@ -37,6 +38,12 @@ std::variant<ServerArgs, ServerArgsError> parse_server_args(const std::vector<st
     if (const auto s = env_or(env, "GRIDTRADER_STATIC_DIR", ""); !s.empty()) a.static_dir = s;
     a.sidecar_dir = env_or(env, "GRIDTRADER_SIDECAR_DIR", a.sidecar_dir);
     a.python_bin = env_or(env, "GRIDTRADER_PYTHON", a.python_bin);
+    if (const auto t = env_or(env, "GRIDTRADER_SHIOAJI_TRANSPORT", ""); !t.empty()) {
+        const auto parsed_t = broker::parse_shioaji_transport(t);
+        if (!parsed_t) return fail("GRIDTRADER_SHIOAJI_TRANSPORT must be python or http");
+        a.shioaji_transport = *parsed_t;
+    }
+    a.shioaji_bin = env_or(env, "GRIDTRADER_SHIOAJI_BIN", a.shioaji_bin);
     const std::size_t n = args.size();
     for (std::size_t i = 1; i < n; ++i) {
         const std::string& arg = args[i];
@@ -54,8 +61,15 @@ std::variant<ServerArgs, ServerArgsError> parse_server_args(const std::vector<st
             a.seed = false;
         } else if (arg == "--readonly") {
             a.readonly = true;
+        } else if (arg.rfind("--shioaji-transport=", 0) == 0) {
+            const auto parsed_t = broker::parse_shioaji_transport(std::string_view(arg).substr(20));
+            if (!parsed_t) return fail("--shioaji-transport must be python or http");
+            a.shioaji_transport = *parsed_t;
+        } else if (arg.rfind("--shioaji-bin=", 0) == 0) {
+            a.shioaji_bin = arg.substr(14);
         } else if (arg == "--host" || arg == "--port" || arg == "--data-dir" || arg == "--static-dir" || arg == "--dist-dir" ||
-                   arg == "--sidecar-dir" || arg == "--python-bin" || arg == "--eval-mode" || arg == "--poll-interval-ms") {
+                   arg == "--sidecar-dir" || arg == "--python-bin" || arg == "--shioaji-transport" || arg == "--shioaji-bin" ||
+                   arg == "--eval-mode" || arg == "--poll-interval-ms") {
             if (i + 1 >= n) return fail(arg + " requires a value");
             const std::string& v = args[++i];
             if (arg == "--host") {
@@ -68,6 +82,12 @@ std::variant<ServerArgs, ServerArgsError> parse_server_args(const std::vector<st
                 a.sidecar_dir = v;
             } else if (arg == "--python-bin") {
                 a.python_bin = v;
+            } else if (arg == "--shioaji-transport") {
+                const auto parsed_t = broker::parse_shioaji_transport(v);
+                if (!parsed_t) return fail("--shioaji-transport must be python or http");
+                a.shioaji_transport = *parsed_t;
+            } else if (arg == "--shioaji-bin") {
+                a.shioaji_bin = v;
             } else if (arg == "--eval-mode") {
                 // M5: event = QuoteBoard push -> coalesced per-account strand evaluation (+ the periodic safety-net cycle)
                 if (v == "poll10s") {

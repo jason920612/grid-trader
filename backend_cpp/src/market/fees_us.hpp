@@ -22,6 +22,7 @@ struct UsFeeParams {
     core::Ratio taf_per_share = core::Ratio::from_raw(16'600);             // $0.000166
     core::Money taf_max = core::Money::from_raw(83'000);                   // $8.30
     core::Ratio sec_rate_per_million;                                      // $0 per $1M
+    std::optional<core::Money> gross_override;  // NEW-P0-05: exact 6-dp/8-dp fill gross override (rounded to 2dp)
 };
 
 struct UsFeeBreakdown {

@@ -18,6 +18,7 @@ AccountActor::AccountActor(asio::any_io_executor executor, EngineDeps deps)
 AccountActor::~AccountActor() {
     close_callback_gate();  // M5-Fix P2-17: a broker push still posting finishes before any member goes away
     alive_->store(false, std::memory_order_release);
+    ctx_->kill().set_change_listener({});
     unwire_broker_callbacks(ctx_->broker());
 }
 
@@ -54,6 +55,13 @@ void AccountActor::wire_broker_callbacks() {
             if (!had_err) ctx.broker().complete_strand_resync(gen);
         });
     });
+    // P1-01 + M01: expose lock-free KillSwitch latch + monotonic sequenced gate push to BOTH native & Python Order lanes.
+    ctx_->broker().set_kill_latch_handle(ctx_->kill().latch_handle());
+    std::weak_ptr<broker::IBroker> wb = ctx_->broker_ptr();
+    ctx_->kill().set_change_listener([wb = std::move(wb)](bool active, std::uint64_t seq) noexcept {
+        if (auto sp = wb.lock()) sp->notify_kill_state(active, seq);
+    });
+    ctx_->broker().notify_kill_state(ctx_->kill().latched(), ctx_->kill().notify_seq());
 }
 
 void AccountActor::close_callback_gate() noexcept {
@@ -63,6 +71,7 @@ void AccountActor::close_callback_gate() noexcept {
 
 void AccountActor::quiesce() {
     close_callback_gate();  // 1. no broker push can post from here on (one in progress finished under the mutex)
+    ctx_->kill().set_change_listener({});
     post_sync([this](EngineContext& ctx, OrderGateway&) {
         // 2. on the strand, after every command queued so far: unwire, and make later queued async work skip
         unwire_broker_callbacks(ctx.broker());
@@ -74,6 +83,7 @@ void AccountActor::unwire_broker_callbacks(broker::IBroker& b) noexcept {
     try {
         b.set_order_callback({});
         b.set_sync_trigger({});
+        b.set_kill_latch_handle({});
     } catch (const std::exception&) {
     }
 }

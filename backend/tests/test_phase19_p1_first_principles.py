@@ -19,9 +19,9 @@ from typing import Any, Optional
 import pytest
 
 import backend.engine.strategy_engine as se_mod
+from backend.tests.live_identity import SyntheticBrokerAdapter
 from backend.brokers.base import (
     BrokerAccountBalance,
-    BrokerAdapter,
     BrokerConnectionStatus,
     BrokerOrderRequest,
     BrokerOrderResult,
@@ -45,7 +45,7 @@ def _tw_at(day: str, hh: int, mm: int):
     return get_tw_market_session(now_utc=datetime(y, m, d, hh, mm, tzinfo=TW_TZ).astimezone(timezone.utc))
 
 
-class TWFake(BrokerAdapter):
+class TWFake(SyntheticBrokerAdapter):
     """Live Taiwan broker stub: real contract band / reference / disposition fields, async orders."""
 
     def __init__(self, md: Any) -> None:
@@ -85,6 +85,7 @@ class TWFake(BrokerAdapter):
         oid = f"TWF-{self.seq:04d}"
         self.placed.append(req)
         self.updates[oid] = BrokerOrderUpdate(
+            account_identity=self.order_account_identity(),
             broker_order_id=oid, symbol=req.symbol, action=req.action, status="submitted", order_qty=req.quantity,
             limit_price=req.limit_price,
         )
@@ -94,6 +95,7 @@ class TWFake(BrokerAdapter):
         upd = self.updates.get(broker_order_id)
         if upd and upd.status in ("submitted", "partially_filled"):
             upd.status = "cancelled"
+            upd.cancel_quantity = upd.order_qty - upd.filled_qty
         return True, "cancelled"
 
     def get_order_status(self, broker_order_id: str):
@@ -134,7 +136,7 @@ def _tw_rig(tmp_path: Path, price: float = 100.0, sym: str = "2330"):
     pools.balance_confirmed = True
     db.save_pools(pools)
     fake = TWFake(md)
-    eng.broker = fake
+    fake.attach(eng)
     md.allow_overrides = True
     md.set_override(sym, price)
     fake.limits[sym] = (round(price * 0.9, 2), round(price * 1.1, 2))
@@ -151,7 +153,9 @@ def _set_session(eng, day: str, hh: int, mm: int) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _restore_clock():
+def _restore_clock(monkeypatch):
+    # Order creation must be on the same simulated day as the closing auction.
+    monkeypatch.setattr(se_mod, "utc_now_iso", lambda: se_mod._utc_now().isoformat())
     orig = se_mod._utc_now
     yield
     se_mod._utc_now = orig
@@ -581,10 +585,15 @@ def test_a9_odd_lot_market_becomes_protected_limit_out_of_band_limit_queues_and_
     n = len(fake.placed)
     eng.place_spot_order(SpotOrderRequest(symbol="2330", action="BUY", quantity=1300, order_type="MKT"))
     mixed = fake.placed[n:]
-    assert [(x.quantity, x.order_type) for x in mixed] == [(1000, "MKT"), (300, "LMT")]
-    _set_session(eng, MON, 13, 27)  # closing call auction: market orders become protected ROD limits too
+    assert [(x.quantity, x.order_type, x.tif, x.limit_price) for x in mixed] == [
+        (1000, "LMT", "ROD", 101.5), (300, "LMT", "ROD", 101.5),
+    ]
+    _set_session(eng, MON, 13, 27)  # Closing auction checks the requested order type before conversion.
     n = len(fake.placed)
-    eng.place_spot_order(SpotOrderRequest(symbol="2330", action="BUY", quantity=1000, order_type="MKT"))
+    with pytest.raises(ValueError, match="收盤集合競價"):
+        eng.place_spot_order(SpotOrderRequest(symbol="2330", action="BUY", quantity=1000, order_type="MKT"))
+    assert len(fake.placed) == n
+    eng.place_spot_order(SpotOrderRequest(symbol="2330", action="BUY", quantity=1000, order_type="LMT", limit_price=101.5, tif="ROD"))
     assert fake.placed[n].order_type == "LMT" and fake.placed[n].tif == "ROD" and fake.placed[n].limit_price == 101.5
 
     # Limit outside today's band -> queued (30 real trading days), placed at 08:30 once inside the band

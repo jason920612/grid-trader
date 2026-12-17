@@ -1721,7 +1721,7 @@ class PaperBroker(BrokerAdapter):
         self.tw_etf_tax_rate_pct = tw_etf_tax_rate_pct
         self._connected = True
         self._resting_orders: dict[str, BrokerOrderRequest] = {}
-        self._cancelled_ids: set[str] = set()
+        self._cancelled_ids: dict[str, BrokerOrderRequest] = {}
         self._resting_order_dates: dict[str, str] = {}
 
     def _current_et_session(self):
@@ -1975,13 +1975,14 @@ class PaperBroker(BrokerAdapter):
         )
 
     def get_order_status(self, broker_order_id: str) -> Optional[BrokerOrderUpdate]:
-        if broker_order_id in self._cancelled_ids:
+        if req := self._cancelled_ids.get(broker_order_id):
             return BrokerOrderUpdate(
                 broker_order_id=broker_order_id,
-                symbol="",
-                action="BUY",
+                symbol=req.symbol,
+                action=req.action,
                 status="cancelled",
-                order_qty=0,
+                order_qty=req.quantity,
+                cancel_quantity=req.quantity,
                 filled_qty=0,
                 message="模擬盤已撤銷委託單",
             )
@@ -1994,13 +1995,14 @@ class PaperBroker(BrokerAdapter):
         if sub_date and sess.et_date_str > sub_date:
             self._resting_orders.pop(broker_order_id, None)
             self._resting_order_dates.pop(broker_order_id, None)
-            self._cancelled_ids.add(broker_order_id)
+            self._cancelled_ids[broker_order_id] = req
             return BrokerOrderUpdate(
                 broker_order_id=broker_order_id,
                 symbol=req.symbol,
                 action=req.action,
                 status="cancelled",
                 order_qty=req.quantity,
+                cancel_quantity=req.quantity,
                 filled_qty=0,
                 limit_price=req.limit_price,
                 message=f"模擬盤 {req.tif} 限價單已跨日收盤自動過期",
@@ -2071,9 +2073,9 @@ class PaperBroker(BrokerAdapter):
                 self._resting_order_dates.setdefault(broker_order_id, submitted_et_date)
 
     def cancel_order(self, broker_order_id: str) -> tuple[bool, str]:
-        self._resting_orders.pop(broker_order_id, None)
+        if req := self._resting_orders.pop(broker_order_id, None):
+            self._cancelled_ids[broker_order_id] = req
         self._resting_order_dates.pop(broker_order_id, None)
-        self._cancelled_ids.add(broker_order_id)
         return True, f"模擬盤已撤銷限價單 {broker_order_id}，釋放圈存資金"
 
     def prefetch_quotes(self, symbols: list[str]) -> None:

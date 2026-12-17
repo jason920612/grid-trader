@@ -1,5 +1,6 @@
 // GridTrader route C - Shioaji wire JSON helpers, RPC error classification, and shared SessionPool (see shioaji_common.hpp).
 #include "broker/shioaji_common.hpp"
+#include "broker/shioaji_trade_batch.hpp"
 #include "broker/shioaji_us.hpp"
 
 #include "core/civil_time.hpp"
@@ -8,6 +9,9 @@
 #include "market/status_map.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <limits>
+#include <set>
 
 namespace gt::broker {
 namespace {
@@ -56,170 +60,124 @@ std::optional<core::Px> wire_px(const FeedJson& v) {
 
 std::optional<core::Ratio> wire_ratio(const FeedJson& v) {
     const auto t = feeds::number_text(v);
-    return t ? feeds::exact_ratio(*t) : std::nullopt;
+    const auto r = t ? feeds::exact_ratio(*t) : std::nullopt;
+    if (r && r->is_zero()) {  // M15: reject non-zero sub-1e-8 values ("0.000000001") that underflow to 0!
+        for (char c : *t) { if (c == 'e' || c == 'E') break; if (c >= '1' && c <= '9') return std::nullopt; }
+    }
+    return r;
 }
 
 std::optional<std::int64_t> wire_int(const FeedJson& v) {
-    if (v.is_number_integer()) return v.get<std::int64_t>();
+    if (v.is_boolean() || v.is_null()) return std::nullopt;
+    if (v.is_number_integer()) {
+        if (v.is_number_unsigned()) {
+            const auto u = v.get<std::uint64_t>();
+            if (u > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+            return static_cast<std::int64_t>(u);
+        }
+        return v.get<std::int64_t>();
+    }
     const auto t = feeds::number_text(v);
-    return t ? feeds::py_int_of_float(*t) : std::nullopt;
-}
-
-namespace {
-
-std::optional<std::int64_t> parse_trade_datetime_ms(std::string_view raw, bool is_tw) {
-    const std::string_view s = core::text::py_strip(raw);
-    if (s.empty()) return std::nullopt;
-    // ISO-8601 with explicit offset (or naive Taipei on TW)
-    if (auto utc = core::parse_iso8601_utc_ms(s, is_tw ? core::NaiveTz::Taipei : core::NaiveTz::RejectNaive)) return utc;
-    // Naive "YYYY-MM-DD HH:MM:SS[.fff]" or "YYYY-MM-DDTHH:MM:SS[.fff]" -> Taipei (UTC+8) on TW, New York on US
-    if (s.size() < 19 || s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':') {
-        return std::nullopt;
-    }
-    const auto d = core::parse_iso_date(s.substr(0, 10));
-    if (!d) return std::nullopt;
-    auto dig2 = [](std::string_view v) -> std::optional<int> {
-        if (v.size() != 2 || v[0] < '0' || v[0] > '9' || v[1] < '0' || v[1] > '9') return std::nullopt;
-        return (v[0] - '0') * 10 + (v[1] - '0');
-    };
-    const auto hh = dig2(s.substr(11, 2));
-    const auto mm = dig2(s.substr(14, 2));
-    const auto ss = dig2(s.substr(17, 2));
-    if (!hh || !mm || !ss || *hh > 23 || *mm > 59 || *ss > 59) return std::nullopt;
-    const core::CivilDateTime dt{*d, core::CivilTime{*hh, *mm, *ss, 0}};
-    return is_tw ? core::from_taipei(dt) : core::from_new_york(dt);
-}
-
-}  // namespace
-
-void populate_trade_meta(const FeedJson& order, const FeedJson& status, BrokerTradeStatus& st, bool is_tw) {
-    const std::string pt = core::text::ascii_upper(std::string(core::text::py_strip(wire_str(field(order, "price_type")))));
-    if (pt == "LMT") st.order_type = storage::OrderKind::Lmt;
-    else if (pt == "MKT" || pt == "MKP") st.order_type = storage::OrderKind::Mkt;
-    const std::string tf = core::text::ascii_upper(std::string(core::text::py_strip(wire_str(field(order, "time_in_force")))));
-    if (tf == "ROD") st.tif = storage::TifType::Rod;
-    else if (tf == "IOC") st.tif = storage::TifType::Ioc;
-    else if (tf == "FOK") st.tif = storage::TifType::Fok;
-    else if (tf == "DAY") st.tif = storage::TifType::Day;
-    else if (tf == "ATC") st.tif = storage::TifType::Atc;
-    st.custom_field = std::string(core::text::py_strip(wire_str(field(order, "custom_field"))));
-    st.order_datetime_ms = parse_trade_datetime_ms(wire_str(field(status, "order_datetime")), is_tw);
-}
-
-namespace {
-
-std::optional<core::Money> first_us_money(const FeedJson& obj, std::initializer_list<const char*> keys) {
-    for (const char* k : keys) {
-        if (const auto p = wire_px(field(obj, k))) return core::Money::from_raw(p->raw());
-    }
-    return std::nullopt;
-}
-
-}  // namespace
-
-std::optional<BrokerAccountBalance> parse_us_balance(const FeedJson& balance, const std::optional<FeedJson>& settlements,
-                                                     std::string_view settlement_rpc_error,
-                                                     std::optional<std::int64_t> now_utc_ms) {
-    const FeedJson* bal = &balance;
-    if (balance.is_array()) {  // a list: the USD entry
-        bal = nullptr;
-        for (const FeedJson& e : balance) {
-            std::string ccy = core::text::ascii_upper(wire_str(field(e, "currency")));
-            if (ccy.empty()) ccy = core::text::ascii_upper(wire_str(field(e, "ccy")));
-            if (ccy == "USD") bal = &e;
+    if (!t || t->empty()) return std::nullopt;
+    // P1-14: strict exact decimal integer parser (zero strtod/double truncation; accepts integral "123" or "123.00", rejects "123.5").
+    std::string_view s = *t;
+    std::size_t dot = s.find('.');
+    if (dot != std::string_view::npos) {
+        for (std::size_t i = dot + 1; i < s.size(); ++i) {
+            if (s[i] != '0') return std::nullopt;
         }
-        if (bal == nullptr) return std::nullopt;
+        s = s.substr(0, dot);
+        if (s.empty() || s == "-" || s == "+") return std::nullopt;
     }
-    if (!bal->is_object()) return std::nullopt;
-    const FeedJson& st = field(*bal, "status");
-    const std::string raw = wire_str(st);
-    const auto [ok, raw_status] = market::balance_fetch_ok(st.is_null() ? std::nullopt : std::optional<std::string_view>(raw));
-    if (!ok) return std::nullopt;
-    if (core::text::ascii_upper(wire_str(field(*bal, "currency"))) != "USD") return std::nullopt;
-    for (const char* canonical : {"buying_power", "balance"}) {
-        const auto it = bal->find(canonical);
-        if (it == bal->end()) continue;
-        const auto text = feeds::number_text(*it);
-        if (!text || !feeds::py_float_is_finite(*text)) return std::nullopt;
-    }
-    // D01-P2-02: never fall back to raw "balance" (unaffected by open orders/earmarks) when buying_power is absent.
-    auto avail = first_us_money(*bal, {"buying_power", "available_balance", "acc_balance"});
-    const auto total = first_us_money(*bal, {"balance", "total_balance", "acc_balance"});
-    if (!avail) return std::nullopt;
-    if (!core::text::py_strip(wire_str(field(*bal, "errmsg"))).empty()) return std::nullopt;
-    BrokerAccountBalance b;
-    b.currency = "USD";
-    b.available_cash = core::round_to(*avail, 2, core::Round::HalfEven);
-    if (total) b.total_cash = core::round_to(*total, 2, core::Round::HalfEven);
-    b.buy_settlements_prefunded = true;
-    b.raw_status = raw_status;
-    const std::string msg = wire_str(field(*bal, "message"));
-    b.message = msg.empty() ? std::string("已取得永豐複委託美元餘額") : msg;
-    core::Money pay, recv;
-    if (!settlements) {
-        b.settlement_verified = false;
-        b.settlement_error = !settlement_rpc_error.empty() ? std::string(settlement_rpc_error) : "券商未交割明細查詢未回傳結果";
-    } else if (settlements->is_null()) {
-        b.settlement_verified = false;
-        b.settlement_error = "券商 API 回傳 null（可能正值系統維護或尚未產生交割資料）";
-    } else if (!settlements->is_array()) {
-        b.settlement_verified = false;
-        b.settlement_payload_malformed = true;
-        b.settlement_error = "券商回傳非陣列格式（" + wire_keys_summary(*settlements) + "）";
-    } else {
-        const std::string today_ny =
-            now_utc_ms ? core::to_iso(core::to_new_york(*now_utc_ms).local.date) : std::string();
-        std::size_t row_idx = 0;
-        for (const FeedJson& row : *settlements) {
-            ++row_idx;
-            const auto amt = first_us_money(row, {"net_amount", "amount", "t1_money"});
-            if (!amt) {
-                b.settlement_verified = false;
-                b.settlement_payload_malformed = true;
-                if (b.settlement_error.empty()) {
-                    b.settlement_error = "第 " + std::to_string(row_idx) + " 筆交割列缺少有效金額欄位（" + wire_keys_summary(row) + "）";
-                }
-                continue;
+    if (!s.empty() && s.front() == '+') s.remove_prefix(1);
+    std::int64_t out = 0;
+    const auto res = std::from_chars(s.data(), s.data() + s.size(), out);
+    if (res.ec != std::errc() || res.ptr != s.data() + s.size()) return std::nullopt;
+    return out;
+}
+
+// populate_trade_meta and parse_trade_dates live in shioaji_deals.cpp.
+// parse_us_balance lives in shioaji_quote_guards.cpp.
+
+void apply_trade_status(const FeedJson& w, const FeedJson& status, const std::string& raw, BrokerTradeStatus& st) {
+    st.status = st.identity_conflict ? TradeStatus::Unknown
+                                    : trade_status_of(market::map_shioaji_status(raw, st.filled_qty, st.order_qty));
+    std::string msg = wire_str(field(status, "msg"));
+    if (msg.empty()) msg = wire_str(field(w, "msg"));
+    // A normalized outer Submitted cannot override the original broker state.
+    std::string unproven;
+    const bool executed = st.filled_qty.is_positive() || st.deals_qty.is_positive() ||
+                          (st.exact_filled_qty && st.exact_filled_qty->is_positive());
+    for (const auto& value : {raw, wire_str(field(w, "status")), wire_str(field(status, "status")), wire_str(field(w, "raw_status")),
+                              wire_str(field(status, "raw_status"))}) {
+        if (value.empty()) continue;
+        if (market::is_partial_fill_status(value)) {
+            if (!executed) {
+                st.status = TradeStatus::Unknown;
+                st.status_detail = kPartialWithoutFill;
+                // A missing execution needs a fresh poll. Independent deal/cancel conflicts still latch below.
+                st.unproven_working = true;
+                unproven = value;
+                break;
             }
-            if (amt->is_zero()) continue;
-            std::string ccy = core::text::ascii_upper(wire_str(field(row, "currency")));
-            if (ccy.empty()) ccy = core::text::ascii_upper(wire_str(field(row, "ccy")));
-            if (ccy.empty()) {
-                b.settlement_verified = false;
-                b.settlement_payload_malformed = true;
-                if (b.settlement_error.empty()) {
-                    b.settlement_error = "第 " + std::to_string(row_idx) + " 筆交割列缺少幣別欄位（" + wire_keys_summary(row) + "）";
-                }
-                continue;
-            }
-            if (ccy != "USD") continue;
-            // V-P1-02 + V-10: Shioaji 1.8.0 IntlSettlement uses `settlement_date`; preserve per-date US rows.
-            std::string rdate;
-            for (const char* dk : {"settlement_date", "date", "settle_date", "t_date"}) {
-                const std::string raw_d = std::string(core::text::py_strip(wire_str(field(row, dk))));
-                if (raw_d.size() >= 10) {
-                    std::string d = raw_d.substr(0, 10);
-                    for (char& ch : d) {
-                        if (ch == '/') ch = '-';
-                    }
-                    if (d[4] == '-' && d[7] == '-') {
-                        rdate = d;
-                        break;
-                    }
-                }
-            }
-            // P1-01 (D01): discard expired prior-day residual IntlSettlement rows (< today_ny).
-            if (!today_ny.empty() && !rdate.empty() && rdate < today_ny) continue;
-            b.settlement_rows.push_back(BrokerSettlement{std::move(rdate), core::round_to(*amt, 2, core::Round::HalfEven),
-                                                         wire_int(field(row, "T")), "USD"});
-            if (amt->is_negative()) pay += -*amt;
-            else recv += *amt;
+            // The market mapper sees whole shares only. Retain a real sub-share execution for reconciliation.
+            if (!st.identity_conflict && (value == raw || st.status == TradeStatus::Submitted))
+                st.status = TradeStatus::PartiallyFilled;
+            continue;
         }
+        const auto state = market::map_shioaji_status(value, {}, {});
+        if (state != core::OrderStatus::Unknown &&
+            !(st.status == TradeStatus::Submitted && state != core::OrderStatus::Submitted)) continue;
+        st.unproven_working = true;
+        unproven = value;
+        if (market::is_pending_submit_status(value) && st.status_detail != kInactivePending) st.status_detail = kPendingSubmit;
+        if (market::is_inactive_status(value)) st.status_detail = kInactivePending;
     }
-    b.pending_payable = core::round_to(pay, 2, core::Round::HalfEven);
-    b.pending_receivable = core::round_to(recv, 2, core::Round::HalfEven);
-    b.pending_settlement = core::round_to(recv - pay, 2, core::Round::HalfEven);
-    return b;
+    if (st.unproven_working && st.status == TradeStatus::Submitted) st.status = TradeStatus::Unknown;
+    if (st.status_detail == kPartialWithoutFill) {
+        st.message = "券商回報部分成交，但尚無成交股數，維持圈存並重新查詢";
+    } else if (st.unproven_working && st.status == TradeStatus::Unknown) {
+        st.message = "永豐委託尚未確認（" + unproven + "），維持圈存並自動查詢";
+        if (!msg.empty() && msg != unproven) st.message += "：" + msg;
+    } else st.message = msg.empty() ? raw : msg;
+    apply_wire_quarantine_flags(w, status, st);
+}
+
+void apply_wire_quarantine_flags(const FeedJson& w, const FeedJson& status, BrokerTradeStatus& st) {
+    if (field(w, "price_conflict") == true || field(status, "price_conflict") == true) quarantine_price_conflict(st);
+    if (field(w, "cancel_evidence_conflict") == true || field(status, "cancel_evidence_conflict") == true) {
+        st.cancel_evidence_conflict = true;
+        st.unverified_cancel = true;
+        st.status = TradeStatus::Unknown;
+    }
+    const FeedJson& uc_top = field(w, "unverified_cancel");
+    const FeedJson& uc_st = field(status, "unverified_cancel");
+    if ((uc_top.is_boolean() && uc_top.get<bool>()) || (uc_st.is_boolean() && uc_st.get<bool>())) {
+        st.unverified_cancel = true;
+        st.status = TradeStatus::Unknown;
+    }
+    const FeedJson& ic_top = field(w, "identity_conflict");
+    const FeedJson& ic_st = field(status, "identity_conflict");
+    if ((ic_top.is_boolean() && ic_top.get<bool>()) || (ic_st.is_boolean() && ic_st.get<bool>())) {
+        st.identity_conflict = true;
+        st.unverified_cancel = true;
+        st.status = TradeStatus::Unknown;
+        st.filled_qty = core::Shares{};
+        st.deals_qty = core::Shares{};
+        st.priced_filled_qty = {};
+        st.deal_min_price.reset();
+        st.deal_max_price.reset();
+        st.raw_avg_fill_price.reset();
+        st.price_corroborated = false;
+        st.avg_fill_price.reset();
+        st.exact_avg_fill_price.reset();
+        st.deals.clear();
+        st.exact_filled_qty.reset();
+        st.has_fractional_fill = false;
+        st.sdk_deal_avg.reset();
+        st.exact_cum_gross.reset();
+        st.exact_cum_value.reset();
+    }
 }
 
 TradeStatus trade_status_of(core::OrderStatus s) noexcept {
@@ -230,8 +188,8 @@ TradeStatus trade_status_of(core::OrderStatus s) noexcept {
         case core::OrderStatus::Expired: return TradeStatus::Cancelled;
         case core::OrderStatus::Rejected: return TradeStatus::Rejected;
         case core::OrderStatus::Unknown:
-        case core::OrderStatus::NeedsReview: return TradeStatus::Unknown;
-        case core::OrderStatus::PendingSubmit:
+        case core::OrderStatus::NeedsReview:
+        case core::OrderStatus::PendingSubmit: return TradeStatus::Unknown;
         case core::OrderStatus::Submitted:
         case core::OrderStatus::CancelPending: return TradeStatus::Submitted;
     }
@@ -241,15 +199,13 @@ TradeStatus trade_status_of(core::OrderStatus s) noexcept {
 PlaceFailure classify_rpc_place_error(const RpcError& e) {
     std::vector<std::string> mro;
     if (const FeedJson& m = field(e.data, "exc_mro"); m.is_array()) {
-        for (const auto& n : m) {
-            if (n.is_string()) mro.push_back(n.get<std::string>());
-        }
+        for (const auto& n : m) if (n.is_string()) mro.push_back(n.get<std::string>());
     }
     const bool outcome_class = std::find(mro.begin(), mro.end(), "OrderOutcomeUnknownError") != mro.end();
     if (e.outcome_unknown()) return outcome_class ? PlaceFailure::OutcomeUnknownClass : PlaceFailure::Ambiguous;
     if (e.transport) return PlaceFailure::NotSentPreSdk;  // explicit outcome_unknown=false pre-socket refusal
     switch (e.code) {  // sidecar refusals raised before any SDK call
-        case -32602: case -32011: case -32020: case -32021: case -32022: case -32004: case -32003: case -32025:
+        case -32602: case -32011: case -32020: case -32021: case -32022: case -32004: case -32003: case -32025: case -32026:
             return PlaceFailure::NotSentPreSdk;
         default:  // gt-allow-default: JSON-RPC error codes are open-ended integers, not an enum
             break;
@@ -273,10 +229,12 @@ std::pair<std::optional<bool>, std::string> inspect_cancel_response(const FeedJs
         if (w.is_boolean() && !w.get<bool>()) return {false, "券商回傳撤單失敗"};
         return {std::nullopt, ""};
     }
-    std::string raw = core::text::ascii_lower(wire_str(field(w, "status")));
-    if (raw.empty()) raw = core::text::ascii_lower(wire_str(field(field(field(w, "trade"), "status"), "status")));
+    std::string raw = core::text::ascii_lower(core::text::py_strip(wire_str(field(w, "status"))));
+    if (raw.empty()) raw = core::text::ascii_lower(core::text::py_strip(wire_str(field(field(field(w, "trade"), "status"), "status"))));
+    if (const auto dot = raw.rfind('.'); dot != std::string::npos) raw = raw.substr(dot + 1);
     const std::string msg(core::text::py_strip(wire_str(field(w, "msg"))));
-    if (raw.find("cancel") != std::string::npos) return {true, msg};
+    // P0-08 + P1-01: match EXACT terminal cancelled token (never substring "cancel", which matches "cancelpending"!).
+    if (raw == "cancelled" || raw == "canceled") return {true, msg};
     if (raw.find("fail") != std::string::npos || raw.find("reject") != std::string::npos) {
         return {false, msg.empty() ? std::string("券商回報撤單失敗") : msg};
     }
@@ -288,19 +246,47 @@ std::pair<std::optional<bool>, std::string> inspect_cancel_response(const FeedJs
 }
 
 // ----------------------------------------------------------------------------------------------- SessionPool
-void SessionPool::acquire(const std::string& sid) {
+void SessionPool::acquire(const std::string& sid, std::int64_t login_id, std::int64_t lease_epoch) {
     const std::lock_guard<std::mutex> lock(mutex_);
     ++refs_[sid];
+    ++epochs_[sid];
+    if (login_id > latest_login_[sid]) latest_login_[sid] = login_id;
+    if (lease_epoch > latest_lease_[sid]) latest_lease_[sid] = lease_epoch;
 }
 
-bool SessionPool::release(const std::string& sid) {
+void SessionPool::update_lease(const std::string& sid, std::int64_t login_id, std::int64_t lease_epoch) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (login_id > latest_login_[sid]) latest_login_[sid] = login_id;
+    if (lease_epoch > latest_lease_[sid]) latest_lease_[sid] = lease_epoch;
+}
+
+bool SessionPool::release(const std::string& sid) { return release_with_lease(sid).has_value(); }
+
+std::optional<SessionPool::SessionRelease> SessionPool::release_with_lease(const std::string& sid) {
     const std::lock_guard<std::mutex> lock(mutex_);
     const auto it = refs_.find(sid);
-    if (it == refs_.end()) return false;
-    if (--it->second > 0) return false;
+    if (it == refs_.end()) return std::nullopt;
+    if (--it->second > 0) return std::nullopt;
     refs_.erase(it);
     streams_.erase(sid);
-    return true;
+    SessionRelease rel;
+    rel.pool_epoch = ++epochs_[sid];
+    if (const auto lit = latest_login_.find(sid); lit != latest_login_.end()) {
+        rel.login_id = lit->second;
+        latest_login_.erase(lit);
+    }
+    if (const auto eit = latest_lease_.find(sid); eit != latest_lease_.end()) {
+        rel.lease_epoch = eit->second;
+        latest_lease_.erase(eit);
+    }
+    return rel;
+}
+
+bool SessionPool::still_unused(const std::string& sid, std::uint64_t expected_epoch) const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (refs_.count(sid) != 0) return false;
+    const auto it = epochs_.find(sid);
+    return it != epochs_.end() && it->second == expected_epoch;
 }
 
 int SessionPool::refcount(const std::string& sid) const {
@@ -313,9 +299,7 @@ std::int64_t SessionPool::grant_streams(const std::string& sid, const std::strin
     const std::lock_guard<std::mutex> lock(mutex_);
     auto& per = streams_[sid];
     std::int64_t others = 0;
-    for (const auto& [o, n] : per) {
-        if (o != owner) others += n;
-    }
+    for (const auto& [o, n] : per) { if (o != owner) others += n; }
     const std::int64_t granted = std::max<std::int64_t>(0, std::min(wanted, kSubscriptionBudget - others));
     per[owner] = granted;
     return granted;
@@ -325,9 +309,7 @@ std::int64_t SessionPool::available_streams(const std::string& sid, const std::s
     const std::lock_guard<std::mutex> lock(mutex_);
     std::int64_t others = 0;
     if (const auto it = streams_.find(sid); it != streams_.end()) {
-        for (const auto& [o, n] : it->second) {
-            if (o != owner) others += n;
-        }
+        for (const auto& [o, n] : it->second) { if (o != owner) others += n; }
     }
     return std::max<std::int64_t>(0, kSubscriptionBudget - others);
 }
@@ -337,9 +319,7 @@ std::int64_t SessionPool::available_watchlist_streams(const std::string& sid, co
     const std::lock_guard<std::mutex> lock(mutex_);
     std::int64_t others = 0;
     if (const auto it = streams_.find(sid); it != streams_.end()) {
-        for (const auto& [o, n] : it->second) {
-            if (o != owner) others += n;
-        }
+        for (const auto& [o, n] : it->second) { if (o != owner) others += n; }
     }
     const std::int64_t peer_floor = std::max(others, kPeerPriorityReserve);
     const std::int64_t prio = std::max<std::int64_t>(0, priority_streams);
@@ -364,7 +344,13 @@ BrokerOrderResult ShioajiBrokerBase::classify_place_failure(const RpcError& e, c
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     switch (classify_rpc_place_error(e)) {
         case PlaceFailure::NotSentPreSdk:
-            if (e.code == -32011) degrade(prefix + "工作階段已失效，已排程自動重連" + detail, true);
+            if (e.code == -32026) {
+                r.status = OrderOutcome::Rejected;
+                r.error_code = BrokerErrorCode::KillSwitch;
+                r.message = "全域急停（Kill Switch）已啟動，已於送出前攔截";
+                break;
+            }
+            // R7-22: rpc_guarded() already verified (session_id, login_id) before degrading on -32011; never degrade blindly here!
             r.status = OrderOutcome::Rejected;
             r.message = prefix + "委託未送出（送單前置檢查未通過）" + detail;
             break;
@@ -387,7 +373,7 @@ BrokerOrderResult ShioajiBrokerBase::classify_place_failure(const RpcError& e, c
             r.error_code = BrokerErrorCode::RateLimited;
             break;
         case PlaceFailure::Auth:
-            degrade(prefix + "連線驗證失效，已排程自動重連" + detail, true);
+            // Only handle_session_error may invalidate a matching login.
             r.status = OrderOutcome::Rejected;
             r.message = prefix + "下單驗證未通過（未送進撮合）" + detail;
             break;
@@ -412,8 +398,22 @@ BrokerOrderResult ShioajiBrokerBase::classify_place_failure(const RpcError& e, c
 }
 
 namespace {
+bool dead_session(const RpcError& e) {
+    const auto auth = [](const auto& type) {
+        return type == "AuthError" || type == "TokenError" || type == "SessionNotEstablished" || type == "NotConnected";
+    };
+    const auto& mro = field(e.data, "exc_mro");
+    const auto code = wire_int(field(e.data, "status_code"));
+    if (e.code == -32011 || e.code == 401 || e.code == 403 || code == 401 || code == 403 ||
+        field(e.data, "session_invalid") == true || auth(e.exc_type()) ||
+        (mro.is_array() && std::any_of(mro.begin(), mro.end(), auth))) return true;
+    const auto msg = core::text::ascii_lower(e.message);
+    return core::text::contains(msg, "token is expired") || core::text::contains(msg, "sessionnotestablished") ||
+           core::text::contains(msg, "session not established") || core::text::contains(msg, "notconnected");
+}
 
 bool is_non_retryable_settlement_error(const RpcError& e) {
+    if (dead_session(e)) return true;
     switch (e.code) {
         case -32602: case -32011: case -32020: case -32021: case -32022: case -32004: case -32003:
             return true;
@@ -432,9 +432,7 @@ bool is_non_retryable_settlement_error(const RpcError& e) {
     };
     if (is_perm_name(e.exc_type())) return true;
     if (const FeedJson& m = field(e.data, "exc_mro"); m.is_array()) {
-        for (const auto& n : m) {
-            if (n.is_string() && is_perm_name(n.get_ref<const std::string&>())) return true;
-        }
+        for (const auto& n : m) if (n.is_string() && is_perm_name(n.get_ref<const std::string&>())) return true;
     }
     return false;
 }
@@ -453,11 +451,8 @@ bool should_retry_settlement_rpc(const RpcError& e) {
 
 std::string format_settlement_rpc_error(const RpcError& e, const std::function<std::string(std::string_view)>& scrub) {
     const std::string cls = e.exc_type();
-    if (e.timeout) {
-        return cls.empty() ? std::string("查詢逾時") : ("查詢逾時（" + cls + "）");
-    }
-    std::string prefix;
-    if (!cls.empty()) prefix = cls;
+    if (e.timeout) return cls.empty() ? std::string("查詢逾時") : ("查詢逾時（" + cls + "）");
+    std::string prefix = cls;
     if (const FeedJson& s = field(e.data, "status_code"); s.is_number_integer()) {
         prefix += (prefix.empty() ? "HTTP " : " HTTP ") + std::to_string(s.get<std::int64_t>());
     }
@@ -540,6 +535,10 @@ std::pair<bool, std::vector<FeedJson>> ShioajiBrokerBase::refresh_trades(std::in
         return {false, {}};
     }
     if (!r) {
+        if (field(r.error().data, "has_incomplete_batch") == true) {
+            has_incomplete_batch_ = true;
+            pending_report_wm_.reset();
+        }
         const std::string why =
             r.error().code == -32025
                 ? "委託查詢排隊逾時，系統仍保持連線並將於下個週期自動重對帳"
@@ -550,30 +549,58 @@ std::pair<bool, std::vector<FeedJson>> ShioajiBrokerBase::refresh_trades(std::in
         if (out_err != nullptr) *out_err = last_error_;
         return {false, {}};
     }
-    const std::string want_type = account_kind() == "us" ? "H" : "S";
-    std::vector<FeedJson> ours;
-    std::map<std::string, BrokerTradeStatus> fresh;
-    for (const FeedJson& t : field(*r, "trades")) {
-        const FeedJson& acct_obj = field(field(field(t, "trade"), "order"), "account");
-        const std::string acct = wire_str(field(acct_obj, "account_id"));
-        const std::string atype = core::text::ascii_upper(wire_str(field(acct_obj, "account_type")));
-        if (!atype.empty() && atype != want_type) continue;  // D05-P2: cross S/H isolation on shared session
-        if (!broker_account_id_.empty() && !acct.empty() && acct != broker_account_id_) continue;  // other account
-        ours.push_back(t);
-        if (auto st = parse_trade(t)) {
-            if (is_terminal(st->status) && !st->price_is_tentative) active_ids_.erase(st->broker_order_id);
-            else active_ids_.insert(st->broker_order_id);
-            fresh[st->broker_order_id] = *st;
+    const FeedJson& raw_trades = field(*r, "trades");
+    if (!raw_trades.is_array()) {
+        has_incomplete_batch_ = true;
+        pending_report_wm_.reset();
+        note_sync_failure("券商委託清單回傳格式異常（非陣列）");
+        if (out_err != nullptr) *out_err = last_error_;
+        return {false, {}};
+    }
+    ShioajiTradeBatch batch;
+    const bool tw = account_kind() != "us";
+    const bool allow_status_id = tw && deps_.sidecar->kind() != ShioajiTransportKind::Http;
+    const auto& partial = field(*r, "has_incomplete_batch");
+    batch.incomplete = (!partial.is_null() && partial != false) || (r->contains("complete") && field(*r, "complete") != true);
+    for (const FeedJson& t : raw_trades) {
+        batch.append(t, tw, allow_status_id, broker_account_id_, broker_id_, [this](const FeedJson& w) { return parse_trade(w); });
+    }
+    batch.check_prices(cached_trades_by_id_, ambiguous_trade_ids_);
+    batch.check_prices(omitted_trade_prices_, {});
+    for (const auto& [oid, vec] : batch.by_id) {
+        bool all_clean_terminal = !batch.ambiguous.contains(oid);
+        for (const auto& st : vec) {
+            if (!is_terminal(st.status) || st.price_is_tentative ||
+                (st.filled_qty.is_positive() && !st.exact_cum_gross.has_value())) {
+                all_clean_terminal = false;
+                break;
+            }
+        }
+        if (all_clean_terminal) active_ids_.erase(oid);
+        else active_ids_.insert(oid);
+    }
+    // R12-10: commit staged per-broker caches (e.g. TW lot_mult_) ONLY after full row & batch ambiguity validation!
+    on_trades_batch_validated(batch.rows, batch.by_id, batch.ambiguous);
+    // active_ids_ controls idle probing only. Keep terminal observations for later price comparisons.
+    omitted_trade_prices_ = batch.omitted_prices(cached_trades_by_id_, ambiguous_trade_ids_);
+    cached_trades_by_id_ = std::move(batch.by_id);
+    // A foreign-only ID has no matching target. Never route it through the missing-ID cancel fallback.
+    for (const auto& id : batch.other_account_ids) cached_trades_by_id_.try_emplace(id);
+    ambiguous_trade_ids_ = std::move(batch.ambiguous);
+    has_incomplete_batch_ = batch.incomplete;
+    if (batch.incomplete) {
+        pending_report_wm_.reset();
+        trades_dirty_ = true;
+    } else if (const FeedJson& rwm = field(*r, "report_watermark"); rwm.is_object()) {
+        const auto sg = wire_int(field(rwm, "sse_gen"));
+        const auto wm = wire_int(field(rwm, "watermark"));
+        if (sg && *sg >= 0 && wm && *wm >= 0) {
+            pending_report_wm_ = std::make_pair(static_cast<std::uint64_t>(*sg), static_cast<std::uint64_t>(*wm));
         }
     }
-    for (auto it = active_ids_.begin(); it != active_ids_.end();) {
-        if (fresh.count(*it) == 0) it = active_ids_.erase(it);
-        else ++it;
-    }
-    cached_updates_ = std::move(fresh);
-    last_trade_poll_mono_ = deps_.clock.now_mono_ms();
+    if (!batch.incomplete) last_trade_poll_mono_ = deps_.clock.now_mono_ms();
     mark_healthy();
-    return {true, std::move(ours)};
+    return {true, std::move(batch.rows)};
 }
 
 void ShioajiBrokerBase::ensure_trades_fresh_or_throw(const char* action_zh) {
@@ -599,44 +626,92 @@ void ShioajiBrokerBase::ensure_trades_fresh_or_throw(const char* action_zh) {
     throw std::runtime_error(label() + " 暫時無法" + action_zh + "，將於下個週期自動重對帳");
 }
 
-std::map<std::string, BrokerTradeStatus> ShioajiBrokerBase::sync_open_orders(const std::vector<std::string>& ids,
-                                                                               bool force) {
-    std::map<std::string, BrokerTradeStatus> out;
+std::map<std::string, std::vector<BrokerTradeStatus>> ShioajiBrokerBase::sync_open_orders_multi(
+    const std::vector<std::string>& ids, bool force) {
+    std::map<std::string, std::vector<BrokerTradeStatus>> out;
     if (ids.empty()) return out;
+    const auto now = deps_.clock.now_utc_ms();
+    const auto today = core::to_iso(account_kind() == "us" ? core::to_new_york(now).local.date
+                                                            : core::to_taipei(now).local.date);
+    auto collect_locked = [&](bool only_if_all_ready) -> bool {
+        out.clear();
+        for (const auto& id : ids) {
+            const auto it = cached_trades_by_id_.find(id);
+            const bool is_amb = ambiguous_trade_ids_.count(id) != 0;
+            if (only_if_all_ready) {
+                if (is_amb || it == cached_trades_by_id_.end() || it->second.empty()) return false;
+                for (const auto& st : it->second) {
+                    // A requested same-day fill may be repriced even at unchanged volume. A cached
+                    // candidate also cannot count as the independent observation needed to confirm it.
+                    if (st.price_is_tentative || st.price_conflict || st.identity_conflict || st.deal_conflict ||
+                        st.status_detail == kPartialWithoutFill || needs_price_poll(st) ||
+                        (st.status == TradeStatus::Filled && st.trade_date_ymd == today)) return false;
+                }
+            }
+            if (is_amb) {
+                out[id] = {make_ambiguous_trade_status(id, "券商委託資料異常或同號重複，已隔離該單待核對")};
+            } else if (it != cached_trades_by_id_.end() && !it->second.empty()) {
+                out[id] = it->second;
+            }
+        }
+        return true;
+    };
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         // V-P1-15: NEVER return an empty map when disconnected or sync fails — silent {} triggers false vanished-order
         // NeedsReview and premature tentative-fill finalization when reconnect_thread_ restores connected_=true!
         if (!connected_ || session_id_.empty()) throw std::runtime_error(label() + " 尚未連線，無法同步在途委託狀態");
-        const bool fresh_enough =
-            !force && !trades_dirty_ && deps_.clock.now_mono_ms() - last_trade_poll_mono_ < 25'000;
-        if (fresh_enough) {
-            bool all = true;
-            for (const auto& id : ids) {
-                const auto it = cached_updates_.find(id);
-                if (it == cached_updates_.end() || it->second.price_is_tentative) all = false;
-                else out[id] = it->second;
-            }
-            if (all) return out;
-            out.clear();
-        }
+        // P1-09: never serve cached trades on HTTP transport without letting native ADR 0003 continuity check run!
+        const bool fresh_enough = deps_.sidecar->kind() != ShioajiTransportKind::Http && !force && !trades_dirty_ &&
+                                  deps_.clock.now_mono_ms() - last_trade_poll_mono_ < 25'000;
+        if (fresh_enough && collect_locked(true)) return out;
+        out.clear();
     }
     ensure_trades_fresh_or_throw("同步在途委託狀態");
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!connected_ || session_id_.empty()) throw std::runtime_error(label() + " 連線已中斷，無法同步在途委託狀態");
-    for (const auto& id : ids) {
-        if (const auto it = cached_updates_.find(id); it != cached_updates_.end()) out[id] = it->second;
+    (void)collect_locked(false);
+    return out;
+}
+
+std::map<std::string, BrokerTradeStatus> ShioajiBrokerBase::sync_open_orders(const std::vector<std::string>& ids,
+                                                                               bool force) {
+    auto multi = sync_open_orders_multi(ids, force);
+    std::map<std::string, BrokerTradeStatus> out;
+    const bool is_tw = (account_kind() != "us");
+    for (auto& [id, vec] : multi) {
+        if (auto sel = select_trade_for_hint(id, vec, false, nullptr, is_tw)) out.emplace(id, std::move(*sel));
     }
     return out;
 }
 
 std::optional<BrokerTradeStatus> ShioajiBrokerBase::get_order_status(const std::string& id) {
+    return lookup_order_status_with_hint(id, {}).trade;
+}
+
+std::optional<BrokerTradeStatus> ShioajiBrokerBase::get_order_status_with_hint(const std::string& id,
+                                                                               const CancelTargetHint& hint) {
+    return lookup_order_status_with_hint(id, hint).trade;
+}
+
+OrderLookupResult ShioajiBrokerBase::lookup_order_status_with_hint(const std::string& id, const CancelTargetHint& hint) {
     try {
-        auto m = sync_open_orders({id}, true);
-        const auto it = m.find(id);
-        return it == m.end() ? std::nullopt : std::optional<BrokerTradeStatus>(it->second);
+        ensure_trades_fresh_or_throw("查詢委託狀態");
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (!connected_ || session_id_.empty()) return {OrderLookupReason::OfflineUnavailable, {}};
+        const auto it = cached_trades_by_id_.find(id);
+        if (it == cached_trades_by_id_.end())
+            return {has_incomplete_batch_ ? OrderLookupReason::IdentityConflict : OrderLookupReason::NotFoundOnline, {}};
+        auto row = select_trade_for_hint(id, it->second, ambiguous_trade_ids_.contains(id), &hint, account_kind() != "us");
+        if (!row) return {OrderLookupReason::HintMismatch, {}};
+        // A disputed price alone leaves the identity and execution quantity usable for cancellation.
+        const bool conflict = row->identity_conflict || row->deal_conflict || row->deal_data_anomaly ||
+                              row->status_detail == kPartialWithoutFill;
+        return {conflict ? OrderLookupReason::IdentityConflict : OrderLookupReason::Found, std::move(row)};
     } catch (const std::exception&) {
-        return std::nullopt;
+        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (connected_ && has_incomplete_batch_) return {OrderLookupReason::IdentityConflict, {}};
+        return {OrderLookupReason::OfflineUnavailable, {}};
     }
 }
 
@@ -644,50 +719,82 @@ std::vector<BrokerTradeStatus> ShioajiBrokerBase::list_all_trades() {
     ensure_trades_fresh_or_throw("取得券商委託清單");
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!connected_ || session_id_.empty()) throw std::runtime_error(label() + " 連線已中斷，無法取得券商委託清單");
+    if (has_incomplete_batch_) throw std::runtime_error("券商委託清單不完整，無法確認缺漏委託");
     std::vector<BrokerTradeStatus> out;
-    for (const auto& [id, st] : cached_updates_) out.push_back(st);
+    for (const auto& [id, vec] : cached_trades_by_id_) {
+        if (ambiguous_trade_ids_.count(id) != 0) {
+            out.push_back(make_ambiguous_trade_status(id, "券商委託資料異常或同號重複，已隔離該單待核對"));
+            continue;
+        }
+        for (const auto& st : vec) out.push_back(st);
+    }
     return out;
 }
 
-std::pair<bool, std::string> ShioajiBrokerBase::cancel_order(const std::string& id) {
-    {
+void ShioajiBrokerBase::set_kill_latch_handle(std::shared_ptr<const std::atomic<bool>> latch) {
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    kill_latch_ = std::move(latch);
+}
+
+void ShioajiBrokerBase::notify_kill_state(bool active, std::uint64_t seq) noexcept {
+    try { if (deps_.sidecar) deps_.sidecar->set_kill_gate(account_kind(), active, seq); } catch (...) {}
+}
+
+bool ShioajiBrokerBase::is_kill_latched() const noexcept {
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return kill_latch_ && kill_latch_->load(std::memory_order_acquire);
+}
+
+void ShioajiBrokerBase::handle_session_error(const RpcError& e, const std::string& sid, std::optional<std::int64_t> login) {
+    if (!dead_session(e)) return;
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!connected_ || session_id_ != sid || (login && *login != login_id_)) return;
+    // One immediate slot per outage. A login that fails its recovery sync is still the same outage.
+    if (session_invalid_epoch_ == recovered_session_epoch_) immediate_reconnect_pending_ = true;
+    ++session_invalid_epoch_;
+    force_next_open_ = true;
+    trades_dirty_ = true;
+    if (field(e.data, "has_incomplete_batch") == true) has_incomplete_batch_ = true;
+    pending_report_wm_.reset();
+    degrade(label() + "連線驗證已失效，系統將自動重新登入並核對委託。請勿重複下單。", true);
+}
+
+RpcResult ShioajiBrokerBase::rpc(const std::string& method, FeedJson params, int timeout_ms) {
+    const auto generation = gen_.load();
+    const std::string req_sid = wire_str(field(params, "session_id"));
+    const auto req_lid = wire_int(field(params, "login_id"));
+    RpcResult r = deps_.sidecar->call(method, std::move(params), timeout_ms);
+    // M5-Fix P2-10: an RPC error text reaches order notes / events / the broker status (strict JSON): valid UTF-8 only
+    if (!r && !core::text::valid_utf8(r.error().message)) r.error().message = core::text::sanitize_utf8(r.error().message);
+    if (!r && !req_sid.empty()) {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (!connected_ || session_id_.empty()) return {false, label() + " Shioaji 尚未連線，無法撤單"};
+        if (gen_.load() == generation) handle_session_error(r.error(), req_sid, req_lid);
     }
-    if (const auto cur = get_order_status(id)) {
-        if (cur->status == TradeStatus::Filled) return {false, "委託 " + id + " 已全部成交，無法撤單"};
-        if (cur->status == TradeStatus::Cancelled || cur->status == TradeStatus::Rejected) {
-            const std::lock_guard<std::recursive_mutex> lock(mutex_);
-            active_ids_.erase(id);
-            return {true, label() + "委託 " + id + " 已處於撤單／拒單終態"};
-        }
+    return r;
+}
+
+RpcResult ShioajiBrokerBase::rpc_guarded(const std::string& method, FeedJson params, int timeout_ms) {
+    std::shared_ptr<const std::atomic<bool>> latch;
+    { const std::lock_guard<std::recursive_mutex> lock(mutex_); latch = kill_latch_; }
+    if (latch && latch->load(std::memory_order_acquire)) {
+        RpcError e;
+        e.code = -32026;
+        e.method = method;
+        e.message = "全域急停（Kill Switch）已啟動，已於送出前攔截";
+        e.data = FeedJson{{"outcome_unknown", false}, {"exc_type", "KillSwitchError"},
+                          {"exc_mro", FeedJson::array({"KillSwitchError"})}, {"retryable", false}};
+        return tl::unexpected(std::move(e));
     }
-    FeedJson p;
-    {
+    const auto generation = gen_.load();
+    const std::string req_sid = wire_str(field(params, "session_id"));
+    const auto req_lid = wire_int(field(params, "login_id"));
+    RpcResult r = deps_.sidecar->call_guarded(method, std::move(params), timeout_ms, std::move(latch));
+    if (!r && !core::text::valid_utf8(r.error().message)) r.error().message = core::text::sanitize_utf8(r.error().message);
+    if (!r && !req_sid.empty()) {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
-        trades_dirty_ = true;
-        p = session_params();
-        p["order_id"] = id;
-        p["account"] = account_kind();
-        p["timeout_ms"] = 22'000;     // V-P1-14: strictly < kRpcCancelTimeoutMs (25s) so C++ never times out early
-        p["max_queue_ms"] = 12'000;   // survive queued behind order.sync while leaving >= 10s for SDK cancel
+        if (gen_.load() == generation) handle_session_error(r.error(), req_sid, req_lid);
     }
-    auto r = rpc("order.cancel", std::move(p), kRpcCancelTimeoutMs);
-    if (!r) {
-        if (r.error().code == -32021) return {false, "找不到" + label() + "委託單 " + id};
-        return {false, label() + "撤單失敗：" + r.error().message};
-    }
-    const auto [resp_ok, resp_msg] = inspect_cancel_response(*r);
-    if (const auto after = get_order_status(id)) {  // second verification against a fresh broker snapshot
-        if (after->status == TradeStatus::Filled) return {false, "撤單瞬間委託 " + id + " 已成交，將改以成交入帳"};
-        if (after->status == TradeStatus::Cancelled || after->status == TradeStatus::Rejected) {
-            const std::lock_guard<std::recursive_mutex> lock(mutex_);
-            active_ids_.erase(id);
-            return {true, label() + "已確認撤銷委託單 " + id};
-        }
-    }
-    if (resp_ok == false) return {false, label() + "撤單遭拒：" + (resp_msg.empty() ? std::string("券商回報撤單失敗") : resp_msg)};
-    return {true, "已向" + label() + "送出撤單請求 " + id + "（等待交易所確認撤銷）"};
+    return r;
 }
 
 }  // namespace gt::broker

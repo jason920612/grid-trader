@@ -31,6 +31,7 @@
 #include "api/quote_push_hub.hpp"
 #include "api/screener_service.hpp"
 #include "api/static_files.hpp"
+#include "broker/shioaji_transport.hpp"
 #include "core/clock.hpp"
 #include "core/enums.hpp"
 #include "core/log.hpp"
@@ -39,6 +40,7 @@
 #include "storage/instance_lock.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -46,6 +48,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace asio {
 class thread_pool;
@@ -70,6 +73,8 @@ struct AppServerConfig {
     std::optional<std::filesystem::path> static_dir;  // frontend/dist
     std::filesystem::path sidecar_dir;                // broker_sidecar/ (sidecar.py)
     std::filesystem::path python_bin;                 // interpreter of the sidecars
+    broker::ShioajiTransportKind shioaji_transport{broker::ShioajiTransportKind::Python};
+    std::filesystem::path shioaji_bin;                // official standalone Rust shioaji binary (--shioaji-transport=http)
     core::EvalMode eval_mode{core::EvalMode::Poll10s};
     std::int64_t poll_interval_ms{10'000};
     bool monitor{true};
@@ -118,6 +123,8 @@ private:
     feeds::MarketDataProvider* market_data_for(core::BrokerType a);
     void on_engine_event(const engine::EngineEvent& e);
     void refresh_telegram_credentials();
+    void start_calendar_sync();
+    void stop_calendar_sync();
 
     AppServerConfig cfg_;
     storage::InstanceLock instance_lock_;  // M4-Fix-2 P1-20: taken before ANY other member touches data_dir
@@ -153,6 +160,10 @@ private:
     std::atomic<std::int64_t> monitor_started_utc_ms_{0};
     std::atomic<bool> stopped_{false};
     std::mutex stop_mu_;
+    std::mutex cal_mu_;
+    std::condition_variable cal_cv_;
+    bool cal_stop_{false};
+    std::thread cal_thread_;
 };
 
 }  // namespace gt::api

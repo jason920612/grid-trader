@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react'
 import type { AccountSummary, BrokerType, GlobalLiveSummary } from '../types'
+import { accountProtection, formatMonitorStatusZh } from '../utils/cashDisplay'
+import { orderNotice } from '../utils/orderNotice'
 import { useBackHandler } from '../utils/backStack'
 import { GlobalLiveBreakdown } from './GlobalLiveBreakdown'
 import {
@@ -209,7 +211,7 @@ export function AccountSwitcher({
 
   // P1-5: Exclude killed accounts from green "背景保護中" indicator!
   const otherMonitored = accounts.filter(
-    (a) => a.account_id !== currentAccountId && a.is_monitored_in_background && !a.kill_switch
+    (a) => a.account_id !== currentAccountId && accountProtection(a) === '背景保護中'
   )
   const otherAlertsCount = accounts
     .filter((a) => a.account_id !== currentAccountId)
@@ -309,6 +311,7 @@ export function AccountSwitcher({
   const renderAccountCard = (acct: AccountSummary) => {
     const st = ACCOUNT_STYLES[acct.account_id] || ACCOUNT_STYLES.paper
     const isSelected = acct.account_id === currentAccountId
+    const protection = accountProtection(acct)
     const isBusy = switchingId === acct.account_id
     const isSim = Boolean(acct.is_simulation || isSimAccount(acct.account_id))
     const ccy = acct.currency || accountCurrency(acct.account_id)
@@ -358,32 +361,31 @@ export function AccountSwitcher({
                 <Check className="h-3 w-3" /> 目前檢視
               </span>
             )}
-            {acct.is_monitored_in_background && (
+            {protection === '背景保護中' && (
               <span className="inline-flex items-center gap-1 rounded-full bg-[#00B578]/15 px-2 py-0.5 text-[10px] font-semibold text-[#00B578]">
                 <ShieldCheck className="h-3 w-3" /> 背景保護中
               </span>
             )}
-            {acct.kill_switch && (
+            {protection?.startsWith('急停中') && (
               <span className="inline-flex items-center gap-1 rounded-full bg-[#F23645]/20 px-2 py-0.5 text-[10px] font-bold text-[#FF6B77]">
                 <ShieldAlert className="h-3 w-3" />{' '}
-                {acct.kill_switch_in_memory_only ? '急停(記憶體鎖)' : '急停中'}
+                {protection}
               </span>
             )}
-            {!acct.kill_switch &&
-              (acct.kill_switch_unknown || acct.kill_switch_state === 'unknown') && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-300">
-                  <AlertTriangle className="h-3 w-3" /> 急停狀態未知
-                </span>
-              )}
+            {protection === '急停狀態未知' && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+                <AlertTriangle className="h-3 w-3" /> 急停狀態未知
+              </span>
+            )}
             {(acct.summary_error ||
               acct.monitor_status === 'error' ||
               acct.monitor_status === 'timeout' ||
               acct.monitor_status === 'stale') && (
               <span
                 className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-300"
-                title={acct.summary_error || acct.monitor_last_error || acct.monitor_status}
+                title={orderNotice(acct.summary_error || acct.monitor_last_error, undefined, formatMonitorStatusZh(acct.monitor_status))}
               >
-                <AlertTriangle className="h-3 w-3" /> 異常 ({acct.summary_error ? 'DB' : acct.monitor_status})
+                <AlertTriangle className="h-3 w-3" /> {acct.summary_error ? '帳戶資料讀取異常' : formatMonitorStatusZh(acct.monitor_status)}
               </span>
             )}
           </div>
@@ -499,7 +501,7 @@ export function AccountSwitcher({
           }`}
         />
         <span className="max-w-[104px] truncate">{displayLabel}</span>
-        {curSummary?.kill_switch && (
+        {curSummary && accountProtection(curSummary)?.startsWith('急停中') && (
           <span
             data-testid="acct-switcher-kill-badge"
             className="rounded bg-[#F23645] px-1 py-0.5 text-[9px] font-bold leading-none text-white"

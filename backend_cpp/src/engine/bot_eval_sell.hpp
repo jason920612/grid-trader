@@ -17,6 +17,7 @@
 
 #include "engine/bot_eval_buy.hpp"
 
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -34,6 +35,7 @@ struct SellExec {
     std::optional<Px> price_floor;  // hard lower bound after any odd-lot book adjustment (Wave 0 P0-3)
     std::optional<Px> quote_ref;  // reference for the odd-lot book (fetched when absent)
     std::int64_t reprice_attempts{0};
+    std::function<void(const storage::OrderRecord&)> persist_pending{};
 };
 
 LegRun execute_sell_all_legs(EngineContext& ctx, OrderGateway& gw, const std::string& bot_id, const SellExec& args);

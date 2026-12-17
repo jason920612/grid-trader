@@ -14,7 +14,19 @@ import {
   isQueueRowOfInstrument,
   pickChartBot,
   stockSymbolsOfBots,
+  trancheStatusLabel,
 } from '../src/utils/botInstrument.ts'
+
+test('R30 skipped ETF tranches show permanent cancellation only for zero fills', () => {
+  const skipped = { status: 'skipped' as const, etf_basket_id: 'batch', filled_shares: 0 }
+  for (const paper of [true, false]) {
+    assert.equal(trancheStatusLabel(skipped, paper), '已取消（不自動補買）')
+    assert.equal(trancheStatusLabel({ ...skipped, filled_shares: 1 }, paper), '已略過')
+    assert.equal(trancheStatusLabel({ ...skipped, etf_basket_id: null }, paper), '已略過')
+    assert.equal(trancheStatusLabel({ ...skipped, status: 'filled', filled_shares: 5 }, paper), '已成交')
+    assert.equal(trancheStatusLabel({ ...skipped, status: 'waiting' }, paper), undefined)
+  }
+})
 
 const nvdaBot = { id: 'b-nvda', symbol: 'NVDA', custom_etf_id: null, status: 'holding' as const }
 const etfPaused = { id: 'b-etf1', symbol: 'USDEF', custom_etf_id: 'etf-1', status: 'paused' as const }

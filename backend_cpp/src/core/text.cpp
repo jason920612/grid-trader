@@ -216,7 +216,7 @@ void redact_kv_secrets(std::string& out) {
     std::size_t i = 0;
     while (i < out.size()) {
         bool matched = false;
-        if (i == 0 || (!is_ascii_alnum(out[i - 1]) && out[i - 1] != '_')) {
+        if (i == 0 || !is_ascii_alnum(out[i - 1])) {
             for (const std::string_view key : kKeys) {
                 if (i + key.size() >= out.size()) continue;
                 if (low.compare(i, key.size(), key) != 0) continue;
@@ -229,7 +229,10 @@ void redact_kv_secrets(std::string& out) {
                 const char quote = (p < out.size() && (out[p] == '"' || out[p] == '\'')) ? out[p++] : '\0';
                 std::size_t v_end = p;
                 if (quote != '\0') {
-                    while (v_end < out.size() && out[v_end] != quote) ++v_end;
+                    while (v_end < out.size() && out[v_end] != quote) {
+                        if (out[v_end] == '\\' && v_end + 1 < out.size()) ++v_end;
+                        ++v_end;
+                    }
                     if (v_end < out.size()) ++v_end;
                 } else {
                     while (v_end < out.size() && !is_token_sep(out[v_end])) ++v_end;
@@ -405,8 +408,13 @@ std::string user_facing_broker_error(std::string_view raw, bool allow_retry_hint
     if (contains(low, "caexpirederror") || contains(low, "caerror")) {
         return "永豐 CA 憑證已過期或驗證異常，請至設定更新憑證後重新連線";
     }
-    if (contains(low, "session_not_found") || contains(low, "autherror") || contains(low, "tokenerror")) {
-        return "券商連線工作階段已失效，系統將自動重新連線";
+    if (contains(low, "session_not_found") || contains(low, "autherror") || contains(low, "tokenerror") ||
+        contains(low, "token_stale") || contains(low, "x-shioaji-instance") || contains(low, "relogin_failed") ||
+        contains(low, "sidecar_exit")) {
+        return "券商連線工作階段已失效或已重啟，系統將自動重新連線並對帳";
+    }
+    if (contains(low, "haltcoverage")) {
+        return "永豐美股停牌覆蓋自動同步中，待恢復後將自動重試";
     }
     if (contains(low, "orderoutcomeunknownerror")) {
         return "券商未回傳明確下單結果（已鎖定待自動對帳，切勿重複送單）";

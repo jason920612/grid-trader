@@ -35,7 +35,7 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
         cash.json["status"] = "unverified";
         cash.json["message"] = msg;
         ctx.last_cash_report() = cash;
-        Json out = Json::object();
+        Json out{{"positions_verified", false}};
         out["last_sync_at"] = now;
         out["open_orders_count"] = open_orders.size();
         out["needs_review_count"] = needs_review.size();
@@ -60,7 +60,7 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
         cash.json["status"] = "unavailable";
         cash.json["message"] = msg;
         ctx.last_cash_report() = cash;
-        Json out = Json::object();
+        Json out{{"positions_verified", false}};
         out["last_sync_at"] = now;
         out["open_orders_count"] = open_orders.size();
         out["status"] = "unavailable";
@@ -81,13 +81,14 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
     }
     const std::optional<bool> prefetched_pos_ok = positions ? std::optional<bool>(pos_res.mismatches.empty()) : std::optional<bool>(false);
     CashReport cash = build_cash_report(ctx, s, open_orders.size(), needs_review.size(), prefetched_pos_ok, pos_res.checked);
-    Json out = Json::object();
+    Json out{{"positions_verified", false}};
     out["last_sync_at"] = now;
     out["open_orders_count"] = open_orders.size();
-    if (!positions && !cash.supported) {
+    out["positions_verified"] = positions.has_value();
+    if (!positions && !cash.supported && (prof.paper || !ctx.broker().supports_live_balance_check())) {
         const std::string st = prof.paper ? "paper_simulated" : "unavailable";
         const std::string msg = prof.paper ? "模擬盤本機撮合，免外部券商對帳"
-                                           : "尚未連線至券商 API 或目前帳戶未提供庫存／" + std::string(prof.currency()) + " 餘額查詢";
+                                           : "暫時查不到券商庫存與餘額。帳款維持原狀，系統會自動重查，請確認券商連線。";
         cash.status = st;
         cash.json["status"] = st;
         cash.json["message"] = msg;
@@ -102,11 +103,14 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
     const std::size_t checked = pos_res.checked;
     const bool cash_mismatch = cash.status == "mismatch";
     const bool using_fallback = cash.json.value("settlement_fallback", false);
+    const bool pending = !prof.paper && !positions;
     const bool overall = !mismatches.empty() || cash_mismatch || !needs_review.empty();
     std::vector<std::string> parts;
     if (!needs_review.empty()) parts.push_back("待人工核對跨日委託 " + std::to_string(needs_review.size()) + " 筆");
     if (!mismatches.empty()) {
         parts.push_back("庫存不符 " + std::to_string(mismatches.size()) + " 檔");
+    } else if (pending) {
+        parts.push_back("庫存待券商確認（系統將自動重查）");
     } else if (positions) {
         parts.push_back("庫存一致（" + std::to_string(checked) + " 檔）");
     }
@@ -122,11 +126,13 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
     }
     std::string summary;
     for (std::size_t i = 0; i < parts.size(); ++i) summary += (i == 0 ? "" : "｜") + parts[i];
-    out["status"] = overall ? "mismatch" : "matched";
+    const bool unverified = pending || cash.status == "unverified" ||
+                            (!prof.paper && ctx.broker().supports_live_balance_check() && !cash.supported);
+    out["status"] = overall ? "mismatch" : unverified ? "unverified" : "matched";
     out["needs_review_count"] = needs_review.size();
     out["mismatches"] = mismatches;
     out["cash"] = cash.json;
-    out["message"] = std::string(overall ? "⚠️ 券商 API 對帳異常：" : (cash.status == "unverified" ? "券商 API 對帳（未交割明細暫無法確認）：" : "券商 API 對帳一致：")) +
+    out["message"] = std::string(overall ? "券商對帳有差異，請核對成交與餘額。" : (unverified ? "對帳尚未完成。" : "券商對帳一致。")) +
                      summary;
     if (overall) ctx.emit(make_event("account_mismatch", out));
     if (ctx.cash_block().active && cash.supported && cash.status != "unverified") check_cash_block_recovery_after_pool_change(ctx);
@@ -134,10 +140,34 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
 }
 
 // M4-C2: the last report is kept for GET /api/dashboard (strategy_engine._last_reconciliation).
-Json reconcile_positions(EngineContext& ctx) {
-    Json r = reconcile_positions_unrecorded(ctx);
-    ctx.runtime().last_reconciliation = r;
+static Json publish_reconciliation(EngineContext& ctx, Json r) {
+    auto& prev = ctx.runtime().last_reconciliation;
+    if (!ctx.profile().paper) {
+        if (r.value("positions_verified", false)) r["last_verified_at"] = r.at("last_sync_at");
+        else if (prev.is_object() && prev.contains("last_verified_at")) r["last_verified_at"] = prev.at("last_verified_at");
+        else if (prev.is_object() && prev.value("positions_verified", false) && prev.contains("last_sync_at"))
+            r["last_verified_at"] = prev.at("last_sync_at");
+    }
+    prev = r;
+    ctx.touch();
     return r;
+}
+
+Json invalidate_reconciliation(EngineContext& ctx, const std::string& message) {
+    ctx.runtime().last_reconcile_mono.reset();
+    return publish_reconciliation(ctx, Json{{"last_sync_at", ctx.now_iso()}, {"status", "unavailable"},
+        {"positions_verified", false}, {"mismatches", Json::array()}, {"message", message}});
+}
+
+Json reconcile_positions(EngineContext& ctx) {
+    Json r;
+    try {
+        r = reconcile_positions_unrecorded(ctx);
+    } catch (const std::exception&) {
+        r = Json{{"status", "unavailable"}, {"positions_verified", false}, {"last_sync_at", ctx.now_iso()},
+                 {"mismatches", Json::array()}, {"message", "庫存與資金對帳尚未完成，請重新同步。"}};
+    }
+    return publish_reconciliation(ctx, std::move(r));
 }
 
 }  // namespace gt::engine

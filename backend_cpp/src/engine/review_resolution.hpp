@@ -31,8 +31,14 @@ struct ReviewRequest {
     std::optional<Money> fee;
     std::string broker_order_id;
     std::string idempotency_key;
+    bool fee_only{false};
+    std::optional<Json> expected_revision{};
 };
 
+inline constexpr auto kReversedReview = "此筆本機人工補登已沖銷，未重複入帳。請重新整理，核對帳務後使用新的操作識別碼。";
+std::string review_request_digest(const ReviewRequest& req);
+Json review_revision(const storage::OrderRecord& row);
+std::string verify_review_at_broker(EngineContext& ctx, const storage::OrderRecord& o, const ReviewRequest& req);
 Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req);
 
 }  // namespace gt::engine

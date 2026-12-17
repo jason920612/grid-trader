@@ -30,7 +30,7 @@ storage::QueuedCompensationOrder new_etf_comp(EngineContext& ctx, const storage:
 EngineEvent queue_etf_basket(EngineContext& ctx, const storage::BotConfig& bot, storage::LegType kind, std::int64_t index,
                              core::Action action, const std::vector<std::pair<std::string, Shares>>& qtys, const EtfMarket& m,
                              const std::string& reason, const storage::AppSettings* s_in = nullptr);
-std::vector<EngineEvent> queue_etf_gaps(EngineContext& ctx, const std::string& bot_id);
+std::vector<EngineEvent> queue_etf_gaps(EngineContext& ctx, const std::string& bot_id, const std::string& only_basket = {});
 // Queued ETF-bot rows (custom_etf_id set) due now; `force` ignores retry times (simulated open).
 std::vector<EngineEvent> process_etf_bot_compensations(EngineContext& ctx, OrderGateway& gw, bool force);
 

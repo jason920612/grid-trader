@@ -11,6 +11,7 @@
 
 namespace gt::engine {
 
+Json invalidate_reconciliation(EngineContext& ctx, const std::string& message);
 Json reconcile_positions(EngineContext& ctx);
 
 }  // namespace gt::engine

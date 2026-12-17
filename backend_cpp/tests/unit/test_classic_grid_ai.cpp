@@ -415,8 +415,7 @@ TEST_SUITE("stage2_3_classic_grid_ai") {
         e.ledger->set_kv(std::string(engine::kPositionProtectionKvPrefix) + "NVDA", engine::encode_protection_plan(plan).dump(), e.ctx->now_iso());
 
         // Mock SL first 50-share fill immediately while TP1 stays CancelPending
-        e.mock->results.push_back(m4a::result(broker::OrderOutcome::Filled, "BRK-SL1", "filled",
-                                              broker::BrokerErrorCode::None, px("90")));
+        e.mock->results.push_back(m4a::filled_result("BRK-SL1", "NVDA", core::Action::Sell, core::Shares::of(50), px("90"), e.clock.now_utc_ms()));
         (void)engine::evaluate_position_protections(*e.ctx, *e.gw, "NVDA");
         CHECK(e.mock->cancel_calls == 1);  // OCO cancelled TP1
         REQUIRE(e.mock->placed.size() == 1U);
@@ -435,8 +434,7 @@ TEST_SUITE("stage2_3_classic_grid_ai") {
         tp_upd->status = core::OrderStatus::Cancelled;
         e.ledger->save_order(*tp_upd);
         (void)engine::reconcile_position_protections(*e.ctx, "NVDA");
-        e.mock->results.push_back(m4a::result(broker::OrderOutcome::Filled, "BRK-SL2", "filled",
-                                              broker::BrokerErrorCode::None, px("89")));
+        e.mock->results.push_back(m4a::filled_result("BRK-SL2", "NVDA", core::Action::Sell, core::Shares::of(50), px("89"), e.clock.now_utc_ms()));
         (void)engine::evaluate_position_protections(*e.ctx, *e.gw, "NVDA");
         REQUIRE(e.mock->placed.size() == 2U);
         CHECK(e.mock->placed[1].quantity == core::Shares::of(50));

@@ -21,6 +21,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 from ..brokers.base import (
+    fresh_us_source,
+    fresh_tw_source,
     BROKER_ERROR_CLOSING_AUCTION,
     ORDER_DETAIL_INACTIVE_PENDING,
     BrokerOrderResult,
@@ -28,6 +30,8 @@ from ..brokers.base import (
 )
 from ..database import utc_now_iso
 from ..models import BotConfig, OrderRecord, Quote
+from . import order_evidence as evidence
+from .spot_receipt import tw_open_time
 from .market_hours import (
     ET_TZ,
     TW_TZ,
@@ -132,9 +136,7 @@ class P0GuardsMixin:
     # ---------------- (5) stream heartbeat exit tradability ----------------
 
     def _is_quote_exit_tradable(self, quote: Optional[Quote], session: Optional[MarketSessionInfo] = None) -> bool:
-        """Protective-exit quote check. Strict check first; otherwise accept a broker quote that is merely
-        "old" (no print for 15+ min / no print yet today) when the broker stream is alive and the contract is today's.
-        Halts, overrides, placeholders and a dead stream still block."""
+        """A TW stream heartbeat can support an exit only at a current, locked daily limit."""
         if quote is None:
             return False
         sess = session or self.get_market_session()  # type: ignore[attr-defined]
@@ -146,7 +148,16 @@ class P0GuardsMixin:
             return False
         if quote.source not in ("shioaji_tw", "shioaji_us"):
             return False
+        if quote.source == "shioaji_us" and not fresh_us_source(quote):
+            return False
         try:
+            if quote.source == "shioaji_tw":
+                if not fresh_tw_source(quote):
+                    return False
+                down, up = self.broker.get_price_limits(quote.symbol)
+                if not ((quote.tw_limit_down_locked and quote.price == down)
+                        or (quote.tw_limit_up_locked and quote.price == up)):
+                    return False
             live = self.broker.quote_liveness(quote.symbol)  # type: ignore[attr-defined]
         except Exception:
             live = None
@@ -208,16 +219,28 @@ class P0GuardsMixin:
 
     # ---------------- (2) P0-7 closing auction ----------------
 
-    def _closing_auction_block(self, order_type: str, tif: str) -> Optional[BrokerOrderResult]:
+    def _closing_auction_block(self, order_type: str, tif: str, session=None, *, orig_order_type=None) -> Optional[BrokerOrderResult]:
         if self.market != "TW":  # type: ignore[attr-defined]
             return None
         try:
-            sess = self.get_market_session()  # type: ignore[attr-defined]
+            sess = session if session is not None else self.get_market_session()  # type: ignore[attr-defined]
+            closing = sess.is_closing_auction
+            if type(closing) is not bool:
+                raise ValueError("missing auction flag")
         except Exception:
-            return None
-        if not getattr(sess, "is_closing_auction", False):
-            return None
-        if order_type == "MKT" or (tif or "").upper() in ("IOC", "FOK"):
+            return BrokerOrderResult(
+                broker_order_id="", status="rejected", fill_price=None, notional_usd=0.0, fee_usd=0.0,
+                message="無法確認台股交易時段，暫停送單（未送出），待時段恢復後再試",
+                error_code=BROKER_ERROR_CLOSING_AUCTION,
+            )
+        immediate = (tif or "").upper() in ("IOC", "FOK")
+        if immediate and getattr(sess, "is_preopen_auction", False):
+            return BrokerOrderResult(
+                broker_order_id="", status="rejected", fill_price=None, notional_usd=0.0, fee_usd=0.0,
+                message="台股盤前不支援 IOC／FOK（未送出），請等待 09:00 盤中交易",
+                error_code=BROKER_ERROR_CLOSING_AUCTION,
+            )
+        if closing and (orig_order_type == "MKT" or order_type == "MKT" or immediate):
             return BrokerOrderResult(
                 broker_order_id="", status="rejected", fill_price=None, notional_usd=0.0, fee_usd=0.0,
                 message="台股 13:25–13:30 收盤集合競價期間禁止市價／IOC／FOK 委託（未送出），請改用 ROD 限價",
@@ -265,6 +288,7 @@ class P0GuardsMixin:
             )
             self.db.save_order(o)  # type: ignore[attr-defined]
             self._revert_bot_leg_after_cancel(o)  # type: ignore[attr-defined]
+            roll = self._settle_session_expiry(o)  # type: ignore[attr-defined]
         with self._bal_cache_lock:  # type: ignore[attr-defined]
             self._post_bal_snap_buy_orders.pop(o.id, None)  # type: ignore[attr-defined]
         self._invalidate_live_balance_cache()  # type: ignore[attr-defined]
@@ -284,13 +308,8 @@ class P0GuardsMixin:
                 )
             ),
         }
-        # Wave 2 (A1): the close never ends an intent — a manual limit rolls to the next real trading day
-        try:
-            roll = self._on_order_session_expired(o)  # type: ignore[attr-defined]
-            if roll:
-                ev["intent_rolled"] = roll.get("compensation") or roll.get("item")
-        except Exception:
-            logger.exception("Manual intent rollover failed for %s", o.id)
+        if roll:
+            ev["intent_rolled"] = roll.get("compensation") or roll.get("item")
         self._emit("order_expired", ev)  # type: ignore[attr-defined]
         return ev
 
@@ -319,6 +338,9 @@ class P0GuardsMixin:
             upd: Optional[BrokerOrderUpdate] = fresh.get(o.broker_order_id)
             if upd is None:
                 continue  # vanished: no proof of "unfilled at close" -> handled by the anomaly path, never expired
+            if (not self._owns_broker_account(upd, o)
+                    or not evidence.owns(o, upd, require_day=upd.sdk_report, fallback_day=self._order_et_date(o))):
+                continue  # A newer session may have reused the same broker ID.
             try:
                 ev = self._process_single_order_update(upd)  # type: ignore[attr-defined]
                 if ev:
@@ -327,7 +349,7 @@ class P0GuardsMixin:
                 logger.exception("Close-out settlement failed for %s", o.broker_order_id)
                 continue
             cur = self.db.get_order_by_id(o.id)  # type: ignore[attr-defined]
-            if cur is None or cur.status not in WORKING_STATUSES:
+            if cur is None or cur.status not in WORKING_STATUSES or not self._owns_broker_account(upd, cur):
                 continue
             if upd.status in ("submitted", "partially_filled", "unknown"):
                 events.append(self._expire_order_after_close(cur, upd.message or ""))
@@ -583,7 +605,7 @@ class P0GuardsMixin:
                 if c.target_et_date and c.target_et_date <= closed_day.isoformat():
                     rolled_ids.append({"id": c.id, "target": c.target_et_date, "scheduled": c.scheduled_open_tw})
                     c.target_et_date = nxt_s
-                    c.scheduled_open_tw = f"{nxt.strftime('%m/%d')} 08:30（休市順延）"
+                    c.scheduled_open_tw = f"{nxt:%m/%d} {tw_open_time(c.order_type, c.tif)}（休市順延）"
                     if c.rested_et_date and c.rested_et_date <= closed_day.isoformat():
                         c.rested_et_date = None
                         c.rested_during_real_rth = False
@@ -696,7 +718,8 @@ class P0GuardsMixin:
                 quantity=rem, original_trigger_price=float(o.limit_price), tif=o.tif, reason="",
                 intent_max_days=MANUAL_INTENT_MAX_DAYS, intent_origin_date=day.isoformat(),
             )
-            sched = f"{target.strftime('%m/%d')} 08:30（休市順延）" if target != day else f"{day.strftime('%m/%d')} 盤中（撤銷誤判休市）"
+            sched = (f"{target:%m/%d} {tw_open_time(base.order_type, base.tif)}（休市順延）" if target != day
+                     else f"{day:%m/%d} 盤中（撤銷誤判休市）")
             item = base.model_copy(update={
                 "id": new_id,
                 "intent_id": intent_id,

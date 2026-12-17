@@ -11,6 +11,8 @@
 #include "engine/order_cancel.hpp"
 #include "engine/order_guards.hpp"
 #include "engine/reservations.hpp"
+#include "engine/tentative_price.hpp"
+#include "engine/us_fee_timeline.hpp"
 #include "market/tick_size.hpp"
 #include "storage/codec_bot.hpp"
 #include "storage/codec_common.hpp"
@@ -187,13 +189,14 @@ ResolvedControls resolve_and_validate_controls(EngineContext& ctx, const storage
 
 struct RemapOutcome {
     std::vector<storage::ClassicGridLevel> levels;
+    std::map<std::int64_t, Money> lv_basis;
     std::int64_t mapped_holding_grids{0};
     Shares overflow_shares;
 };
 
-// Zero-orphan, penny-exact cost-basis remapping of bot.total_shares onto new_grid_prices.
+// Zero-orphan, penny-exact principal + buy-fee conservation remapping onto new_grid_prices (R9-04 + AG-R9-P1-1).
 RemapOutcome remap_levels(const std::vector<Px>& new_grid_prices, Shares per_grid_shares, Shares total_shares,
-                          Money total_cost_basis, Px avg_cost_fallback, Px ref_px) {
+                          Money total_cost_basis, Money old_fee_sum, Px ref_px) {
     RemapOutcome out;
     const std::size_t n = new_grid_prices.size() - 1;
     out.levels.reserve(n);
@@ -207,7 +210,6 @@ RemapOutcome remap_levels(const std::vector<Px>& new_grid_prices, Shares per_gri
     if (!total_shares.is_positive() || !per_grid_shares.is_positive() || n == 0) return out;
 
     Shares rem = total_shares;
-    // Pass 1: upper grids strictly above ref_px (buy_price >= ref_px && sell_price > ref_px), highest first.
     for (std::size_t k = n; k > 0 && rem.is_positive(); --k) {
         auto& lv = out.levels[k - 1];
         if (lv.buy_price >= ref_px && lv.sell_price > ref_px) {
@@ -216,7 +218,6 @@ RemapOutcome remap_levels(const std::vector<Px>& new_grid_prices, Shares per_gri
             rem = rem - give;
         }
     }
-    // Pass 2: straddling / other sellable grids (sell_price > ref_px) with room < per_grid_shares, highest first.
     for (std::size_t k = n; k > 0 && rem.is_positive(); --k) {
         auto& lv = out.levels[k - 1];
         if (lv.sell_price > ref_px && lv.holding_shares < per_grid_shares) {
@@ -225,62 +226,38 @@ RemapOutcome remap_levels(const std::vector<Px>& new_grid_prices, Shares per_gri
             rem = rem - give;
         }
     }
-    // Pass 3: if shares still remain (e.g. user reduced per_grid_shares or lowered range), attach overflow
-    // to the nearest sellable level above ref_px (or top level if entire range is below ref_px) so ZERO shares are orphaned.
     if (rem.is_positive()) {
         out.overflow_shares = rem;
         std::size_t target = n - 1;
         for (std::size_t i = 0; i < n; ++i) {
-            if (out.levels[i].sell_price > ref_px) {
-                target = i;
-                break;
-            }
+            if (out.levels[i].sell_price > ref_px) { target = i; break; }
         }
         out.levels[target].holding_shares = out.levels[target].holding_shares + rem;
         rem = Shares{};
     }
 
-    // Penny-exact cost basis conservation: keep original avg_cost when sum(notional) <= total_cost_basis
-    // (preserving exact displayed avg_cost without baking fees into entry_price); otherwise floor 2dp,
-    // and distribute the exact non-negative residual (buy fees + sub-cent rounding) into entry_fee_usd.
-    Px unit_px;
-    if (avg_cost_fallback.is_positive() &&
-        (!total_cost_basis.is_positive() || notional_2dp(avg_cost_fallback, total_shares) <= total_cost_basis)) {
-        unit_px = avg_cost_fallback;
-    } else if (total_cost_basis.is_positive()) {
-        const std::int64_t raw_per_sh = total_cost_basis.raw() / total_shares.count();
-        const std::int64_t floored_2dp = (raw_per_sh / 100) * 100;
-        if (floored_2dp > 0) unit_px = Px::from_raw(floored_2dp);
-    }
-    if (!unit_px.is_positive()) unit_px = ref_px;
-
-    Money sum_notional;
     std::vector<std::size_t> held_indices;
     for (std::size_t i = 0; i < n; ++i) {
-        if (!out.levels[i].holding_shares.is_positive()) continue;
-        out.levels[i].entry_price = unit_px;
-        sum_notional = r2(sum_notional + notional_2dp(unit_px, out.levels[i].holding_shares));
-        held_indices.push_back(i);
+        if (out.levels[i].holding_shares.is_positive()) held_indices.push_back(i);
     }
     out.mapped_holding_grids = static_cast<std::int64_t>(held_indices.size());
-
-    Money rem_fee = max_money(r2(total_cost_basis - sum_notional), Money{});
-    if (rem_fee.is_positive() && !held_indices.empty()) {
-        Shares rem_sh = total_shares;
-        for (std::size_t idx_pos = 0; idx_pos < held_indices.size(); ++idx_pos) {
-            auto& lv = out.levels[held_indices[idx_pos]];
-            Money share_fee;
-            if (idx_pos + 1 == held_indices.size() || !rem_sh.is_positive()) {
-                share_fee = rem_fee;
-            } else {
-                const std::int64_t raw = core::mul_div_or_throw(rem_fee.raw(), lv.holding_shares.count(),
-                                                                rem_sh.count(), core::Round::HalfEven);
-                share_fee = min_money(r2(Money::from_raw(raw)), rem_fee);
-            }
-            lv.entry_fee_usd = share_fee;
-            rem_fee = max_money(r2(rem_fee - share_fee), Money{});
-            rem_sh = max_shares(rem_sh - lv.holding_shares, Shares{});
-        }
+    const Money tot_basis = max_money(r2(total_cost_basis), Money{});
+    const Money tot_fee = min_money(max_money(r2(old_fee_sum), Money{}), tot_basis);
+    const Money tot_gross = max_money(r2(tot_basis - tot_fee), Money{});
+    std::int64_t cum_sh = 0;
+    Money prev_g, prev_f;
+    for (std::size_t pos = 0; pos < held_indices.size(); ++pos) {
+        const std::size_t idx = held_indices[pos];
+        auto& lv = out.levels[idx];
+        cum_sh += lv.holding_shares.count();
+        const bool last = (pos + 1 == held_indices.size());
+        const Money tg = last ? tot_gross : mul_frac_2dp(tot_gross, cum_sh, total_shares.count());
+        const Money tf = last ? tot_fee : mul_frac_2dp(tot_fee, cum_sh, total_shares.count());
+        const Money lg = r2(tg - prev_g), lf = r2(tf - prev_f);
+        prev_g = tg; prev_f = tf;
+        if (lg.is_positive()) out.lv_basis[static_cast<std::int64_t>(idx)] = lg;
+        lv.entry_price = lg.is_positive() ? per_share_2dp(lg, lv.holding_shares.count()) : ref_px;
+        lv.entry_fee_usd = lf;
     }
     return out;
 }
@@ -413,8 +390,10 @@ ClassicGridEditPreview build_edit_preview(EngineContext& ctx, const storage::Bot
             }
         } else {
             // Option A: map existing shares onto the new grid, then budget EVERY unfilled / partially filled slot!
+            Money old_fee_sum;
+            for (const auto& olv : cg.levels) old_fee_sum = r2(old_fee_sum + olv.entry_fee_usd);
             const RemapOutcome sim_rm = remap_levels(pv.grid_prices, Shares::of(q), bot.total_shares,
-                                                     bot.total_cost_basis, bot.avg_cost, ref_px);
+                                                     bot.total_cost_basis, old_fee_sum, ref_px);
             for (const auto& lv : sim_rm.levels) {
                 const std::int64_t gap = q - lv.holding_shares.count();
                 if (gap <= 0) continue;
@@ -487,8 +466,10 @@ ClassicGridEditPreview build_edit_preview(EngineContext& ctx, const storage::Bot
     // Preview share remapping (CRO-P1-03: block lowering upper_price <= ref_px while holding shares so apply never liquidates at market)
     const bool upper_below_ref_with_shares = bot.total_shares.is_positive() && pv.upper_price <= ref_px;
     if (pv.new_per_grid_shares.is_positive() && bot.total_shares.is_positive()) {
+        Money old_fee_sum;
+        for (const auto& olv : cg.levels) old_fee_sum = r2(old_fee_sum + olv.entry_fee_usd);
         const RemapOutcome rm = remap_levels(pv.grid_prices, pv.new_per_grid_shares, bot.total_shares,
-                                             bot.total_cost_basis, bot.avg_cost, ref_px);
+                                             bot.total_cost_basis, old_fee_sum, ref_px);
         pv.mapped_holding_grids = rm.mapped_holding_grids;
         pv.overflow_shares = rm.overflow_shares;
         if (upper_below_ref_with_shares) {
@@ -523,8 +504,12 @@ ClassicGridEditPreview build_edit_preview(EngineContext& ctx, const storage::Bot
         pv.warnings.push_back("機器人目前為手動暫停狀態，補買底倉將於恢復運行後執行");
     }
 
+    const bool has_pending_px = !pending_price_finalization_orders(ctx, bot.id, {}, false).empty();
+    if (has_pending_px) {
+        pv.warnings.push_back("此機器人尚有成交明細待券商確認最終價格，請待系統自動校正完成後再修改網格結構");
+    }
     pv.can_apply = !cg.exit_active && !open_snap.has_corrupt && !open_snap.any_unclear &&
-                   !upper_below_ref_with_shares &&
+                   !has_pending_px && !upper_below_ref_with_shares &&
                    pv.new_per_grid_shares.is_positive() && pv.min_profit_pct.is_positive() &&
                    pv.required_cash_usd <= pv.available_cash_usd &&
                    !(req.top_up_initial_buy && bot.buy_paused);
@@ -690,6 +675,7 @@ Json edit_classic_grid_bot(EngineContext& ctx, OrderGateway& gw, const std::stri
         if (init_unk) out["message"] = "⚠️ 參數已套用，但啟動底倉／掛單送出結果不明，請先核對委託狀態，切勿重複送出！";
         return out;
     }
+    assert_no_pending_price_finalization(ctx, bot_id, {}, false, "普通網格機器人");
     if (!pre_pv.can_apply) throw EngineError(pre_pv.warnings.empty() ? "新網格參數不符合安全修改條件" : pre_pv.warnings.front());
     for (const auto& o : pre_snap.orders) {
         if (o.status == core::OrderStatus::Submitted || o.status == core::OrderStatus::PartiallyFilled) {
@@ -723,15 +709,18 @@ Json edit_classic_grid_bot(EngineContext& ctx, OrderGateway& gw, const std::stri
         throw EngineError(final_pv.warnings.empty() ? "撤單後最新資金／持倉條件不足以套用新網格參數" : final_pv.warnings.front());
     }
 
-    const RemapOutcome remapped = remap_levels(final_pv.grid_prices, final_pv.new_per_grid_shares, bot->total_shares,
-                                               bot->total_cost_basis, bot->avg_cost, ref_px);
     const bool was_wait_cancel_pause = (bot->is_paused && bot->pause_reason.value_or("") == kEditWaitCancelReason);
     const std::string now = ctx.now_iso();
     ctx.db().atomic([&] {
         auto fresh = ctx.db().get_bot(bot_id);
         if (!fresh || !fresh->classic_grid) throw EngineError("找不到普通網格機器人");
         if (fresh->classic_grid->exit_active) throw EngineError("機器人已進入出場流程，禁止修改參數");
+        assert_no_pending_price_finalization(ctx, bot_id, {}, false, "普通網格機器人");
         auto& cg = *fresh->classic_grid;
+        Money old_fee_sum;
+        for (const auto& olv : cg.levels) old_fee_sum = r2(old_fee_sum + olv.entry_fee_usd);
+        const RemapOutcome remapped = remap_levels(final_pv.grid_prices, final_pv.new_per_grid_shares,
+                                                   fresh->total_shares, fresh->total_cost_basis, old_fee_sum, ref_px);
         fresh->name = ctrl.name;
         fresh->budget_usd = final_pv.new_budget_usd;
         fresh->slippage_limit_pct = ctrl.slippage;
@@ -743,6 +732,7 @@ Json edit_classic_grid_bot(EngineContext& ctx, OrderGateway& gw, const std::stri
         cg.per_grid_shares = final_pv.new_per_grid_shares;
         cg.grid_prices = final_pv.grid_prices;
         cg.levels = remapped.levels;
+        save_grid_edit_basis(ctx, *fresh, remapped.lv_basis);
         cg.trailing_up_enabled = ctrl.trailing_up;
         cg.trailing_up_cap_price = ctrl.trailing_up_cap_price;
         cg.trigger_price = ctrl.trigger_price;

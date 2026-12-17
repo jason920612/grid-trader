@@ -72,6 +72,21 @@ bool is_mutation_method(std::string_view method) noexcept {
     return method == "order.place" || method == "order.cancel" || method == "stock.reserve";
 }
 
+namespace {
+FeedJson unsent_data(std::string_view method) {
+    FeedJson data{{"outcome_unknown", false}};
+    if (method == "order.cancel") data["cancel_dispatched"] = false;
+    return data;
+}
+
+// Both the timer and the waiting caller can win the abort. State 2 always proves
+// that the writer never claimed the frame. A claimed write (1) remains uncertain.
+bool abort_before_write(const std::shared_ptr<std::atomic<int>>& state) {
+    int queued = 0;
+    return state && (state->compare_exchange_strong(queued, 2, std::memory_order_acq_rel) || queued == 2);
+}
+}  // namespace
+
 bool RpcError::outcome_unknown() const {
     // V-P1-6 / V-P1-3: explicit pre-send proofs (e.g. !rpc / !open before socket write, or sidecar QUEUE_EXPIRED
     // before SDK call) carry data["outcome_unknown"] = false; honor explicit boolean first, then fail closed.
@@ -94,12 +109,23 @@ struct SidecarRpc::Impl : std::enable_shared_from_this<SidecarRpc::Impl> {
     RpcSocket sock{ioc};
     std::thread net;
     std::string rbuf;
-    std::deque<std::string> wq;
+    // R7-19: atomic state (0 = queued, 1 = socket-write claimed, 2 = timed out / aborted) prevents late post-timeout writes!
+    struct QueuedWrite {
+        std::int64_t id{0};
+        std::string line;
+        std::shared_ptr<const std::atomic<bool>> kill_abort;
+        std::chrono::steady_clock::time_point deadline;
+        std::shared_ptr<std::atomic<int>> send_state;
+    };
+    std::deque<std::string> urgent_wq;  // P1-01: sys.kill_gate jumps ahead of normal queued frames
+    std::deque<QueuedWrite> wq;
+    std::string active_write;
     bool writing{false};
     struct Pending {
         std::string method;
         std::function<void(RpcResult)> done;
         std::unique_ptr<asio::steady_timer> timer;
+        std::shared_ptr<std::atomic<int>> send_state;
     };
     std::map<std::int64_t, Pending> pending;  // net thread only
     std::int64_t next_id{1};
@@ -186,6 +212,7 @@ struct SidecarRpc::Impl : std::enable_shared_from_this<SidecarRpc::Impl> {
             e.transport = true;
             e.message = why;
             e.method = p.method;
+            if (abort_before_write(p.send_state)) e.data = unsent_data(p.method);
             if (p.done) p.done(tl::unexpected(e));
         }
     }
@@ -194,7 +221,10 @@ struct SidecarRpc::Impl : std::enable_shared_from_this<SidecarRpc::Impl> {
         if (!open.exchange(false)) return;
         std::error_code ec;
         sock.close(ec);
-        if (!writing) wq.clear();
+        if (!writing) {
+            urgent_wq.clear();
+            wq.clear();
+        }
         fail_all(why);
         DisconnectHandler h;
         {
@@ -234,17 +264,64 @@ struct SidecarRpc::Impl : std::enable_shared_from_this<SidecarRpc::Impl> {
         pending.erase(it);
         if (p.timer) p.timer->cancel();
         n_resp.fetch_add(1);
-        if (msg.contains("error") && msg["error"].is_object()) {
-            const FeedJson& err = msg["error"];
+        // R9-19 + R10-18: enforce strict JSON-RPC 2.0 mutual exclusion (even error:null + result!) AND well-formed
+        // error objects (valid non-zero int code + string message) before ever trusting outcome_unknown=false!
+        const bool has_err_key = msg.contains("error");
+        const bool has_res_key = msg.contains("result");
+        if (has_err_key && has_res_key) {
             RpcError e;
-            e.code = err.contains("code") && err["code"].is_number_integer() ? static_cast<int>(err["code"].get<std::int64_t>()) : 0;
-            e.message = err.value("message", std::string());
-            e.data = err.contains("data") ? err["data"] : FeedJson();
+            e.code = -32603;
             e.method = p.method;
+            e.message = "malformed JSON-RPC response containing both error and result";
+            e.data = FeedJson{{"outcome_unknown", true}};
             if (p.done) p.done(tl::unexpected(e));
             return;
         }
-        if (p.done) p.done(msg.contains("result") ? msg["result"] : FeedJson());
+        if (has_err_key) {
+            RpcError e;
+            e.method = p.method;
+            const FeedJson& err = msg["error"];
+            bool valid_err = err.is_object() && err.contains("code") && err["code"].is_number_integer() &&
+                             err.contains("message") && err["message"].is_string();
+            int code_int = 0;
+            if (valid_err) {
+                const FeedJson& cv = err["code"];
+                // R11-19: validate unsigned integers BEFORE signed conversion so UINT64_MAX never wraps to -1!
+                if (cv.is_number_unsigned()) {
+                    const auto u = cv.get<std::uint64_t>();
+                    if (u == 0 || u > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) valid_err = false;
+                    else code_int = static_cast<int>(u);
+                } else {
+                    const auto s = cv.get<std::int64_t>();
+                    if (s == 0 || s < std::numeric_limits<int>::min() || s > std::numeric_limits<int>::max()) valid_err = false;
+                    else code_int = static_cast<int>(s);
+                }
+                if (err.contains("data") && !err["data"].is_null() && !err["data"].is_object()) valid_err = false;
+            }
+            if (valid_err) {
+                e.code = code_int;
+                e.message = err["message"].get<std::string>();
+                e.data = err.contains("data") && err["data"].is_object() ? err["data"] : FeedJson();
+                if (p.method == "order.cancel" && !e.outcome_unknown() && !e.data.contains("cancel_dispatched"))
+                    e.data["cancel_dispatched"] = false;
+            } else {
+                e.code = -32603;
+                e.message = "malformed JSON-RPC error object: " + err.dump();
+                e.data = FeedJson{{"outcome_unknown", true}};
+            }
+            if (p.done) p.done(tl::unexpected(e));
+            return;
+        }
+        if (!has_res_key) {
+            RpcError e;
+            e.code = -32603;
+            e.method = p.method;
+            e.message = "malformed JSON-RPC response missing result";
+            e.data = FeedJson{{"outcome_unknown", true}};
+            if (p.done) p.done(tl::unexpected(e));
+            return;
+        }
+        if (p.done) p.done(msg["result"]);
     }
 
     void read_next() {
@@ -260,8 +337,15 @@ struct SidecarRpc::Impl : std::enable_shared_from_this<SidecarRpc::Impl> {
                                    }
                                    std::string line = self->rbuf.substr(0, n - 1);
                                    self->rbuf.erase(0, n);
-                                   if (self->discarding) self->discarding = false;  // the tail of an over-long line
-                                   else self->handle_line(line);
+                                   if (self->discarding) {
+                                       self->discarding = false;  // the tail of an over-long line
+                                   } else {
+                                       // R8-17: guarantee read_next() ALWAYS re-arms even if frame decoding throws!
+                                       try {
+                                           self->handle_line(line);
+                                       } catch (...) {
+                                       }
+                                   }
                                    self->read_next();
                                });
     }
@@ -280,27 +364,114 @@ struct SidecarRpc::Impl : std::enable_shared_from_this<SidecarRpc::Impl> {
     }
 
     void write_next() {
-        if (wq.empty() || writing || !open.load()) return;
+        if ((urgent_wq.empty() && wq.empty()) || writing || !open.load()) return;
+        std::vector<std::function<void()>> deferred_fails;
+        if (!urgent_wq.empty()) {
+            active_write = std::move(urgent_wq.front());
+            urgent_wq.pop_front();
+        } else {
+            // H03 + R7-19 + R8-16: sample steady_clock::now() per item immediately before CAS and run failure callbacks
+            // outside queue selection so slow callbacks NEVER make deadline checks stale!
+            bool found = false;
+            while (!wq.empty()) {
+                QueuedWrite item = std::move(wq.front());
+                wq.pop_front();
+                const auto pit = pending.find(item.id);
+                if (pit == pending.end()) continue;  // timer already timed it out: never write dead frame!
+                if (item.kill_abort && item.kill_abort->load(std::memory_order_acquire)) {
+                    if (item.send_state) item.send_state->store(2, std::memory_order_release);
+                    Pending p = std::move(pit->second);
+                    pending.erase(pit);
+                    if (p.timer) p.timer->cancel();
+                    if (p.done) deferred_fails.push_back([done = std::move(p.done), m = p.method]() {
+                        done(tl::unexpected(make_kill_aborted(m)));
+                    });
+                    continue;
+                }
+                int expected = 0;
+                const bool expired = (std::chrono::steady_clock::now() >= item.deadline);
+                const bool claimed =
+                    !expired && (!item.send_state || item.send_state->compare_exchange_strong(expected, 1, std::memory_order_acq_rel));
+                if (!claimed) {
+                    const bool unsent = abort_before_write(item.send_state);
+                    Pending p = std::move(pit->second);
+                    pending.erase(pit);
+                    if (p.timer) p.timer->cancel();
+                    n_timeout.fetch_add(1);
+                    RpcError e;
+                    e.timeout = true;
+                    e.method = p.method;
+                    e.message = p.method + " timed out before socket write (not sent)";
+                    if (unsent) e.data = unsent_data(p.method);
+                    if (p.done) deferred_fails.push_back([done = std::move(p.done), err = std::move(e)]() mutable {
+                        done(tl::unexpected(std::move(err)));
+                    });
+                    continue;
+                }
+                active_write = std::move(item.line);
+                found = true;
+                break;
+            }
+            if (!found) {
+                for (auto& fn : deferred_fails) fn();
+                return;
+            }
+        }
         writing = true;
-        asio::async_write(sock, asio::buffer(wq.front()), [self = shared_from_this()](const std::error_code& ec, std::size_t) {
+        asio::async_write(sock, asio::buffer(active_write), [self = shared_from_this()](const std::error_code& ec, std::size_t) {
             self->writing = false;
+            self->active_write.clear();
             if (ec || !self->open.load()) {
+                self->urgent_wq.clear();
                 self->wq.clear();
                 self->on_closed(ec ? ("sidecar write failed: " + os_text(ec)) : "sidecar closed");
                 return;
             }
-            self->wq.pop_front();
             self->write_next();
         });
+        for (auto& fn : deferred_fails) fn();
     }
 
-    void start_call(std::string method, FeedJson params, int timeout_ms, std::function<void(RpcResult)> done) {
+    static RpcError make_kill_aborted(const std::string& method) {
+        RpcError e;
+        e.code = -32026;
+        e.method = method;
+        e.message = "全域急停（Kill Switch）已啟動，已於送出前攔截";
+        e.data = FeedJson{{"outcome_unknown", false},
+                          {"exc_type", "KillSwitchError"},
+                          {"exc_mro", FeedJson::array({"KillSwitchError"})},
+                          {"retryable", false}};
+        if (method == "order.cancel") e.data["cancel_dispatched"] = false;
+        return e;
+    }
+
+    void start_call(std::string method, FeedJson params, std::chrono::steady_clock::time_point deadline,
+                    std::function<void(RpcResult)> done, std::shared_ptr<const std::atomic<bool>> kill_abort = {},
+                    std::shared_ptr<std::atomic<int>> send_state = {}) {
+        if (kill_abort && kill_abort->load(std::memory_order_acquire)) {
+            if (send_state) send_state->store(2, std::memory_order_release);
+            if (done) done(tl::unexpected(make_kill_aborted(method)));
+            return;
+        }
+        if (method != "sys.kill_gate" &&
+            (std::chrono::steady_clock::now() >= deadline ||
+             (send_state && send_state->load(std::memory_order_acquire) != 0))) {
+            int exp = 0;
+            if (send_state) send_state->compare_exchange_strong(exp, 2, std::memory_order_acq_rel);
+            n_timeout.fetch_add(1);
+            RpcError e;
+            e.timeout = true;
+            e.method = method;
+            e.message = method + " timed out before I/O dispatch (not sent)";
+            e.data = unsent_data(method);
+            if (done) done(tl::unexpected(std::move(e)));
+            return;
+        }
         if (!open.load()) {
             RpcError e;
             e.transport = true;
             e.message = "sidecar not connected";
-            e.data = FeedJson::object();
-            e.data["outcome_unknown"] = false;  // never written to socket
+            e.data = unsent_data(method);
             e.method = method;
             if (done) done(tl::unexpected(e));
             return;
@@ -316,35 +487,45 @@ struct SidecarRpc::Impl : std::enable_shared_from_this<SidecarRpc::Impl> {
             RpcError e;
             e.code = -32600;
             e.message = method + " request exceeds max_line_bytes (not sent)";
-            e.data = FeedJson::object();
-            e.data["outcome_unknown"] = false;
+            e.data = unsent_data(method);
             e.method = method;
             if (done) done(tl::unexpected(e));
             return;
         }
         Pending p;
         p.method = method;
+        if (method != "sys.kill_gate") p.send_state = send_state;
         p.done = std::move(done);
         p.timer = std::make_unique<asio::steady_timer>(ioc);
-        p.timer->expires_after(std::chrono::milliseconds(timeout_ms));
-        p.timer->async_wait([self = shared_from_this(), id](const std::error_code& ec) {
+        p.timer->expires_at(deadline);
+        p.timer->async_wait([self = shared_from_this(), id, ss = send_state](const std::error_code& ec) {
             if (ec) return;
             const auto it = self->pending.find(id);
             if (it == self->pending.end()) return;
+            const bool aborted_unsent = abort_before_write(ss);
             Pending timed_out = std::move(it->second);
             self->pending.erase(it);
             self->n_timeout.fetch_add(1);
             RpcError e;
             e.timeout = true;
-            e.message = timed_out.method +
-                        (is_mutation_method(timed_out.method)
-                             ? " timed out (no reply; outcome unknown for a mutation - never re-sent)"
-                             : " timed out (no reply)");
+            if (aborted_unsent) {
+                e.message = timed_out.method + " timed out before socket write (not sent)";
+                e.data = unsent_data(timed_out.method);
+            } else {
+                e.message = timed_out.method +
+                            (is_mutation_method(timed_out.method)
+                                 ? " timed out (no reply; outcome unknown for a mutation - never re-sent)"
+                                 : " timed out (no reply)");
+            }
             e.method = timed_out.method;
             if (timed_out.done) timed_out.done(tl::unexpected(e));
         });
         pending.emplace(id, std::move(p));
-        wq.push_back(std::move(line));
+        if (method == "sys.kill_gate") {
+            urgent_wq.push_back(std::move(line));
+        } else {
+            wq.push_back(QueuedWrite{id, std::move(line), std::move(kill_abort), deadline, std::move(send_state)});
+        }
         n_req.fetch_add(1);
         write_next();
     }
@@ -398,45 +579,97 @@ tl::expected<FeedJson, std::string> SidecarRpc::connect(const SidecarEndpoint& e
     return *r;
 }
 
-void SidecarRpc::call_async(const std::string& method, FeedJson params, int timeout_ms, std::function<void(RpcResult)> done) {
+void SidecarRpc::call_async(const std::string& method, FeedJson params, int timeout_ms, std::function<void(RpcResult)> done,
+                            std::shared_ptr<const std::atomic<bool>> kill_abort) {
+    if (kill_abort && kill_abort->load(std::memory_order_acquire)) {
+        if (done) done(tl::unexpected(Impl::make_kill_aborted(method)));
+        return;
+    }
     const int t = timeout_ms > 0 ? timeout_ms : rpc_timeout_ms(method);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(t);
+    auto ss = std::make_shared<std::atomic<int>>(0);
     auto impl = impl_;
     {
-        // D05-P1-1: never read net.joinable() without synchronization; post while holding state_mu so any call_async
-        // admitted before close() is guaranteed to run on ioc BEFORE guard.reset() exits ioc.run().
+        // D05-P1-1 + R7-19: single absolute entry deadline + atomic send_state shared across queue/timer/socket write.
         const std::lock_guard<std::mutex> lock(impl->state_mu);
         if (impl->started && !impl->closing && impl->open.load()) {
-            asio::post(impl->ioc, [impl, method, p = std::move(params), t, d = std::move(done)]() mutable {
-                impl->start_call(method, std::move(p), t, std::move(d));  // not open -> immediate transport error
-            });
+            asio::post(impl->ioc,
+                       [impl, method, p = std::move(params), deadline, d = std::move(done), k = std::move(kill_abort),
+                        ss = std::move(ss)]() mutable {
+                           impl->start_call(method, std::move(p), deadline, std::move(d), std::move(k), std::move(ss));
+                       });
             return;
         }
     }
     RpcError e;
     e.transport = true;
     e.message = "sidecar not connected";
-    e.data = FeedJson::object();
-    e.data["outcome_unknown"] = false;  // never written to socket
+    e.data = unsent_data(method);
     e.method = method;
     if (done) done(tl::unexpected(e));
 }
 
-RpcResult SidecarRpc::call(const std::string& method, FeedJson params, int timeout_ms) {
+RpcResult SidecarRpc::call_guarded(const std::string& method, FeedJson params, int timeout_ms,
+                                   std::shared_ptr<const std::atomic<bool>> kill_abort) {
+    if (kill_abort && kill_abort->load(std::memory_order_acquire)) {
+        return tl::unexpected(Impl::make_kill_aborted(method));
+    }
     const int t = timeout_ms > 0 ? timeout_ms : rpc_timeout_ms(method);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(t);
+    auto ss = std::make_shared<std::atomic<int>>(0);
     auto promise = std::make_shared<std::promise<RpcResult>>();
     auto fut = promise->get_future();
-    call_async(method, std::move(params), t, [promise](RpcResult r) { promise->set_value(std::move(r)); });
-    if (fut.wait_for(std::chrono::milliseconds(static_cast<std::int64_t>(t) + kRpcCompletionGraceMs)) !=
-        std::future_status::ready) {  // P2-2: never an unbounded wait (a stuck net thread cannot hang a caller)
+    {
+        auto impl = impl_;
+        bool posted = false;
+        {
+            const std::lock_guard<std::mutex> lock(impl->state_mu);
+            if (impl->started && !impl->closing && impl->open.load()) {
+                asio::post(impl->ioc, [impl, method, p = std::move(params), deadline, promise, k = std::move(kill_abort),
+                                       ss]() mutable {
+                    impl->start_call(
+                        method, std::move(p), deadline,
+                        [promise](RpcResult r) {
+                            try {
+                                promise->set_value(std::move(r));
+                            } catch (...) {
+                            }
+                        },
+                        std::move(k), std::move(ss));
+                });
+                posted = true;
+            }
+        }
+        if (!posted) {
+            RpcError e;
+            e.transport = true;
+            e.message = "sidecar not connected";
+            e.data = unsent_data(method);
+            e.method = method;
+            return tl::unexpected(std::move(e));
+        }
+    }
+    if (fut.wait_until(deadline + std::chrono::milliseconds(kRpcCompletionGraceMs)) !=
+        std::future_status::ready) {  // P2-2 + R7-19: atomic CAS blocks late socket write if net thread was stalled!
+        const bool aborted_unsent = abort_before_write(ss);
         RpcError e;
         e.timeout = true;
-        e.message = method +
-                    (is_mutation_method(method) ? " did not complete within its deadline + grace (outcome unknown for a mutation)"
-                                                : " did not complete within its deadline + grace");
+        if (aborted_unsent) {
+            e.message = method + " timed out before socket write (not sent)";
+            e.data = unsent_data(method);
+        } else {
+            e.message = method +
+                        (is_mutation_method(method) ? " did not complete within its deadline + grace (outcome unknown for a mutation)"
+                                                    : " did not complete within its deadline + grace");
+        }
         e.method = method;
         return tl::unexpected(e);
     }
     return fut.get();
+}
+
+RpcResult SidecarRpc::call(const std::string& method, FeedJson params, int timeout_ms) {
+    return call_guarded(method, std::move(params), timeout_ms, {});
 }
 
 void SidecarRpc::set_event_handler(EventHandler handler) {

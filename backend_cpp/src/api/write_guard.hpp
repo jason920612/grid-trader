@@ -46,6 +46,7 @@ struct MutationOptions {
     bool replay{false};                          // store / replay the 2xx response under the key
     bool unknown_outcome_on_timeout{true};
     std::int64_t timeout_ms{0};                  // 0 = the guard default (25 s)
+    bool local_review{false};
     std::function<void(const Json&)> on_late;    // result of a job that finished after the caller's timeout
 };
 
@@ -75,9 +76,10 @@ public:
 
     // HTTP replay fingerprint (ledger kv): false = new key; true = the same request was answered 2xx before; throws
     // HttpError(409) for the same key with a different request.
-    bool replay_seen(storage::LedgerDb& ledger, const std::string& key, const HttpRequest& req);
+    bool replay_seen(storage::LedgerDb& ledger, const std::string& key, const HttpRequest& req,
+                     const std::string& review_digest = {});
     void replay_store(storage::LedgerDb& ledger, const std::string& key, const HttpRequest& req, const HttpResponse& resp,
-                      const std::string& now_iso);
+                      const std::string& now_iso, const std::string& review_digest = {});
 
     [[nodiscard]] int inflight(core::BrokerType account) const;
     [[nodiscard]] std::int64_t default_timeout_ms() const noexcept { return default_timeout_ms_; }
@@ -92,6 +94,10 @@ private:
 
 // Runs a READ on the account strand (previews, list rebuilds): 15 s -> 503 "帳號 X 讀取逾時...".
 Json run_read(engine::AccountActor& actor, core::BrokerType account, StrandFn fn, std::int64_t timeout_ms = kReadTimeoutMs);
+// H01: non-cancellable urgent dispatch (e.g. single-account Kill Switch emergency cancel sweep): HTTP wait times out
+// after timeout_ms, but the posted strand task STILL executes unconditionally once dequeued!
+Json run_read_uncancellable(engine::AccountActor& actor, core::BrokerType account, StrandFn fn,
+                            std::int64_t timeout_ms = kReadTimeoutMs);
 
 // sha256 hex of "METHOD\nPATH\nQUERY\nBODY" (the replay identity of a request).
 std::string request_fingerprint(const HttpRequest& req);

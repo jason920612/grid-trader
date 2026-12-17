@@ -1,4 +1,6 @@
 // GridTrader route C - M4-A SELL fill settlement (strategy_engine.py _apply_sell_fill), see fills.hpp.
+#include "engine/us_fee_timeline.hpp"
+#include "engine/owner_replay.hpp"
 #include "engine/bot_legs.hpp"
 #include "engine/calculator.hpp"
 #include "engine/classic_grid_exec.hpp"
@@ -48,9 +50,7 @@ FillResult apply_sell_fill(EngineContext& ctx, storage::BotConfig& bot, std::opt
     if (d.fee) {
         total_fee = r2(*d.fee);
     } else {
-        FeeArgs a;
-        a.exclude_order_id = order.id;
-        total_fee = ctx.calc_fees(core::Action::Sell, d.qty, d.price, bot.symbol, a, &s).total_fees;
+        total_fee = next_fill_fee(ctx, order, d.qty, d.price, total_gross, s);
     }
     FillResult r;
     const Shares overfill = max_shares(d.qty - bot.total_shares, Shares{});
@@ -100,8 +100,8 @@ FillResult apply_sell_fill(EngineContext& ctx, storage::BotConfig& bot, std::opt
     const Money sold_basis = (bot.total_cost_basis.is_positive() && prev_shares.is_positive())
                                  ? mul_frac_2dp(bot.total_cost_basis, qty.count(), prev_shares.count())
                                  : notional_2dp(bot.avg_cost, qty);
-    const Px effective_unit_cost = qty.is_positive() ? per_share_4dp(sold_basis, qty.count()) : bot.avg_cost;
-    const Money cost_basis = notional_2dp(effective_unit_cost, qty);
+    // M14: use exact sold_basis directly (never round-trip through 4dp per_share_4dp -> notional_2dp!)
+    const Money cost_basis = sold_basis;
     // P1-15 + V-02: exact signed marginal proceeds + cumulative per-order skim (supports negative clawback on tentative revision)
     const Money net_proceeds = r2(bot_gross - bot_fee);
     const Money realized = r2(net_proceeds - cost_basis);
@@ -137,6 +137,7 @@ FillResult apply_sell_fill(EngineContext& ctx, storage::BotConfig& bot, std::opt
     pools = ctx.save_pools(pools);
     r.broker_cash = pools.broker_cash_usd;
 
+    bot.pure_cost = gross_after_sale(held_gross(bot), prev_shares, qty);
     bot.total_shares = max_shares(bot.total_shares - qty, Shares{});
     bot.total_cost_basis = bot.total_shares.is_positive() ? r2(max_money(bot.total_cost_basis - sold_basis, Money{})) : Money{};
     bot.realized_profit_usd = r2(bot.realized_profit_usd + realized);
@@ -190,6 +191,7 @@ FillResult apply_sell_fill(EngineContext& ctx, storage::BotConfig& bot, std::opt
         // P1-13: a trailing-stop exit anchors the next cycle at the exit price
         const bool trailing_exit = (tier != nullptr && tier->tier == 3) || bot.trailing_armed;
         const Px new_high = trailing_exit ? r2(d.price) : r2(core::max_of(safe_qpx, d.price));
+        remember_cycle_close(ctx, bot, d.fill_id);
         bot.cycle_count += 1;
         bot.avg_cost = Px{};
         bot.total_cost_basis = Money{};

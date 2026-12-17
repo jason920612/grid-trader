@@ -150,6 +150,8 @@ TEST_SUITE("market.quote_board") {
             book.bids[i] = market::BookLevel{Px::from_raw(6'120'000 - static_cast<std::int64_t>(i) * 10'000), 10};
             book.asks[i] = market::BookLevel{Px::from_raw(6'130'000 + static_cast<std::int64_t>(i) * 10'000), 20};
         }
+        CHECK_FALSE(board.apply_bidask(tsmc, core::OrderLot::Common, book));
+        book.ts_utc_ms = 20;
         CHECK(board.apply_bidask(tsmc, core::OrderLot::Common, book));
         const auto snap = board.snapshot(tsmc, core::OrderLot::Common).value();
         CHECK((snap.has_trade && snap.has_book && snap.version == 2U));

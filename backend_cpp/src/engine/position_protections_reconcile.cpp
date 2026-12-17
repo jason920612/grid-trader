@@ -1,7 +1,7 @@
 // GridTrader route C - Manual position protection reconciliation, OCO cancel-replace, SL chase-reprice, and TW T+0 deferral
 // (see position_protections.hpp and position_protections_internal.hpp).
+#include "engine/tw_schedule.hpp"
 #include "engine/position_protections_internal.hpp"
-
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
 #include "engine/bot_rules.hpp"
@@ -11,6 +11,8 @@
 #include "engine/order_cancel.hpp"
 #include "engine/order_guards.hpp"
 #include "engine/spot_orders.hpp"
+#include "engine/reject_backoff.hpp"
+#include "market/reject_classifier.hpp"
 #include "engine/typhoon.hpp"
 #include "storage/codec_common.hpp"
 
@@ -109,7 +111,7 @@ bool reconcile_triggered_rule(EngineContext& ctx, const std::string& sym, Positi
             break;
         }
         // V-P0-01: link any non-Rejected child order (Unknown/NeedsReview/Submitted/Filled) before clearing linked_comp_id!
-        attach_comp_orders(ctx, r, c->id, true);
+        attach_comp_orders(ctx, r, c->id, c->status != core::CompStatus::Failed);
         if (c->status == core::CompStatus::ExpiredUnfilled) {
             r.linked_comp_id.reset();
             comp_expired = true;
@@ -133,7 +135,7 @@ bool reconcile_triggered_rule(EngineContext& ctx, const std::string& sym, Positi
     }
 
     bool orders_all_terminal = true;
-    bool any_rejected = false;
+    bool any_rejected = false, permanent = false;
     bool any_natural_expiry = false;
     bool any_user_or_external_cancel = false;
     Shares cur_filled;
@@ -155,6 +157,7 @@ bool reconcile_triggered_rule(EngineContext& ctx, const std::string& sym, Positi
         }
         if (o->status == OrderStatus::Rejected) {
             any_rejected = true;
+            permanent |= market::is_counting_rejection(classify_order_rejection(o->note));
             last_note = o->note;
         } else if (o->status == OrderStatus::Expired) {
             // V-04: an Expired order marked user_cancel_requested (post-close cancel or Kill Switch) MUST terminate rule!
@@ -237,7 +240,7 @@ bool reconcile_triggered_rule(EngineContext& ctx, const std::string& sym, Positi
             return true;
         }
         r.trigger_attempt += 1;
-        if (was_chase) {
+        if (was_chase && !any_rejected && !comp_failed) {
             r.triggered_at.reset();
             r.triggered_price.reset();
             r.status = ProtectionStatus::Active;
@@ -246,9 +249,9 @@ bool reconcile_triggered_rule(EngineContext& ctx, const std::string& sym, Positi
             return true;
         }
         if (any_rejected) {
-            r.consecutive_rejects += 1;
+            if (permanent) r.consecutive_rejects += 1;
             r.last_error = !last_note.empty() ? last_note : "當日委託遭券商拒單";
-            if (r.consecutive_rejects >= kMaxConsecutiveRejects) {
+            if (permanent && r.consecutive_rejects >= kMaxConsecutiveRejects) {
                 // Keep Triggered tracking the open next-day comp (V-P1-11: never orphan into Failed)
                 r.last_error = "當日委託連續遭拒達上限，持續追蹤已排隊之次日 T+0 預約單：" + r.last_error;
                 return true;
@@ -354,16 +357,17 @@ bool reconcile_triggered_rule(EngineContext& ctx, const std::string& sym, Positi
     r.triggered_price.reset();
     r.updated_at = now;
 
-    if (was_chase) {
+    if (was_chase && !any_rejected && !comp_failed) {
         r.status = ProtectionStatus::Active;
         r.next_retry_at.reset();
         r.last_error = "止損保護限價追價撤單完成，立即依最新市價重掛";
         return true;
     }
     if (any_rejected || comp_failed) {
-        r.consecutive_rejects += 1;
+        if (comp_failed && !any_rejected) permanent = market::is_counting_rejection(classify_order_rejection(comp_note));
+        if (permanent) r.consecutive_rejects += 1;
         r.last_error = !last_note.empty() ? last_note : (!comp_note.empty() ? comp_note : "委託遭券商拒單");
-        if (r.consecutive_rejects >= kMaxConsecutiveRejects) {
+        if (permanent && r.consecutive_rejects >= kMaxConsecutiveRejects) {
             r.status = ProtectionStatus::Failed;
             r.completed_at = now;
         } else {
@@ -419,10 +423,10 @@ storage::QueuedCompensationOrder build_tw_t1_comp(EngineContext& ctx, const Posi
                                                     core::Round::Ceil, false, std::nullopt);
     }
     c.tif = storage::TifType::Rod;
-    c.reason = "[自動" + kind_zh(r.kind) + " " + r.label + "] 今日買進股數次一交易日 08:30 起可賣，已排入次日自動出場";
+    c.reason = "[自動" + kind_zh(r.kind) + " " + r.label + "] 今日買進股數次一交易日 " + tw_comp_open_time(c) + " 起可賣，已排入次日自動出場";
     c.note = c.reason;
     c.queued_session = std::string(core::to_string(session.session));
-    c.scheduled_open_tw = "次一交易日 08:30 起";
+    c.scheduled_open_tw = scheduled_open(c, true, ctx.now_ms(), {});
     c.created_at = now;
     return c;
 }
@@ -455,7 +459,7 @@ bool release_tp_shares_for_sl(EngineContext& ctx, PositionProtectionPlan& plan, 
             any_tp_inflight = true;
             // Audit R2 P2-2: skip orders without a broker_order_id (PendingSubmit/Unknown/NeedsReview) to avoid sync hammering.
             if (o->broker_order_id.empty()) continue;
-            if (o->status == OrderStatus::CancelPending && iso_in_future(ctx, o->next_cancel_retry_at)) continue;
+            if (o->status == OrderStatus::CancelPending && cancel_cooldown_active(ctx, *o)) continue;
             t.oids.push_back(oid);
         }
         if (!t.oids.empty() || (t.comp_id && !t.comp_id->empty())) targets.push_back(std::move(t));

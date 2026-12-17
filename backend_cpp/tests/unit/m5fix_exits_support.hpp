@@ -141,6 +141,9 @@ public:
     std::optional<broker::BrokerAccountBalance> get_account_balance() override { return in_->get_account_balance(); }
     std::optional<broker::DispositionInfo> get_disposition_info(const std::string& s) override { return in_->get_disposition_info(s); }
     std::pair<bool, std::string> reserve_stock(const std::string& s, Shares n) override { return in_->reserve_stock(s, n); }
+    broker::ReserveStockOutcome reserve_stock_checked(const std::string& s, Shares n) override {
+        return in_->reserve_stock_checked(s, n);
+    }
 
 private:
     std::shared_ptr<broker::IBroker> in_;

@@ -40,7 +40,8 @@ UsFeeBreakdown compute_us_order_fees(core::Action action, core::Shares quantity,
     out.quantity = core::Shares::of(qty);
     const core::Px price = core::max_of(unit_price, core::Px{});
     out.unit_price = core::round_to(price, 2, Round::HalfEven);
-    const Money gross = round2(core::notional(price, out.quantity));
+    const Money gross = p.gross_override ? round2(core::max_of(*p.gross_override, Money{}))
+                                         : round2(core::notional(price, out.quantity));
     const Money used_before = core::max_of(p.monthly_used_before, Money{});
     const Money cap = core::max_of(p.monthly_cap, Money{});
     const Money used_after = round2(used_before + gross);
@@ -92,7 +93,7 @@ UsFeeBreakdown compute_us_order_fees(core::Action action, core::Shares quantity,
         out.net_settlement = core::Usd{round2(gross + total)};
         out.cash_delta = core::Usd{-out.net_settlement.money()};
     } else {
-        out.net_settlement = core::Usd{round2(core::max_of(gross - total, Money{}))};
+        out.net_settlement = core::Usd{round2(gross - total)};
         out.cash_delta = out.net_settlement;
     }
     if (out.is_overflow_rate) {

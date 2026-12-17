@@ -79,7 +79,8 @@ def test_r4_p0_1_stale_reprice_counters_never_block_a_fresh_stop_and_new_high_re
     assert any(e.get("event") == "order_submitted" for e in evs)
     assert db.get_bot(bot.id).tp_tiers[2].status == "exiting"
     o1 = db.list_open_orders()[0]
-    live.order_updates[o1.broker_order_id].status = "cancelled"  # cancelled outside GridTrader
+    cancelled = live.order_updates[o1.broker_order_id]  # cancelled outside GridTrader
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     eng.sync_broker_orders()
     assert db.get_bot(bot.id).tp_tiers[2].status == "exiting"  # the intent survives the cancel
     eng.evaluate_all_bots()
@@ -109,7 +110,8 @@ def test_r4_p0_2_and_p2_4_exiting_pause_resume_above_line_and_offline_no_consume
 
     # Scenario A: pause while the cancel is pending, cancel confirms, price rebounds to $149 -> resume NEVER sells
     eng.toggle_bot_pause(bot.id)
-    live.order_updates[o1.broker_order_id].status = "cancelled"
+    cancelled = live.order_updates[o1.broker_order_id]
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     eng.sync_broker_orders()
     placed_before = len(live.placed_orders)
     md.set_override("GRID", 149.0)
@@ -122,7 +124,8 @@ def test_r4_p0_2_and_p2_4_exiting_pause_resume_above_line_and_offline_no_consume
     md.set_override("GRID", 133.0)
     eng.evaluate_all_bots()  # enters exiting + places the exit
     for o in db.list_open_orders():
-        live.order_updates[o.broker_order_id].status = "cancelled"
+        cancelled = live.order_updates[o.broker_order_id]
+        cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     eng.sync_broker_orders()
     attempts = db.get_bot(bot.id).tp_tiers[2].reprice_attempts
     placed_before = len(live.placed_orders)
@@ -169,6 +172,7 @@ def test_r4_p0_3_and_p1_8_manual_fill_no_double_book_sanity_bounds_and_reversal(
     # Exchange actually has 1 fill X1 -> next sync MUST NOT auto-bind X1 to sibling B and double-book 20 shares!
     live.list_all_trades = lambda: [  # type: ignore[method-assign]
         BrokerOrderUpdate(
+            account_identity=live.order_account_identity(),
             broker_order_id="EXCH-X1",
             symbol="SMH",
             action="BUY",
@@ -185,14 +189,14 @@ def test_r4_p0_3_and_p1_8_manual_fill_no_double_book_sanity_bounds_and_reversal(
     assert db.get_order_by_id(ord_b.id).status == "unknown"
 
     # P1-8: Operator realizes manual fill was entered by mistake -> reverse_manual_fill restores cash & shares!
-    eng.reverse_manual_fill(ord_a.id, note="誤操作沖銷")
+    eng.reverse_manual_fill(ord_a.id, note="誤操作沖銷", expected_revision=db.get_order_by_id(ord_a.id).review_revision())
     assert db.get_manual_position("SMH") is None
     assert abs(db.get_pools().broker_cash_usd - cash_before) < 0.02
     assert db.get_order_by_id(ord_a.id).status == "needs_review"
     assert db.get_order_by_id(ord_a.id).manual_fill_reversed is True
     # Cannot reverse twice!
     with pytest.raises(ValueError, match="重複"):
-        eng.reverse_manual_fill(ord_a.id)
+        eng.reverse_manual_fill(ord_a.id, expected_revision=db.get_order_by_id(ord_a.id).review_revision())
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +318,8 @@ def test_r4_p1_3_old_cycle_order_cannot_corrupt_new_cycle_leg(tmp_path: Path):
     b_c2.tranches[1].status = "submitted"
     b_c2.tranches[1].staged_order_id = "NEW-CYCLE2-ORD"
     db.save_bot(b_c2)
-    live.order_updates[b2_old.broker_order_id].status = "cancelled"
+    cancelled = live.order_updates[b2_old.broker_order_id]
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     eng.sync_broker_orders()
     b_c2_after = db.get_bot(bot.id)
     assert b_c2_after.tranches[1].status == "submitted"
@@ -416,16 +421,20 @@ def test_r4_p1_6_sell_price_correction_never_skims_loss_or_other_trades(tmp_path
     b_pre.skimmed_profit_usd = 100.0
     db.save_bot(b_pre)
 
-    md.set_override("GRID", 102.0)
+    # Both the tentative profit and the corrected loss must respect the sell limit.
+    md.set_override("GRID", 97.0)
     eng.place_manual_bot_order(bot.id, "SELL", quantity=10)
     s_ord2 = db.list_open_orders()[0]
+    assert s_ord2.limit_price <= 97.0
     live.order_updates[s_ord2.broker_order_id].status = "filled"
     live.order_updates[s_ord2.broker_order_id].filled_qty = 10
-    live.order_updates[s_ord2.broker_order_id].avg_fill_price = None  # tentative ~$101.69 (small profit)
+    live.order_updates[s_ord2.broker_order_id].avg_fill_price = 102.0
+    live.order_updates[s_ord2.broker_order_id].price_is_tentative = True
     eng.sync_broker_orders()
     assert db.get_pools().skimmed_cash_pool_usd > 100.0
 
     live.order_updates[s_ord2.broker_order_id].avg_fill_price = 97.00  # turns into a loss!
+    live.order_updates[s_ord2.broker_order_id].price_is_tentative = False
     eng.sync_broker_orders()
     # Prior $100 skimmed profit MUST remain completely untouched!
     assert db.get_pools().skimmed_cash_pool_usd == 100.0

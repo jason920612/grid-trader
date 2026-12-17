@@ -77,7 +77,17 @@ std::optional<FallbackPrices> secondary_catalog(core::Market market, std::string
     return (*fn)(market, sym);
 }
 
+void age_market_print(Quote& q, std::int64_t now, core::Market market, const YahooClient& yahoo) {
+    if (q.source == QuoteSource::Yahoo) {
+        YahooClient::mark_stale_print(q, now, market == core::Market::TW ? 900'000 : yahoo.print_stale_after_ms());
+    } else if (q.source == QuoteSource::ShioajiUs || q.source == QuoteSource::ShioajiTw) {
+        const auto max_age = q.source == QuoteSource::ShioajiUs ? 60'000 : 900'000;
+        if (q.ts_utc_ms <= 0 || now - q.ts_utc_ms > max_age || q.ts_utc_ms - now > 60'000) q.is_stale = true;
+    }
+}
+
 bool fresh_rth_quote(const Quote& q, const market::MarketSessionInfo& session, std::int64_t now_utc_ms) {
+    if (q.ts_utc_ms <= 0 || q.ts_utc_ms > now_utc_ms || now_utc_ms - q.ts_utc_ms > 900'000) return false;
     core::CivilDateTime local;
     switch (session.market) {
         case core::Market::TW: local = core::to_taipei(q.ts_utc_ms).local; break;
@@ -85,9 +95,7 @@ bool fresh_rth_quote(const Quote& q, const market::MarketSessionInfo& session, s
     }
     if (core::to_iso(local.date) != session.et_date_str) return false;
     const int open_min = session.market == core::Market::TW ? 9 * 60 : 9 * 60 + 30;
-    if (local.time.minute_of_day() < open_min) return false;
-    const std::int64_t age = now_utc_ms - q.ts_utc_ms;
-    return age >= -300'000 && age <= 900'000;
+    return local.time.minute_of_day() >= open_min;
 }
 
 }  // namespace
@@ -224,7 +232,9 @@ bool MarketDataProvider::quiet_now() const {
 }
 
 void MarketDataProvider::cache_live(const Quote& q) {
-    const std::int64_t now = clock_.now_utc_ms();
+    // Cached::wall_ms stores monotonic insertion time. Only exchange stamps
+    // and historical bar dates are compared to the wall clock.
+    const std::int64_t now = clock_.now_mono_ms();
     quote_cache_[q.symbol] = Cached{q, now};
     last_live_[q.symbol] = Cached{q, now};
     if (q.source == QuoteSource::Yahoo && q.price.is_positive()) {
@@ -234,23 +244,18 @@ void MarketDataProvider::cache_live(const Quote& q) {
 
 Quote MarketDataProvider::get_raw_quote_no_override(const std::string& symbol) {
     const std::string sym = norm(symbol);
+    const std::lock_guard<std::mutex> flight(symbol_mutex(sym));
     const std::int64_t now = clock_.now_utc_ms();
     {
         const std::lock_guard<std::mutex> lock(mutex_);
         const auto it = quote_cache_.find(sym);
-        if (it != quote_cache_.end() && now - it->second.wall_ms < opt_.cache_ttl_ms) {
+        if (it != quote_cache_.end() && clock_.now_mono_ms() - it->second.wall_ms < opt_.cache_ttl_ms) {
             Quote q = it->second.q;
-            if (q.source == QuoteSource::Yahoo) {
-                YahooClient::mark_stale_print(q, now, yahoo_.print_stale_after_ms());
-            } else if (q.source == QuoteSource::ShioajiUs) {
-                if (q.ts_utc_ms <= 0 || now - q.ts_utc_ms > 60'000 || q.ts_utc_ms - now > 60'000) q.is_stale = true;
-            } else if (q.source == QuoteSource::ShioajiTw) {
-                if (q.ts_utc_ms <= 0 || now - q.ts_utc_ms > 900'000 || q.ts_utc_ms - now > 60'000) q.is_stale = true;
-            }
+            age_market_print(q, now, opt_.market, yahoo_);
             return q;
         }
     }
-    auto fetched = yahoo_.fetch_quote(sym, {}, effective_market_date());
+    auto fetched = yahoo_.in_cooldown(sym) ? std::nullopt : yahoo_.fetch_quote(sym, {}, effective_market_date());
     const std::int64_t done = clock_.now_utc_ms();
     if (fetched) {
         {
@@ -264,7 +269,8 @@ Quote MarketDataProvider::get_raw_quote_no_override(const std::string& symbol) {
         return fetched->quote;
     }
     const std::lock_guard<std::mutex> lock(mutex_);
-    const std::int64_t backdated = opt_.enable_live ? done - std::max<std::int64_t>(opt_.cache_ttl_ms - 15'000, 0) : done;
+    const auto mono = clock_.now_mono_ms();
+    const std::int64_t backdated = opt_.enable_live ? mono - std::max<std::int64_t>(opt_.cache_ttl_ms - 15'000, 0) : mono;
     if (const auto it = last_live_.find(sym); it != last_live_.end()) {
         Quote stale = it->second.q;
         stale.is_stale = true;
@@ -318,21 +324,15 @@ std::optional<std::pair<Quote, std::int64_t>> MarketDataProvider::cached_raw_quo
         std::int64_t eff = it->second.wall_ms;
         if (it->second.q.is_stale && live != last_live_.end()) eff = std::min(eff, live->second.wall_ms);
         Quote q = it->second.q;
-        const std::int64_t age = std::max<std::int64_t>(now - eff, 0);
+        const std::int64_t age = std::max<std::int64_t>(clock_.now_mono_ms() - eff, 0);
         if (age > 900'000) q.is_stale = true;
-        if (q.source == QuoteSource::Yahoo) {
-            YahooClient::mark_stale_print(q, now, yahoo_.print_stale_after_ms());
-        } else if (q.source == QuoteSource::ShioajiUs) {
-            if (q.ts_utc_ms <= 0 || now - q.ts_utc_ms > 60'000 || q.ts_utc_ms - now > 60'000) q.is_stale = true;
-        } else if (q.source == QuoteSource::ShioajiTw) {
-            if (q.ts_utc_ms <= 0 || now - q.ts_utc_ms > 900'000 || q.ts_utc_ms - now > 60'000) q.is_stale = true;
-        }
+        age_market_print(q, now, opt_.market, yahoo_);
         return std::make_pair(q, age);
     }
     if (live != last_live_.end() && real(live->second.q)) {
         Quote q = live->second.q;
         q.is_stale = true;
-        return std::make_pair(q, std::max<std::int64_t>(now - live->second.wall_ms, 0));
+        return std::make_pair(q, std::max<std::int64_t>(clock_.now_mono_ms() - live->second.wall_ms, 0));
     }
     return std::nullopt;
 }
@@ -343,13 +343,14 @@ Quote MarketDataProvider::cached_raw_quote_no_override(const std::string& symbol
     const std::lock_guard<std::mutex> lock(mutex_);
     if (const auto it = quote_cache_.find(sym); it != quote_cache_.end()) {
         Quote q = it->second.q;
-        if (now - it->second.wall_ms > max_52w_age_ms) q.high_52w_is_live = false;
+        if (clock_.now_mono_ms() - it->second.wall_ms > max_52w_age_ms) q.high_52w_is_live = false;
+        age_market_print(q, now, opt_.market, yahoo_);
         return q;
     }
     if (const auto it = last_live_.find(sym); it != last_live_.end()) {
         Quote q = it->second.q;
         q.is_stale = true;
-        if (now - it->second.wall_ms > max_52w_age_ms) q.high_52w_is_live = false;
+        if (clock_.now_mono_ms() - it->second.wall_ms > max_52w_age_ms) q.high_52w_is_live = false;
         return q;
     }
     return fallback_quote(opt_.market, sym, now);
@@ -368,23 +369,22 @@ Quote MarketDataProvider::cached_or_fallback_quote(const std::string& symbol) co
         } else {
             base = fallback_quote(opt_.market, sym, clock_.now_utc_ms());
         }
+        age_market_print(base, clock_.now_utc_ms(), opt_.market, yahoo_);
         return apply_override(sym, base);
     }
 }
 
 std::optional<Quote> MarketDataProvider::latest_yahoo_quote_no_network(const std::string& symbol) const {
     const std::string sym = norm(symbol);
-    const std::int64_t now = clock_.now_utc_ms();
+    const std::int64_t mono = clock_.now_mono_ms();
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (const auto it = last_yahoo_.find(sym);
-        it != last_yahoo_.end() && it->second.q.source == QuoteSource::Yahoo && it->second.q.price.is_positive() &&
-        now - it->second.wall_ms <= 7 * core::kMsPerDay) {
-        return it->second.q;
-    }
-    for (const auto* m : {&last_live_, &quote_cache_}) {
+    for (const auto* m : {&last_yahoo_, &last_live_, &quote_cache_}) {
         const auto it = m->find(sym);
-        if (it != m->end() && it->second.q.source == QuoteSource::Yahoo && it->second.q.price.is_positive()) {
-            return it->second.q;
+        if (it != m->end() && it->second.q.source == QuoteSource::Yahoo && it->second.q.price.is_positive() &&
+            mono - it->second.wall_ms <= 7 * core::kMsPerDay) {
+            Quote q = it->second.q;
+            age_market_print(q, clock_.now_utc_ms(), opt_.market, yahoo_);
+            return q;
         }
     }
     return std::nullopt;

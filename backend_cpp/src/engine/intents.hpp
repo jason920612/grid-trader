@@ -63,9 +63,9 @@ std::int64_t count_trading_days(EngineContext& ctx, const std::string& start_iso
 // intent that used its 30 real trading days expires (returns the manual_intent_expired event).
 std::optional<EngineEvent> roll_comp_forward(EngineContext& ctx, storage::QueuedCompensationOrder& item,
                                              const market::MarketSessionInfo& session);
-EngineEvent expire_manual_intent(EngineContext& ctx, storage::QueuedCompensationOrder& item);
+EngineEvent expire_manual_intent(EngineContext& ctx, storage::QueuedCompensationOrder& item, bool emit_now = true);
 // _on_order_session_expired: called by the close-out for every DAY / ROD order expired at the close.
-std::optional<EngineEvent> on_order_session_expired(EngineContext& ctx, storage::OrderRecord& order);
+std::optional<EngineEvent> on_order_session_expired(EngineContext& ctx, storage::OrderRecord& order, bool emit_now = true);
 // p0_guards._roll_closure_cancelled_order
 std::optional<EngineEvent> roll_closure_cancelled_order(EngineContext& ctx, storage::OrderRecord& order);
 // p0_guards._reservation_target_closed: the reservation's target date is an observed TW closure.

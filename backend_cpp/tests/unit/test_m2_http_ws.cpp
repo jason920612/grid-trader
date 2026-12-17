@@ -52,11 +52,14 @@ struct TestServer {
     std::unique_ptr<api::Router> router;
     std::unique_ptr<api::HttpServer> server;
 
-    explicit TestServer(bool pin) {
+    explicit TestServer(bool pin, bool trust_reverse_proxy = false) {
         storage::DataStoreOptions o;
         o.data_dir = dir;
         o.mode = storage::OpenMode::ReadWrite;
-        o.env = [](std::string_view) -> std::optional<std::string> { return std::nullopt; };
+        o.env = [trust_reverse_proxy](std::string_view name) -> std::optional<std::string> {
+            if (trust_reverse_proxy && name == "GRIDTRADER_TRUST_REVERSE_PROXY") return "1";
+            return std::nullopt;
+        };
         store = std::make_unique<storage::DataStore>(o);
         const std::string now = core::format_iso_utc(kT0);
         nlohmann::ordered_json settings = nlohmann::ordered_json::object();
@@ -185,7 +188,7 @@ TEST_SUITE("m2.http.security") {
 
 TEST_SUITE("m2.http.auth") {
     TEST_CASE("PIN guard: 401 without quota, reserve-before-PBKDF2, refund on success, cached PIN, sessions") {
-        TestServer s(true);
+        TestServer s(true, /*trust_reverse_proxy=*/true);
         CHECK(body_json(request(s.port(), "GET", "/api/health"))["has_pin"] == true);
         // missing PIN: 401 and NEVER consumes quota
         for (int i = 0; i < 12; ++i) CHECK(request(s.port(), "GET", "/api/orders", {{"X-Real-IP", "10.0.0.9"}}).status == 401);

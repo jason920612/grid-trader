@@ -44,6 +44,36 @@ core::Money to_usd(core::Money native, core::BrokerType aid,
 // account_manager.get_account_summary (or _build_fallback_summary when the ledger cannot be read).
 Json account_summary(storage::DataStore& store, core::BrokerType aid, core::BrokerType active, const std::string& now_iso,
                      std::int64_t fx_raw = kDefaultUsdTwdRateRaw);
+// R8-25 + R11-21 + R11-22: single-lock bounded non-blocking account_summary (nullopt if mutex OR SQLite busy!).
+std::optional<Json> try_account_summary_nonblocking(storage::DataStore& store, core::BrokerType aid,
+                                                    core::BrokerType active, const std::string& now_iso,
+                                                    std::int64_t fx_raw = kDefaultUsdTwdRateRaw,
+                                                    int busy_timeout_ms = 50,
+                                                    storage::LedgerStamp* out_stamp = nullptr);
+// R8-25 + R8-28: lock-free degraded summary when LedgerDb is busy/timed-out and no healthy snapshot is available.
+Json degraded_busy_summary(storage::DataStore& store, core::BrokerType aid, core::BrokerType active,
+                           const std::string& err, bool kill_latched = false, bool kill_active = false,
+                           bool kill_unknown = true, const std::string& label = {});
+// R7-30 + R8-28: lock-free account summary from AccountActor::snapshot() when LedgerDb mutex is contended or deadline expired!
+struct AccountSummarySnapshotInput {
+    storage::AccountPools pools;
+    const std::vector<storage::BotConfig>* bots{nullptr};
+    const std::vector<storage::ManualPosition>* manual_positions{nullptr};
+    const std::vector<storage::CustomEtf>* custom_etfs{nullptr};
+    std::size_t open_orders_count{0};
+    std::size_t needs_review_count{0};
+    std::size_t queued_compensation_count{0};
+    bool kill_switch_active{false};
+    bool kill_switch_persisted{false};
+    bool kill_latched{false};
+    bool kill_flag_unknown{false};
+    bool connected{false};
+    bool broker_healthy{false};
+    bool valuation_stale{true};
+    std::string label;
+};
+Json account_summary_from_snapshot(storage::DataStore& store, core::BrokerType aid, core::BrokerType active,
+                                   const AccountSummarySnapshotInput& in, std::int64_t fx_raw = kDefaultUsdTwdRateRaw);
 // AccountManager.build_global_live_summary_from_accounts
 Json global_live_summary(const std::vector<Json>& accounts, const std::vector<core::BrokerType>& all_ids,
                          std::int64_t fx_raw = kDefaultUsdTwdRateRaw);
@@ -54,7 +84,10 @@ Json accounts_body(storage::DataStore& store, const std::string& now_iso);
 // account strand) supplies the broker status, quotes, reservations, reconciliation, cash-gate state and session; when
 // null the M2 offline view is rendered.
 Json dashboard(storage::DataStore& store, core::BrokerType aid, std::int64_t now_utc_ms, const std::string& now_iso,
-               const DashboardLive* live = nullptr);
+               const DashboardLive* live = nullptr, bool read_only_snapshot = false,
+               const storage::AppSettings* settings_override = nullptr,
+               storage::LedgerDb* ledger_override = nullptr,
+               const storage::PortfolioSnapshot* snap_override = nullptr);
 // strategy_engine.list_custom_etfs (enriched rows)
 Json custom_etfs(storage::DataStore& store, core::BrokerType aid);
 // strategy_engine.get_watchlist -> [WatchlistItem.model_dump()]

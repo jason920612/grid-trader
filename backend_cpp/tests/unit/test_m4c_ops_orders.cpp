@@ -83,6 +83,9 @@ engine::Json mark_filled(Env& e, const std::string& id, const char* price, std::
     mf.fill_price = px(price);
     mf.filled_quantity = Shares::of(qty);
     mf.fee = money(fee);
+    const auto current = e.ledger->get_order_by_id(id).value();
+    mf.idempotency_key = (current.manual_fill_reversed ? "review-retry-" : "review-first-") + id;
+    if (current.manual_fill_reversed) mf.expected_revision = engine::review_revision(current);
     return engine::resolve_review_order(*e.ctx, mf);
 }
 
@@ -248,7 +251,8 @@ TEST_SUITE("m4c.ops_orders") {
         e.md->set_override("SMH", px("100"));
         e.set_cash(money("10000"));
         auto j = engine::preview_spot_order(*e.ctx, spot("SMH", Action::Buy, 10, "100.004"));
-        REQUIRE(j.size() == 25);  // the Python dict keys (+ active_bots_reserve_usd, protect_active_bot_reserve)
+        REQUIRE(j.size() == 26);  // Python dict keys (+ active_bots_reserve_usd, protect_active_bot_reserve, buy_cash_reserve_usd)
+        CHECK(j.contains("buy_cash_reserve_usd"));
         CHECK(j.begin().key() == "symbol");
         CHECK(std::prev(j.end()).key() == "max_buyable_shares");
         CHECK(jm(j["active_bots_reserve_usd"]).is_zero());
@@ -337,7 +341,9 @@ TEST_SUITE("m4c.ops_orders") {
         CHECK(jm(f["net_settlement_usd"]) == money("900256"));
         CHECK(jp(f["applied_fee_rate_pct"]) == px("0.0284"));
         CHECK(jm(f["tax_usd"]) == Money{});
-        CHECK(j["max_buyable_shares"] == 1666);  // 999,600 + 171 + 113 fees = 999,884 <= 1,000,000
+        CHECK(jm(j["effective_required_usd"]) == money("901282"));  // 855 + 427 before monthly rebates
+        CHECK(jm(j["remaining_cash_after_usd"]) == money("98718"));
+        CHECK(j["max_buyable_shares"] == 1664);  // 998,400 + 855 + 567 fits, another share does not
         check_wording(texts(j), "paper_tw");
         // in session a TW MKT BUY needs today's contract limit-up: the paper rig has none -> refused (fail closed)
         CHECK_THROWS_WITH_AS(engine::preview_spot_order(*e.ctx, spot("2330", Action::Buy, 1000, nullptr, storage::OrderKind::Mkt)),
@@ -387,9 +393,9 @@ TEST_SUITE("m4c.ops_orders") {
         // a non-manual order is refused (on an unrelated symbol so SMH has no post-mark open order)
         e.mock->quotes["NVDA"] = px("100");
         const auto plain = submit(e, draft("NVDA", Action::Buy, 1, "90"));
-        CHECK_THROWS_WITH_AS(engine::reverse_manual_fill(*e.ctx, plain.order.id, ""), "此委託並非人工補登成交，禁止執行人工沖銷", engine::EngineError);
-        CHECK_THROWS_WITH_AS(engine::reverse_manual_fill(*e.ctx, "ord-none", ""), "找不到該筆委託單", engine::EngineError);
-        const auto res = engine::reverse_manual_fill(*e.ctx, o.id, "輸入錯誤");
+        CHECK_THROWS_WITH_AS(engine::reverse_manual_fill(*e.ctx, plain.order.id, "", engine::review_revision(*e.ctx->db().get_order_by_id(plain.order.id))), "此委託並非人工補登成交，禁止執行人工沖銷", engine::EngineError);
+        CHECK_THROWS_WITH_AS(engine::reverse_manual_fill(*e.ctx, "ord-none", "", {}), "找不到該筆委託單", engine::EngineError);
+        const auto res = engine::reverse_manual_fill(*e.ctx, o.id, "輸入錯誤", engine::review_revision(*e.ctx->db().get_order_by_id(o.id)));
         CHECK(res["ok"] == true);
         CHECK(res["order"]["status"] == "needs_review");
         CHECK(jm(res["pools"]["broker_cash_usd"]) == money("100000"));
@@ -405,9 +411,10 @@ TEST_SUITE("m4c.ops_orders") {
         CHECK(rev.note.find("已執行人工補登沖銷(-10股)：輸入錯誤") != std::string::npos);
         CHECK(e.ledger->list_order_fills(o.id).empty());
         CHECK(e.saw("order_resolved"));
-        CHECK_THROWS_WITH_AS(engine::reverse_manual_fill(*e.ctx, o.id, ""), "此筆人工補登成交已執行過沖銷，不可重複沖銷", engine::EngineError);
+        CHECK_THROWS_WITH_AS(engine::reverse_manual_fill(*e.ctx, o.id, "", engine::review_revision(*e.ctx->db().get_order_by_id(o.id))), "此筆人工補登成交已執行過沖銷，不可重複沖銷", engine::EngineError);
         // the reviewed order can be booked again (the fill rows above the pre-fill quantity were removed)
-        CHECK(mark_filled(e, o.id, "94", 10, "1.00")["ok"] == true);
+        REQUIRE(mark_filled(e, o.id, "94", 10, "1.00")["ok"] == true);
+        REQUIRE(e.ledger->get_manual_position("SMH"));
         CHECK(e.ledger->get_manual_position("SMH")->shares == Shares::of(10));
         CHECK(e.ctx->pools().broker_cash_usd == money("99059"));
     }
@@ -432,13 +439,13 @@ TEST_SUITE("m4c.ops_orders") {
         auto moved = *e.ledger->get_manual_position("SMH");
         moved.shares = Shares::of(11);
         e.ledger->save_manual_position(moved, e.ctx->now_iso());
-        CHECK_THROWS_WITH_AS(engine::reverse_manual_fill(*e.ctx, o.id, ""), "手動現股持倉在人工補登後已有後續成交異動，禁止自動沖銷，請人工核對庫存與帳本",
+        CHECK_THROWS_WITH_AS(engine::reverse_manual_fill(*e.ctx, o.id, "", engine::review_revision(*e.ctx->db().get_order_by_id(o.id))), "手動現股持倉在人工補登後已有後續成交異動，禁止自動沖銷，請人工核對庫存與帳本",
                              engine::EngineError);
         CHECK(e.ledger->get_order_by_id(o.id)->manually_filled);
         moved.shares = Shares::of(10);
         e.ledger->save_manual_position(moved, e.ctx->now_iso());
         const Money cash_after_fill = e.ctx->pools().broker_cash_usd;
-        CHECK(engine::reverse_manual_fill(*e.ctx, o.id, "")["ok"] == true);
+        CHECK(engine::reverse_manual_fill(*e.ctx, o.id, "", engine::review_revision(*e.ctx->db().get_order_by_id(o.id)))["ok"] == true);
         const auto back = *e.ledger->get_manual_position("SMH");
         CHECK(back.shares == Shares::of(20));
         CHECK(back.avg_cost == px("90"));
@@ -474,7 +481,7 @@ TEST_SUITE("m4c.ops_orders") {
         bot.fees_paid_usd = bot.fees_paid_usd + money("1");
         e.ledger->save_bot(bot, e.ctx->now_iso());
         try {
-            (void)engine::reverse_manual_fill(*e.ctx, o.id, "");
+            (void)engine::reverse_manual_fill(*e.ctx, o.id, "", engine::review_revision(*e.ctx->db().get_order_by_id(o.id)));
             FAIL("expected EngineError");
         } catch (const engine::EngineError& ex) {
             CHECK(std::string(ex.what()) == "機器人在人工補登後已有後續異動（累計手續費已變更），禁止自動沖銷，請人工核對持倉與帳本");
@@ -482,7 +489,7 @@ TEST_SUITE("m4c.ops_orders") {
         bot.fees_paid_usd = bot.fees_paid_usd - money("1");
         bot.name = "改名後的機器人";  // a user config edit is never overwritten
         e.ledger->save_bot(bot, e.ctx->now_iso());
-        const auto res = engine::reverse_manual_fill(*e.ctx, o.id, "");
+        const auto res = engine::reverse_manual_fill(*e.ctx, o.id, "", engine::review_revision(*e.ctx->db().get_order_by_id(o.id)));
         CHECK(res["ok"] == true);
         bot = *e.ledger->get_bot(bot0.id);
         CHECK(bot.total_shares == Shares{});

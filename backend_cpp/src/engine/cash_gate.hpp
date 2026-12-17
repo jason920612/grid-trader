@@ -95,8 +95,9 @@ bool has_unabsorbed_filled_post_snap(EngineContext& ctx);
 TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable,
                                       bool assume_today_t0_confirmed = false);
 
-// Conservative BUY cash reserve: on TW live monthly-rebate accounts (where T+2 debits statutory 0.1425% and rebates
-// the discount next month), reserves statutory fee_discount=1.0; all other accounts return calc_fees net_settlement.
+// TW reserves the greater of configured fees and statutory settlement commission per exchange order.
+Money tw_remaining_buy_reserve(EngineContext& ctx, const storage::OrderRecord& o, Px price,
+                               const storage::AppSettings& s, Money* out_gross = nullptr);
 Money buy_cash_reserve_net(EngineContext& ctx, Shares qty, Px unit_price, const std::string& symbol,
                            const FeeArgs& fa, const storage::AppSettings& s, Money* out_gross = nullptr);
 
@@ -122,7 +123,7 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               std::optional<Money> prefunded_receivable_override = std::nullopt,
                                               Money prefunded_t0_receivable = Money{},
                                               Money prefunded_future_payable = Money{},
-                                              Money prefunded_future_local_buy = Money{});
+                                              Money prefunded_future_local_buy = Money{}, TwFeeOverlap tw_overlap = {});
 
 // (unsettled BUY net, unsettled SELL net) from order_fills on the exact settlement calendars (paper: 0 / 0).
 std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std::int64_t buy_extra_business_days = 0,

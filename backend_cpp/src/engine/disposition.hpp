@@ -35,9 +35,19 @@ struct ReserveResult {
     Shares reserved_now;  // shares reserve_stock was asked for by this call
 };
 ReserveResult ensure_disposition_sell_reserve(EngineContext& ctx, const std::string& symbol, Shares quantity);
-// M4-Fix-2 P1-21: strategy_engine _DispositionReserveFailed text of a manual (spot) SELL whose reservation failed.
+struct DispPendingReconcileResult {
+    bool resolved{false};
+    bool had_pending{false};
+    Shares broker_reserved;
+    std::string status;   // "none" | "confirmed" | "rejected" | "cleared_prepared" | "cleared_operator" | "still_pending" | "broker_unavailable"
+    std::string message;
+};
+// H24: explicit live-broker reconciliation & operator resolution for stuck disposition pending reserves.
+DispPendingReconcileResult reconcile_disposition_pending_reserve(EngineContext& ctx, const std::string& symbol,
+                                                                 bool confirm_not_reserved = false);
+// M4-Fix-2 P1-21 + P3-01: clean user-facing disposition reserve failure text (no internal SDK identifier).
 inline std::string disposition_reserve_failed_text(const std::string& symbol, const std::string& why) {
-    return symbol + " 為處置股，賣出前預收券（reserve_stock）失敗，委託未送出：" + why;
+    return symbol + " 為處置股，賣出前預收券失敗，委託未送出：" + why;
 }
 std::map<std::string, Shares> load_disp_reserved(EngineContext& ctx);
 void save_disp_reserved(EngineContext& ctx, const std::map<std::string, Shares>& m);

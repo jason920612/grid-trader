@@ -131,6 +131,9 @@ TEST_CASE("M5-Fix P1-C: the M4-Fix-1 P1-7 natural expiry still rolls once on arr
     broker::BrokerTradeStatus t;
     t.broker_order_id = o.broker_order_id;
     t.symbol = o.symbol;
+    t.action = o.action;
+    t.has_action = true;
+    t.trade_date_ymd = "2026-12-08";
     t.status = broker::TradeStatus::Cancelled;
     t.order_qty = o.quantity;
     const auto ev = engine::process_single_order_update(*e.ctx, t);

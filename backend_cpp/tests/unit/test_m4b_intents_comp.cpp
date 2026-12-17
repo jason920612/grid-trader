@@ -220,7 +220,7 @@ TEST_SUITE("m4b.comp") {
         r.limit_price = px("1000");
         const auto c = engine::enqueue_compensation(*e.ctx, r);
         e.mock->results.push_back(result(broker::OrderOutcome::Submitted, "TW-1"));
-        e.mock->results.push_back(result(broker::OrderOutcome::Rejected, "", "零股委託價格不符"));
+        e.mock->results.push_back(result(broker::OrderOutcome::Rejected, "", "零股價格超出漲跌停限制"));
         const auto evs = engine::process_compensation_queue(*e.ctx, *e.gw);
         REQUIRE(e.mock->placed.size() == 2);
         CHECK(e.mock->placed[0].quantity == Shares::of(1000));
@@ -342,7 +342,7 @@ TEST_SUITE("m4b.comp") {
         req.action = Action::Buy;
         req.quantity = Shares::of(1000);
         req.order_type = storage::OrderKind::Mkt;
-        req.tif = storage::TifType::Ioc;
+        req.tif = storage::TifType::Rod;  // this test expects a resting odd-lot after a cash trim
         req.idempotency_key = "cpp-tw-preopen-mkt-1";
         const auto qres = engine::place_spot_order(*e.ctx, *e.gw, req);
         CHECK(qres["queued"] == true);
@@ -448,7 +448,7 @@ TEST_SUITE("m4b.comp") {
         set_quote(e, "MSFT", "101", true);
         set_quote(e, "AAPL", "202", true);
         e.mock->set_status(ord_a.broker_order_id, broker::TradeStatus::Submitted, 10, 0, std::nullopt, "MSFT", Action::Buy);
-        e.mock->set_status(ord_b.broker_order_id, broker::TradeStatus::PartiallyFilled, 10, 4, px("200.40"), "AAPL", Action::Buy);
+        e.mock->set_status(ord_b.broker_order_id, broker::TradeStatus::PartiallyFilled, 10, 4, px("199.90"), "AAPL", Action::Buy);
 
         (void)engine::drive_open_mkt_reprices(*e.ctx, *e.gw);
         const auto fresh_b = *e.ledger->get_order_by_id(ord_b.id);
@@ -459,7 +459,7 @@ TEST_SUITE("m4b.comp") {
 
         // Full-fill race during cancel: if broker fills ord_b completely while cancel runs, 0 replacement is sent!
         const std::size_t placed_before = e.mock->placed.size();
-        e.mock->set_status(ord_b.broker_order_id, broker::TradeStatus::Filled, 10, 10, px("200.50"), "AAPL", Action::Buy);
+        e.mock->set_status(ord_b.broker_order_id, broker::TradeStatus::Filled, 10, 10, px("199.95"), "AAPL", Action::Buy);
         (void)engine::sync_broker_orders(*e.ctx, true);
         (void)engine::drive_open_mkt_reprices(*e.ctx, *e.gw);
         CHECK(e.mock->placed.size() == placed_before);

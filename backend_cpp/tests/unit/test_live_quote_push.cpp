@@ -288,7 +288,8 @@ TEST_SUITE("live_quote_push") {
             CHECK(received.back().second.symbol == "SMH");
             CHECK(received.back().second.price == px("452.45"));
             CHECK(received.back().second.change_pct == core::parse_ratio("1.25").value());
-            CHECK(received.back().second.prev_close == px("446.86"));
+            // R26-S1-P2-01: independent snapshot reference (449.22) takes precedence over derived price - price_chg (446.86).
+            CHECK(received.back().second.prev_close == px("449.22"));
             CHECK(received.back().second.rth_session_ready);
             CHECK_FALSE(received.back().second.is_stale);
         }
@@ -343,9 +344,9 @@ TEST_SUITE("live_quote_push") {
             const std::lock_guard<std::mutex> lock(cb_mu);
             return received.size();
         }();
-        REQUIRE(sup->call("fake.inject", obj({{"fault", "push_tick"}, {"session_id", sid}, {"code", "2330"}, {"close", "1050.00"}, {"intraday_odd", true}}))
+        REQUIRE(sup->call("fake.inject", obj({{"fault", "push_tick"}, {"session_id", sid}, {"code", "2330"}, {"close", "2265.00"}, {"intraday_odd", true}}))
                     .has_value());
-        REQUIRE(sup->call("fake.inject", obj({{"fault", "push_tick"}, {"session_id", sid}, {"code", "2330"}, {"close", "1045.00"}, {"intraday_odd", false}}))
+        REQUIRE(sup->call("fake.inject", obj({{"fault", "push_tick"}, {"session_id", sid}, {"code", "2330"}, {"close", "2255.00"}, {"intraday_odd", false}}))
                     .has_value());
         REQUIRE(m3test::wait_for([&] {
             const std::lock_guard<std::mutex> lock(cb_mu);
@@ -355,7 +356,7 @@ TEST_SUITE("live_quote_push") {
             const std::lock_guard<std::mutex> lock(cb_mu);
             CHECK(received.back().first == core::BrokerType::ShioajiTwSim);
             CHECK(received.back().second.symbol == "2330");
-            CHECK(received.back().second.price == px("1045.00"));
+            CHECK(received.back().second.price == px("2255.00"));
         }
     }
 

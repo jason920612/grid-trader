@@ -1,15 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Save, Sliders, X } from 'lucide-react'
-import {
-  api,
-  clearPendingOrderKey,
-  getOrCreatePendingOrderKey,
-  getSelectedAccountId,
-  getUnresolvedUnknownOrders,
-  isAmbiguousOrderError,
-  isDefiniteRejectionError,
-  markPendingOrderUnknown,
-} from '../api'
+import { api, getSelectedAccountId, getUnresolvedUnknownOrders, isAmbiguousOrderError } from '../api'
+import { beginOrderSubmission } from '../utils/orderSubmissionGuard'
 import type {
   BotItem,
   BrokerType,
@@ -499,13 +491,19 @@ export function ClassicGridEditPanel({
 
     const reqSig = JSON.stringify(['classic_grid_edit', accountId, bot.id, submitPayload])
     const summaryLabel = `修改 ${bot.symbol} 普通網格參數`
-    const idemKey = getOrCreatePendingOrderKey('bot', accountId, reqSig, 'cge', summaryLabel)
+    const submission = beginOrderSubmission('bot', accountId, reqSig, 'cge', summaryLabel)
 
     try {
-      const res = await api.editClassicGrid(bot.id, submitPayload, idemKey, accountId)
-      if (res.pending_cancel) {
+      const res = await api.editClassicGrid(bot.id, submitPayload, submission.key, accountId)
+      if (res.unknown || res.initial_order_unknown) {
+        submission.markUnknown(res.message || '修改普通網格後啟動／補買委託結果不明（券商回應逾時）')
+        if (mountedRef.current) setPendingCancelBanner(null)
+        await onSaved(
+          res.message || `⚠️ 已套用參數，但啟動／補買委託結果不明，請先至${orderCheckPlace(accountId)}核對，切勿重複送出`
+        )
+      } else if (res.pending_cancel) {
         // Phase 1 live async cancel succeeded -> clear persistent key so Phase 2 click uses a fresh key!
-        clearPendingOrderKey('bot', accountId, reqSig)
+        submission.clear()
         if (mountedRef.current) {
           setPendingCancelBanner(
             res.message ||
@@ -514,22 +512,8 @@ export function ClassicGridEditPanel({
         }
         onNotify(res.message || '已送出舊網格撤單，待撤單確認完成後再點一次套用即可切換至新網格')
         await onSaved('')
-      } else if (res.unknown || res.initial_order_unknown) {
-        // P1-4: Retain idempotency key & surface persistent unknown-order banner when post-edit submit timed out!
-        markPendingOrderUnknown(
-          'bot',
-          accountId,
-          reqSig,
-          summaryLabel,
-          res.message || '修改普通網格後啟動／補買委託結果不明（券商回應逾時）',
-          idemKey
-        )
-        if (mountedRef.current) setPendingCancelBanner(null)
-        await onSaved(
-          res.message || `⚠️ 已套用參數，但啟動／補買委託結果不明，請先至${orderCheckPlace(accountId)}核對，切勿重複送出`
-        )
       } else {
-        clearPendingOrderKey('bot', accountId, reqSig)
+        submission.clear()
         if (mountedRef.current) setPendingCancelBanner(null)
         await onSaved(
           activePreview?.is_structural
@@ -540,18 +524,11 @@ export function ClassicGridEditPanel({
         )
       }
     } catch (e) {
-      if (isDefiniteRejectionError(e)) {
-        clearPendingOrderKey('bot', accountId, reqSig)
-        onNotify(`修改參數失敗：${(e as Error).message}`)
-      } else {
-        // P2-10: Persist unknown outcome in sessionStorage so global banner warns across modal close/reload!
-        markPendingOrderUnknown('bot', accountId, reqSig, summaryLabel, (e as Error).message, idemKey)
-        onNotify(
-          isAmbiguousOrderError(e)
-            ? `⚠️ ${(e as Error).message}`
-            : `⚠️ 修改結果不明（${(e as Error).message}），請先至${orderCheckPlace(accountId)}核對後再重試`
-        )
-      }
+      const msg = (e as Error).message
+      const { rejected, message } = submission.fail(e, isAmbiguousOrderError(e)
+        ? `⚠️ ${msg}`
+        : `⚠️ 修改結果不明（${msg}），請先至${orderCheckPlace(accountId)}核對後再重試`)
+      onNotify(rejected ? `修改參數失敗：${message}` : message)
     }
   }
 

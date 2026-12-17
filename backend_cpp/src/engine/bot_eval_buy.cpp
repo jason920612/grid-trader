@@ -3,6 +3,7 @@
 
 #include "engine/bot_legs.hpp"
 #include "engine/bot_rules.hpp"
+#include "engine/comp_dispatch.hpp"
 #include "engine/disposition.hpp"
 #include "engine/order_guards.hpp"
 
@@ -20,9 +21,10 @@ std::string event_for(const SubmitOutcome& out) {
             }
             return "order_blocked";
         }
+        case SubmitKind::Cancelled: return "order_cancelled";
         case SubmitKind::Rejected: return "order_rejected";
         case SubmitKind::Unknown: return "order_unknown";
-        case SubmitKind::Submitted: return "order_submitted";
+        case SubmitKind::Submitted: return out.order.filled_quantity.is_positive() ? "order_partial_filled" : "order_submitted";
         case SubmitKind::Filled:
             return out.order.filled_quantity < out.order.quantity ? "order_partial_filled" : "order_filled";
     }
@@ -106,7 +108,11 @@ Json LegRun::to_json() const {
 
 void absorb_leg(LegRun& run, SubmitOutcome&& out, bool first) {
     const bool unknown_leg = out.kind == SubmitKind::Unknown;
-    if (first || unknown_leg) {
+    if (out.kind == SubmitKind::Cancelled && out.order.reject_category) {
+        out.kind = SubmitKind::Rejected;
+        out.reject_category = out.order.reject_category;
+    }
+    if (first || unknown_leg || (out.kind == SubmitKind::Rejected && out.order.comp_id)) {
         run.kind = out.kind;
         run.block_code = out.block_code;
         run.reject_category = out.reject_category;
@@ -114,6 +120,8 @@ void absorb_leg(LegRun& run, SubmitOutcome&& out, bool first) {
         run.event = event_for(out);
     }
     if (unknown_leg) run.unknown = true;
+    if (out.kind == SubmitKind::Cancelled || out.kind == SubmitKind::Rejected)
+        run.sent = run.sent + dispatched_quantity(out.order);
     if (out.kind == SubmitKind::Submitted || out.kind == SubmitKind::Filled) run.sent = run.sent + out.order.quantity;
     run.filled = run.filled + out.order.filled_quantity;
     for (auto& e : out.events) run.events.push_back(std::move(e));
@@ -137,6 +145,14 @@ LegRun execute_buy_all_legs(EngineContext& ctx, OrderGateway& gw, const std::str
         return run;
     }
     if (disposition_blocks_buy(ctx, bot0->symbol, args.quantity)) {
+        const auto disp = disposition_info(ctx, bot0->symbol);
+        if (disp && disp->status_unknown) {
+            // P2-23: transient unknown skips buy without latching bot.disposition_buy_hold or sending a bogus 0-level alert!
+            run.event = "order_blocked";
+            run.block_code = BlockCode::BrokerUnhealthy;
+            run.message = bot0->symbol + " 處置狀態暫時無法確認，為保安全先略過本輪買進（待連線恢復後自動恢復）";
+            return run;
+        }
         // Wave 2 (A4): the intent is kept; reserve_earmarking is NEVER called
         storage::BotConfig b = *bot0;
         if (auto ev = sync_bot_disposition_hold(ctx, b, true)) run.events.push_back(*ev);

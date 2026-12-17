@@ -27,6 +27,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -74,7 +75,16 @@ public:
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
     [[nodiscard]] bool available() const noexcept { return db_.has_value(); }
     [[nodiscard]] bool read_only() const noexcept { return open_mode_ == OpenMode::ReadOnly; }
+    // R7-30 + R8-25: acquire LedgerDb::mutex_ non-blockingly and hold across bounded read (zero TOCTOU race!).
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> try_lock_guard() noexcept {
+        return std::unique_lock<std::recursive_mutex>(mutex_, std::try_to_lock);
+    }
+    [[nodiscard]] bool try_lock_available() noexcept {
+        auto lk = try_lock_guard();
+        return lk.owns_lock();
+    }
     SqliteDb& db();  // throws when !available()
+    [[nodiscard]] LedgerStamp mutation_stamp();
     void checkpoint();
 
     // Red-team P1-6: one atomic multi-step write.  fn() runs under the ledger lock inside ONE `BEGIN IMMEDIATE`
@@ -90,6 +100,7 @@ public:
 
     // ------------------------------------------------------------------------------------------- kv / settings
     std::optional<std::string> get_kv(const std::string& key);
+    std::optional<std::pair<std::string, std::string>> get_kv_with_updated_at(const std::string& key);
     void set_kv(const std::string& key, const std::string& value, const std::string& now_iso);
     // M5-Fix: engine-private bookkeeping keys (never read by the Python backend).  delete_kv: true when a row was removed.
     bool delete_kv(const std::string& key);
@@ -117,25 +128,39 @@ public:
 
     // ------------------------------------------------------------------------------------------------ orders
     std::vector<OrderRecord> list_orders(std::int64_t limit = 200);
+    // The history limit never excludes reserved orders or unconfirmed executions.
+    std::vector<OrderRecord> list_recent_and_unresolved_orders(std::int64_t limit = 200);
     SafeList<OrderRecord> list_orders_safe(std::int64_t limit = 200);
     std::vector<OrderRecord> list_open_orders();
     SafeList<OrderRecord> list_open_orders_safe();
-    std::vector<OrderRecord> list_reserved_orders();
-    SafeList<OrderRecord> list_reserved_orders_safe();
+    // Only cash/share calculations include terminal reports awaiting settlement in the local ledger.
+    std::vector<OrderRecord> list_reserved_orders(bool include_unbooked = false);
+    SafeList<OrderRecord> list_reserved_orders_safe(bool include_unbooked = false);
     std::vector<OrderRecord> list_needs_review_orders(const std::optional<std::string>& bot_id = {});
     SafeList<OrderRecord> list_needs_review_orders_safe(const std::optional<std::string>& bot_id = {});
     std::optional<OrderRecord> get_order_by_id(const std::string& id);
     std::optional<OrderRecord> get_order_by_broker_id(const std::string& broker_order_id);
+    std::vector<OrderRecord> list_orders_by_broker_id(const std::string& broker_order_id);
     std::optional<OrderRecord> find_order_by_comp_id(const std::string& comp_id);
     std::optional<OrderRecord> find_order_by_idempotency_key(const std::string& key);
-    OrderRecord save_order(const OrderRecord& o);
+    OrderRecord save_order(const OrderRecord& o, bool keep_deferred_t1 = false);
     bool delete_order(const std::string& id);  // pending_submit only
     bool record_order_fill(const OrderFill& f);  // false when (order_id, cum_filled_qty) was already settled
     std::vector<OrderFill> list_order_fills(const std::string& order_id);
-    Money monthly_traded_volume(const std::string& year_month, const std::optional<std::string>& exclude_order_id = {});
+    struct FeeSlice {
+        std::string order_id, fill_id;
+        Money gross;
+        std::string created_at;
+        std::optional<std::string> deal_seq{};
+    };
+    std::vector<FeeSlice> monthly_fee_slices(const std::string& year_month);
+    Money monthly_traded_volume(const std::string& year_month, const std::optional<std::string>& exclude_order_id = {},
+                                const std::optional<std::string>& as_of_order_id = {});
 
     // ------------------------------------------------------------------------------------ cashflow / manual
     std::vector<CashflowEntry> list_ledger(std::int64_t limit = 200);
+    std::int64_t max_ledger_rowid();
+    std::vector<CashflowEntry> list_ledger_after_rowid(std::int64_t after_rowid);
     CashflowEntry save_ledger_entry(const CashflowEntry& e);
     std::vector<ManualPosition> list_manual_positions();
     SafeList<ManualPosition> list_manual_positions_safe();
@@ -143,10 +168,12 @@ public:
     ManualPosition save_manual_position(ManualPosition p, const std::string& now_iso);
     void delete_manual_position(const std::string& symbol);
     ManualRealizedPnl save_manual_realized_pnl(const ManualRealizedPnl& e);
+    void restate_manual_sales(const std::vector<ManualRealizedPnl>& sales);
     Money total_manual_realized_pnl();
     Money archived_custom_etf_realized_pnl();
 
     // ------------------------------------------------------------------------------------ compensation queue
+    std::vector<QueuedCompensationOrder> list_compensation_orders_by_basket(const std::string& basket_id);
     std::vector<QueuedCompensationOrder> list_compensation_orders(const std::optional<std::string>& status = {},
                                                                   std::int64_t limit = 100);
     SafeList<QueuedCompensationOrder> list_compensation_orders_safe(const std::optional<std::string>& status = {},
@@ -166,12 +193,17 @@ public:
     bool delete_custom_etf(const std::string& id);
 
     // get_portfolio_valuation_snapshot: pools + bots + manual positions + custom ETFs in ONE transaction.
+    // R11-22: non-mutating, single-attempt DEFERRED MVCC snapshot for bounded HTTP reads (never takes BEGIN IMMEDIATE).
+    PortfolioSnapshot portfolio_snapshot_readonly(const std::string& now_iso);
     PortfolioSnapshot portfolio_snapshot(const std::string& now_iso);
 
     // ------------------------------------------------------------------- M4-A engine helpers (ledger_db_engine.cpp)
     // list_orders_needing_sync: reserved statuses + tentative fill price + cancelled / rejected / expired orders
     // with a broker id updated at/after `cutoff_iso` (Python: now - 5 days), oldest first, never truncated.
     std::vector<OrderRecord> list_orders_needing_sync(const std::string& cutoff_iso);
+    // One bounded page, with same-day push hints before the rotating cursor.
+    std::vector<std::string> filled_broker_ids_on(const std::string& session_day, const std::string& cursor = {},
+                                                  const std::set<std::string>& pushed = {});
     SafeList<OrderRecord> list_orders_needing_sync_safe(const std::string& cutoff_iso);
     struct RecentFillRow {
         std::string order_id;
@@ -180,7 +212,9 @@ public:
         Money fee_usd;
         std::string created_at;
         Shares delta_qty;
-        std::string session_date;  // orders.effective_et_date or submitted_et_date (YYYY-MM-DD), "" when absent
+        std::string session_date;
+        Shares order_qty{};
+        std::string fallback_id;  // orders.effective_et_date or submitted_et_date (YYYY-MM-DD), "" when absent
     };
     std::vector<RecentFillRow> list_recent_order_fills(const std::string& since_iso);  // newest first
     struct FillOwnerRow {
@@ -195,9 +229,42 @@ public:
         std::string session_date;  // effective_et_date or submitted_et_date (10 chars), "" when absent
     };
     std::vector<FillOwnerRow> list_fills_since(const std::string& since_iso, const std::optional<std::string>& action = {});
-    // Spreads the corrected totals over the order's fill chunks pro rata by delta_qty (last chunk takes the rest).
+    // Spreads the corrected totals over the order's fill chunks (cumulative-difference guarantees every fee chunk >= 0;
+    // when explicit per-chunk notionals/fees are supplied from deals[] or confirmed prefix, preserves exact chunk values).
     void adjust_order_fills_for_price_correction(const std::string& order_id, Px new_avg_price,
-                                                 Money new_total_notional, Money new_total_fee);
+                                                 Money new_total_notional, Money new_total_fee,
+                                                 const std::vector<std::pair<Px, Money>>& per_chunk_override = {},
+                                                 const std::vector<Money>& per_chunk_fee_override = {}, bool fee_only = false);
+    // R12-11: current highest order_fills rowid for ownership-transfer replay checkpoints.
+    [[nodiscard]] std::int64_t max_order_fill_rowid();
+    // R8-22: in-place restoration of fill amounts preserving original rowid, broker_order_id & chronological tie-break order.
+    bool update_order_fill_amounts(const std::string& fill_id, Px fill_price, Money notional_usd, Money fee_usd);
+    enum class OwnerFillScope : std::uint8_t {
+        ManualSpot = 0,
+        RegularBot = 1,
+        CustomEtf = 2,
+        EtfBotConstituent = 3,
+    };
+    struct OwnerFillChronRow {
+        std::string fill_id;
+        std::string order_id;
+        std::string action;  // "BUY" | "SELL"
+        Shares delta_qty;
+        Money notional_usd;
+        Money fee_usd;
+        std::optional<std::int64_t> leg_index;
+        Shares cum_filled_qty{};  // R8-03: exact per-fill cumulative qty for ClassicGrid per-fill allocation lookup
+        std::int64_t rowid{0};    // Structural edit checkpoint, independent of execution order.
+        std::string created_at{};
+        std::optional<std::string> deal_seq{};
+        Px fill_price{};
+        Shares reported_qty{};
+    };
+    // P1-07 + R6-P1-04/05 + R6-P2-01: chronological owner fill stream for exact buy cost, avg_cost & realized P&L replay.
+    std::vector<OwnerFillChronRow> list_owner_fills_chronological(const std::string& symbol,
+                                                                  const std::optional<std::string>& bot_id,
+                                                                  std::optional<std::int64_t> cycle_count = std::nullopt,
+                                                                  OwnerFillScope scope = OwnerFillScope::ManualSpot);
     std::int64_t delete_order_fills_above(const std::string& order_id, Shares prev_cum_qty);
     // queued + resting_limit rows of `bot_id` (optionally one side / leg) -> cancelled_user with `note`.
     // M4-C1 custom ETFs (database.py find_orders_by_idempotency_prefix / find_orders_by_comp_id /

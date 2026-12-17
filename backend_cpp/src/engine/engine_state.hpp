@@ -135,9 +135,13 @@ struct ExRightsCache {
 };
 
 struct RuntimeState {
+    std::string filled_watch_cursor;
+    std::set<std::string> pushed_fill_ids;  // Cleared on the next sync. Always intersect with today's ledger.
+
     std::map<std::string, std::int64_t> untradable_since_mono;       // bot id -> first untradable RTH tick
     std::map<std::string, std::int64_t> untradable_last_alert_mono;  // bot id -> last quote_untradable_alert
     std::map<std::string, std::int64_t> notify_last_mono;            // throttle key -> last push (disposition ...)
+    std::map<std::string, std::int64_t> deals_pending_last_poll_mono;  // M11: throttle cross-day deals_gross_pending polls
     std::map<std::string, std::pair<std::string, Px>> tw_close_recorded;  // symbol -> (date, close)
     ExRightsCache ex_rights;
     // TWSE TWT48U + TPEx ex-rights fetcher (production: feeds::fetch_tw_ex_rights_schedule; tests inject one).

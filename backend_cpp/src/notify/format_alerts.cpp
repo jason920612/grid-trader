@@ -123,7 +123,7 @@ std::string position_protection_failed(const EventView& v) {
            esc_or(v.get("reason"), "");
 }
 
-const std::array<KindEntry, 37> kAlertKinds{{
+const std::array<KindEntry, 39> kAlertKinds{{
     {"trailing_exit_started", [](const EventView& v) { return titled("🛡️ 移動停利出場中", bot_or_symbol(v), v); }},
     {"trailing_exit_reverted", [](const EventView& v) { return titled("✅ 站回停利線 · 撤回出場續抱", bot_or_symbol(v), v); }},
     {"disposition_buy_hold", [](const EventView& v) { return titled("⚠️ 處置股暫停買進 · 意圖保留", v.get("symbol"), v); }},
@@ -131,6 +131,9 @@ const std::array<KindEntry, 37> kAlertKinds{{
     {"disposition_reserve_failed",
      [](const EventView& v) { return titled("🚨 處置股預收券失敗 · 賣單未送出", v.get("symbol"), v); }},
     {"ex_dividend_adjusted", [](const EventView& v) { return titled("💰 除息價位等比換算", bot_or_symbol(v), v); }},
+    {"corporate_action_buy_resumed", [](const EventView& v) { return titled("✅ 除息確認 · 自動恢復買進", bot_or_symbol(v), v); }},
+    {"rolled_comp_duplicate_order_alert",
+     [](const EventView& v) { return titled("🚨 延遲成交 · 續掛單可能重複成交", v.get("symbol"), v); }},
     {"corporate_action_paused",
      [](const EventView& v) { return titled("⚠️ 除權／股數變動 · 機器人已暫停待確認", bot_or_symbol(v), v); }},
     {"corporate_action_buy_paused",

@@ -114,6 +114,8 @@ void report(Env& e, const storage::OrderRecord& o, broker::TradeStatus st, std::
     u.broker_order_id = o.broker_order_id;
     u.symbol = o.symbol;
     u.action = o.action;
+    u.has_action = true;
+    u.order_datetime_ms = e.clock.now_utc_ms();
     u.status = st;
     u.order_qty = o.quantity;
     u.filled_qty = Shares::of(filled);

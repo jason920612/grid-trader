@@ -239,23 +239,22 @@ void AccountManager::shutdown() {
     if (monitor_) monitor_->stop();
     shutdown_log_.emplace_back("monitor_stopped");
     std::vector<std::shared_ptr<broker::IBroker>> brokers;
+    std::vector<std::unique_ptr<AccountActor>> actors;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
         for (auto& [id, slot] : slots_) {
-            // M4-C2: drain the strand first - a command whose result was already handed back (HTTP reply sent) may
-            // still be republishing its snapshot; destroying the actor under it would be a use-after-free.
-            // M5-Fix P2-17: quiesce() closes the broker-callback gate BEFORE that drain (a push from a broker thread
-            // can no longer post behind it and run on the actor while it is destroyed below) and unwires the
-            // callbacks on the strand; async work still queued behind the drain skips.
-            if (slot.actor) {
-                try {
-                    slot.actor->quiesce();
-                } catch (...) {
-                }
-            }
-            slot.actor.reset();
+            if (slot.actor) actors.push_back(std::move(slot.actor));
         }
     }
+    // M09: drain & destroy actors OUTSIDE AccountManager::mutex_ so an in-flight strand task can never invert locks!
+    for (auto& act : actors) {
+        try {
+            act->quiesce();
+        } catch (...) {
+        }
+        act.reset();
+    }
+    actors.clear();
     {
         const std::lock_guard<std::mutex> blk(broker_mu_);
         for (auto& [id, br] : brokers_) {
@@ -488,6 +487,7 @@ broker::BrokerConnectionStatus AccountManager::reload_broker_on_strand(BrokerTyp
     if (fresh->broker_type() != account) throw EngineError("禁止跨帳號共用券商（隔離保護）");
     const std::shared_ptr<broker::IBroker> old = ctx.broker_ptr();
     if (old && old.get() != fresh.get()) {
+        ctx.kill().set_change_listener({});
         AccountActor::unwire_broker_callbacks(*old);  // a late push of the replaced adapter never lands here
         ctx.replace_broker(fresh);
         {

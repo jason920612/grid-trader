@@ -17,6 +17,7 @@
 #include "market/session_info.hpp"
 
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -59,7 +60,10 @@ struct DashboardLive {
     bool has_session{false};
 };
 
-DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDataProvider* md);
+DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDataProvider* md,
+                                     const storage::PortfolioSnapshot* snap_override = nullptr,
+                                     const storage::AppSettings* settings_override = nullptr,
+                                     std::optional<std::int64_t> deadline_mono_ms = std::nullopt);
 
 Json quote_json(const feeds::Quote& q);
 Json broker_status_json(const broker::BrokerConnectionStatus& st);
@@ -70,7 +74,61 @@ public:
     std::optional<Json> get(core::BrokerType a, std::uint64_t version, std::int64_t mono_now) const;
     std::optional<Json> get_stale(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
                                   std::int64_t max_age_ms = 120'000) const;
-    void put(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body);
+    // Returns the most recent cached body regardless of snapshot version (busy-strand fallback during order bursts).
+    struct StaleDashboardHit {
+        Json body;
+        std::uint64_t version{0};
+        bool cross_version{false};
+        storage::LedgerStamp ledger_stamp;
+    };
+    std::optional<StaleDashboardHit> get_meta(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+                                              std::optional<storage::LedgerStamp> expected_stamp = std::nullopt) const;
+    std::optional<StaleDashboardHit> get_stale_meta(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+                                                    std::int64_t max_age_ms = 120'000) const;
+    std::optional<Json> get_any_stale(core::BrokerType a, std::int64_t mono_now,
+                                      std::int64_t max_age_ms = 300'000) const;
+    std::optional<StaleDashboardHit> get_any_stale_meta(core::BrokerType a, std::uint64_t expected_version,
+                                                        std::int64_t mono_now, std::int64_t max_age_ms = 300'000) const;
+    struct RenderResult {
+        bool ok{false};
+        std::shared_ptr<const Json> body;  // M07: noexcept copy into promise; zero aliasing mutation
+        int error_status{503};
+        Json error_detail;
+        std::uint64_t version{0};          // R8-26: actual rendered snapshot version for single-flight followers!
+        storage::LedgerStamp ledger_stamp; // R11-21: exact SQLite stamp paired with rendered snapshot!
+    };
+    struct RenderFlight {
+        std::uint64_t epoch{0};
+        std::uint64_t version{0};
+        std::promise<RenderResult> prom;
+        std::shared_future<RenderResult> fut;
+        RenderFlight(std::uint64_t ep = 0, std::uint64_t ver = 0)
+            : epoch(ep), version(ver), fut(prom.get_future().share()) {}
+    };
+    // Single-flight coalescing per account keyed by (invalidation_epoch, snapshot_version): concurrent misses share ONE
+    // strand render; invalidate() bumps epoch and detaches old flights so stale renders NEVER poison post-mutation reads.
+    std::pair<std::shared_ptr<RenderFlight>, bool> join_or_start_render(core::BrokerType a, std::uint64_t version = 0);
+    void finish_render(core::BrokerType a, const std::shared_ptr<RenderFlight>& flight, RenderResult result) noexcept;
+    void put(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body,
+             std::optional<std::uint64_t> expected_epoch = std::nullopt, storage::LedgerStamp stamp = {});
+    // H13 + R7-31 + R11-21: cached + single-flight live account overlay with source version, ledger stamp & stale meta!
+    struct OverlayHit {
+        Json body;
+        std::uint64_t version{0};
+        std::int64_t at_mono{0};
+        bool cross_version{false};
+        bool stale_fallback{false};
+        storage::LedgerStamp ledger_stamp;
+    };
+    std::optional<OverlayHit> get_overlay_meta(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+                                               bool allow_any_stale = false, std::int64_t max_age_ms = 300'000,
+                                               std::optional<storage::LedgerStamp> expected_stamp = std::nullopt) const;
+    std::optional<Json> get_overlay(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+                                    bool allow_any_stale = false, std::int64_t max_age_ms = 300'000) const;
+    void put_overlay(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body,
+                     std::optional<std::uint64_t> expected_epoch = std::nullopt, storage::LedgerStamp stamp = {});
+    std::pair<std::shared_ptr<RenderFlight>, bool> join_or_start_overlay(core::BrokerType a, std::uint64_t version = 0);
+    void finish_overlay(core::BrokerType a, const std::shared_ptr<RenderFlight>& flight, RenderResult result) noexcept;
     std::optional<Json> get_watchlist(core::BrokerType a, std::int64_t mono_now, std::int64_t max_age_ms = 2'000,
                                       bool allow_quote_stale = false) const;
     void put_watchlist(core::BrokerType a, std::int64_t mono_now, const Json& body);
@@ -86,12 +144,17 @@ private:
         std::int64_t at_mono{0};
         bool quote_fresh{true};
         std::shared_ptr<const Json> body;
+        storage::LedgerStamp ledger_stamp;
     };
     std::int64_t ttl_ms_;
     mutable std::mutex mu_;
     std::map<core::BrokerType, Entry> entries_;
+    std::map<core::BrokerType, Entry> overlay_entries_;
     std::map<core::BrokerType, Entry> wl_entries_;
     std::map<core::BrokerType, std::int64_t> wl_warm_at_;
+    std::map<core::BrokerType, std::uint64_t> inv_epochs_;
+    std::map<core::BrokerType, std::shared_ptr<RenderFlight>> inflight_renders_;
+    std::map<core::BrokerType, std::shared_ptr<RenderFlight>> inflight_overlays_;
 };
 
 // Off-strand quote/sparkline warmup and cache-only fallback for GET /api/watchlist so live trading strands never block.

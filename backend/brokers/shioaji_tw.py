@@ -31,12 +31,13 @@ from ..engine.calculator import (
     round_tw_price,
 )
 from ..engine.market_hours import TW_TZ, is_sinopac_maintenance_window, is_twse_trading_day
+from ..engine.tw_settlement import civil_date
 from ..models import AppSettings, BrokerType, KBar, Quote
 from .base import (
-    ORDER_DETAIL_INACTIVE_PENDING,
     OddLotQuote,
     QuoteLiveness,
     BrokerAccountBalance,
+    BrokerSettlement,
     BrokerAdapter,
     BrokerConnectionStatus,
     BrokerOrderRequest,
@@ -55,7 +56,12 @@ from .shioaji_common import (
     ca_status_fields,
     classify_place_order_exception,
     inspect_cancel_response,
-    is_inactive_status,
+    parse_execution,
+    stage_snapshots,
+    account_identity,
+    owns_account, account_error, session_account_ok, overlay_halt,
+    cancel_target_matches,
+    _trade_day,
     map_shioaji_status,
     read_ca_expiry,
 )
@@ -66,6 +72,22 @@ TW_HEARTBEAT_SYMBOLS: tuple[str, ...] = ("2330",)
 STREAM_ALIVE_MAX_AGE_SEC = 90.0
 
 
+def _settlement_row(raw: Any) -> BrokerSettlement:
+    """Keep dated rows (including zero placeholders) separate from the pending balance totals."""
+    amount = float(getattr(raw, "amount", None))
+    code = getattr(raw, "currency", None)
+    currency = str(getattr(code, "value", code) or "TWD").strip().upper()
+    if not math.isfinite(amount) or currency not in ("TWD", "NTD"):
+        raise ValueError("無效的台股交割金額或幣別")
+    token = str(getattr(raw, "T", "")).strip()
+    offset = int(token) if token in ("0", "1", "2", "3", "4", "5") else None
+    day = civil_date(getattr(raw, "date", ""))
+    if amount and day is None and offset is None:
+        raise ValueError("台股交割明細缺少有效日期及交割天數")
+    return BrokerSettlement(date=day.isoformat() if day else "", amount=amount,
+                            t_day=offset, currency=currency)
+
+
 class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
     """BrokerAdapter wrapping SinoPac Shioaji SDK == 1.8.0 for Taiwan stocks (S account)."""
 
@@ -73,7 +95,9 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         self,
         settings: AppSettings,
         market_data: MarketDataProvider,
+        *, ledger=None,
     ) -> None:
+        self._ledger = ledger
         self.settings = settings
         self.market_data = market_data
         self.broker_type: BrokerType = (
@@ -81,6 +105,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         )
         self._api: Any = None
         self._tw_account: Any = None
+        self._pinned_account_identity: tuple[str, str, str] | None = None
         self._connected: bool = False
         self._degraded: bool = False
         self._quote_fallback_active: bool = False
@@ -98,7 +123,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         self._last_error: str = ""
         self._account_id: str = "未連線"
         self._active_trades: dict[str, Any] = {}
-        self._order_lot_mult_by_id: dict[str, int] = {}
+        self._order_lot_mult_by_id: dict[tuple[str, str], int] = {}
         self._contract_cache: dict[str, Any] = {}
         self._contract_cache_tw_date: str = ""
         self._contract_refetch_tw_date: str = ""
@@ -106,7 +131,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         self._contract_refetch_done_tw_date: str = ""
         self._contract_refetch_last_mono: float = 0.0
         self._contract_refetch_attempts_today: int = 0
-        self._tick_halt_tw_date: dict[str, tuple[str, bool]] = {}
+        self._tick_halt_tw_date: dict[str, tuple[str, bool, float]] = {}
         self._snap_cache: dict[str, tuple[float, Quote]] = {}
         self._snap_ttl_sec: float = 15.0
         self._subscribed_snap_ttl_sec: float = 60.0
@@ -127,6 +152,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         self._last_trade_poll_mono: float = 0.0
         self._trade_poll_min_interval_sec: float = 25.0
         self._cached_trade_updates: dict[str, BrokerOrderUpdate] = {}
+        self._dated_trade_updates: dict[str, dict[str, BrokerOrderUpdate]] = {}
         # Cached api.usage() telemetry (5-minute TTL, zero network I/O on get_status())
         self._usage_cache: Optional[dict] = None
         self._usage_fetched_mono: float = 0.0
@@ -135,7 +161,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         # P0-6: intraday odd-lot (IntradayOdd) streams kept strictly apart from the common-lot book
         self._odd_subscribed: dict[str, Any] = {}
         self._desired_odd_symbols: list[str] = []
-        self._odd_tick_cache: dict[str, tuple[float, float]] = {}  # code -> (mono, last odd price)
+        self._odd_tick_cache: dict[str, tuple[Optional[float], float]] = {}  # code -> (source mono, last odd price)
         self._odd_bidask_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._bidask_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         # Open facts (typhoon / unscheduled closure detection)
@@ -234,15 +260,15 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 )
                 return self.get_status()
 
-            signed = getattr(tw_acc, "signed", None)
-            if signed is False and not self.settings.shioaji_simulation:
+            error = account_error(self, tw_acc, "S")
+            if error:
                 self._safe_logout(api)
                 self._api = None
                 self._tw_account = None
                 self._connected = False
-                self._account_id = f"S-{getattr(tw_acc, 'account_id', 'UNSIGNED')}"
-                self._last_error = "偵測到台股證券 S 帳戶尚未完成永豐 API 約定書簽署（signed=False），實盤禁止連線。"
+                self._last_error = error
                 return self.get_status()
+            self._pinned_account_identity = account_identity(tw_acc)
 
             self._api = api
             self._tw_account = tw_acc
@@ -270,8 +296,8 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             self._contract_refetch_attempts_today = 0
             self._contract_probe_last_mono = -1e9
             self._stock_info_cache.clear()
-            self._tick_halt_tw_date.clear()
             self._cached_trade_updates.clear()
+            self._dated_trade_updates.clear()
             self._trades_dirty = True
             self._order_callback_registered = False
             with self._sub_lock:
@@ -402,11 +428,11 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         self._contract_refetch_attempts_today = 0
         self._contract_probe_last_mono = -1e9
         self._stock_info_cache.clear()
-        self._tick_halt_tw_date.clear()
         self._snap_cache.clear()
         self._active_trades.clear()
         self._order_lot_mult_by_id.clear()
         self._cached_trade_updates.clear()
+        self._dated_trade_updates.clear()
         self._odd_tick_cache.clear()
         self._odd_bidask_cache.clear()
         self._bidask_cache.clear()
@@ -439,9 +465,17 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             self._reconnect_attempts = 0
             self._next_reconnect_mono = 0.0
 
+    def _session_account_ok(self):
+        return session_account_ok(self, getattr(self, "_tw_account", None), "S", "stock_account")
+
+    def order_account_identity(self):
+        if not self._session_account_ok():
+            return None
+        return account_identity(self._tw_account)
+
     def is_healthy(self) -> bool:
         return bool(
-            self._connected
+            self._session_account_ok()
             and not self._degraded
             and self._api is not None
             and self._tw_account is not None
@@ -452,7 +486,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         return not bool(self.settings.shioaji_simulation)
 
     def check_session_health(self) -> bool:
-        if not self._connected or self._api is None:
+        if not self._session_account_ok() or self._api is None:
             return False
         if self._degraded:
             return False
@@ -472,6 +506,8 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         return ok and self.is_healthy()
 
     def ensure_connected(self) -> bool:
+        if self._connected and not self._session_account_ok():
+            return False
         if self.is_healthy():
             return True
         now = time.monotonic()
@@ -494,6 +530,8 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         return bool(st.connected and not st.degraded)
 
     def get_status(self) -> BrokerConnectionStatus:
+        if self._connected:
+            self._session_account_ok()
         installed = self._import_shioaji() is not None
         mode_text = (
             "永豐 Shioaji 台股模擬 (S帳戶)"
@@ -571,7 +609,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
 
     @staticmethod
     def _today_tw_date_str() -> str:
-        return datetime.now(TW_TZ).date().isoformat()
+        return datetime.fromtimestamp(time.time(), TW_TZ).date().isoformat()
 
     def _contract_limits_fresh_today(self, contract: Any) -> bool:
         """Round 4 P2-1: Return True iff contract limits belong to today's Taipei trading day.
@@ -712,7 +750,8 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         code = self._normalize_tw_code(symbol)
         if code in self._contract_cache:
             cached_c = self._contract_cache[code]
-            if self._contract_limits_fresh_today(cached_c):
+            if (self._normalize_tw_code(getattr(cached_c, "code", "")) == code
+                    and self._contract_limits_fresh_today(cached_c)):
                 return cached_c
             # Stale cached contract: evict so fresh contract is re-read
             self._contract_cache.pop(code, None)
@@ -749,7 +788,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 break
         if c is None:
             c = self._lookup_contract_v2(namespaces, code)
-        if c is None:
+        if c is None or self._normalize_tw_code(getattr(c, "code", "")) != code:
             raise RuntimeError(f"找不到台股合約 {code}（請確認為正確上市 TSE 或上櫃 OTC 代號）。")
         raw_ud = getattr(c, "update_date", None)
         if raw_ud:
@@ -873,7 +912,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         """Wave 2 (A4) / red-team P1-4: reserve (圈券) shares of a disposition stock before its SELL.
         Shioaji 1.8.0: `reserve_stock(contract, share, account=None, ...) -> ReserveStockResponse`
         (`.error`, `.response: ReserveOrderResp(status: bool, info: str)`)."""
-        if not self._connected or self._api is None or self._tw_account is None:
+        if not self._session_account_ok() or self._api is None or self._tw_account is None:
             return False, "永豐台股尚未連線，無法預收券"
         fn = getattr(self._api, "reserve_stock", None)
         if not callable(fn):
@@ -945,44 +984,91 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
 
     def _parse_tw_snapshot_ts(self, snap: Any) -> tuple[str, bool]:
         """Parse Taiwan `Snapshot.ts` (Taipei local time encoded as naive epoch ns) into true UTC ISO."""
-        is_stale = False
-        ts_iso = datetime.now(timezone.utc).isoformat()
         raw_dt = getattr(snap, "datetime", None)
-        if isinstance(raw_dt, datetime):
-            dt_tw = raw_dt if raw_dt.tzinfo is not None else raw_dt.replace(tzinfo=TW_TZ)
+        try:
+            if isinstance(raw_dt, datetime):
+                dt_tw = raw_dt if raw_dt.tzinfo is not None else raw_dt.replace(tzinfo=TW_TZ)
+            else:
+                stamp = float(getattr(snap, "ts", None))
+                if not math.isfinite(stamp) or stamp <= 0:
+                    return "", True
+                scale = 1e9 if stamp >= 1e18 else 1e6 if stamp >= 1e15 else 1e3 if stamp >= 1e12 else 1
+                naive = datetime.fromtimestamp(stamp / scale, tz=timezone.utc).replace(tzinfo=None)
+                dt_tw = naive.replace(tzinfo=TW_TZ)
             dt_utc = dt_tw.astimezone(timezone.utc)
-            ts_iso = dt_utc.isoformat()
-            if (time.time() - dt_utc.timestamp()) > 900.0:
-                is_stale = True
-            return ts_iso, is_stale
+            age = time.time() - dt_utc.timestamp()
+            return dt_utc.isoformat(), bool(getattr(snap, "stale", False) or not -60 <= age <= 900)
+        except (OSError, TypeError, ValueError, OverflowError):
+            return "", True
 
-        raw_ts = getattr(snap, "ts", None)
-        if raw_ts:
-            try:
-                ts_num = float(raw_ts)
-                if ts_num > 1e15:
-                    ts_sec = ts_num / 1e9
-                elif ts_num > 1e12:
-                    ts_sec = ts_num / 1e3
-                else:
-                    ts_sec = ts_num
-                # Shioaji TW `Snapshot.ts` stores Taipei local time as naive epoch ns
-                dt_naive = datetime.fromtimestamp(ts_sec, tz=timezone.utc).replace(tzinfo=None)
-                dt_utc = dt_naive.replace(tzinfo=TW_TZ).astimezone(timezone.utc)
-                ts_iso = dt_utc.isoformat()
-                if (time.time() - dt_utc.timestamp()) > 900.0:
-                    is_stale = True
-            except Exception:
-                pass
-        return ts_iso, is_stale
+    def _within_daily_limits(self, code, price, contract):
+        if contract is None:
+            return True
+        if self._normalize_tw_code(getattr(contract, "code", "")) != code:
+            return False
+        if not self._contract_limits_fresh_today(contract):
+            return True
+        low = float(getattr(contract, "limit_down", 0) or 0)
+        high = float(getattr(contract, "limit_up", 0) or 0)
+        return not ((low > 0 and price < low) or (high > 0 and price > high))
+
+    def _tw_halted(self, code):
+        entry = self._tick_halt_tw_date.get(code)
+        contract = self._contract_cache.get(code)
+        return bool((entry and entry[0] == self._today_tw_date_str() and entry[1])
+                    or (getattr(contract, "trading_suspended", False)
+                        and self._contract_limits_fresh_today(contract)))
+
+    def _observe_tw_halt(self, code, suspend, stamp):
+        if suspend is None:
+            return
+        with self._sub_lock:
+            today = self._today_tw_date_str()
+            prior = self._tick_halt_tw_date.get(code)
+            if not stamp and not suspend:
+                return
+            stamp = stamp or time.time()
+            if datetime.fromtimestamp(stamp, TW_TZ).date().isoformat() != today:
+                return
+            if (prior and prior[0] == today and len(prior) > 2
+                    and (prior[2] > stamp or (not suspend and prior[2] == stamp))):
+                return
+            self._tick_halt_tw_date[code] = (today, bool(suspend), stamp)
+
+    def _store_tw_quote(self, code, received, quote, *, suspend=None):
+        # Serialize publication with the stream, without holding the lock over the snapshot RPC.
+        with self._sub_lock:
+            today = self._today_tw_date_str()
+            prior = self._snap_cache.get(code)
+            if prior:
+                old = prior[1]
+                then, stamp = quote_market_epoch(old), quote_market_epoch(quote)
+                if (then and old.price > 0 and not old.is_stale
+                        and not old.is_override and old.source == "shioaji_tw"
+                        and datetime.fromtimestamp(then, TW_TZ).date().isoformat() == today
+                        and (stamp is None or then > stamp)):
+                    return self._with_halt(code, old)
+            if suspend is not None and not quote.is_stale:
+                self._observe_tw_halt(code, suspend, quote_market_epoch(quote))
+            quote = self._with_halt(code, quote)
+            self._snap_cache[code] = (received, quote)
+            return quote
 
     def _parse_snapshot_quote(self, symbol: str, snap: Any) -> Optional[Quote]:
         code = self._normalize_tw_code(symbol)
-        close_p = float(getattr(snap, "close", 0) or getattr(snap, "last_price", 0) or 0)
+        if not code or self._normalize_tw_code(getattr(snap, "code", "")) != code:
+            return None
+        ts_iso, is_stale = self._parse_tw_snapshot_ts(snap)
+        snap_suspend = getattr(snap, "suspend", None)
+        if snap_suspend:
+            self._observe_tw_halt(code, True, datetime.fromisoformat(ts_iso).timestamp() if ts_iso else None)
+        elif snap_suspend in (False, 0) and ts_iso and not is_stale:
+            self._observe_tw_halt(code, False, datetime.fromisoformat(ts_iso).timestamp())
+        raw_close = getattr(snap, "close", 0) or getattr(snap, "last_price", 0) or 0
+        close_p = float(raw_close)
         if not math.isfinite(close_p) or close_p <= 0:
             return None
 
-        ts_iso, is_stale = self._parse_tw_snapshot_ts(snap)
         base = self.market_data.get_cached_raw_quote_no_override(code)
         base_is_live = bool(base.high_52w_is_live and base.source != "snapshot")
         if base_is_live:
@@ -1004,6 +1090,8 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 c = self._get_tw_contract(code, allow_refresh=False)
             except Exception:
                 c = None
+        if not self._within_daily_limits(code, close_p, c):
+            return None
         if c is not None and self._contract_limits_fresh_today(c):
             try:
                 contract_ref = float(getattr(c, "reference", 0) or 0)
@@ -1019,40 +1107,29 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             prev_close = round(close_p, 2)
 
         raw_open = getattr(snap, "open", None)
-        open_zero = False
-        if raw_open is not None:
-            try:
-                open_zero = float(raw_open) <= 0.0
-            except Exception:
-                open_zero = False
-        rth_session_ready = not open_zero
+        try:
+            opening = float(raw_open) if not isinstance(raw_open, bool) else math.nan
+        except (TypeError, ValueError, OverflowError):
+            opening = math.nan
+        open_zero = math.isfinite(opening) and opening <= 0
+        rth_session_ready = math.isfinite(opening) and opening > 0
         # Item 5: no trade yet today (open <= 0) while the book is LOCKED at a fresh daily limit (sellers queued at
         # limit-down / buyers at limit-up): the real market price is that limit, not yesterday's close.
-        if open_zero and c is not None and self._contract_limits_fresh_today(c):
+        down_locked = up_locked = False
+        if c is not None and self._contract_limits_fresh_today(c):
             try:
-                ld_c = float(getattr(c, "limit_down", 0) or 0)
-                lu_c = float(getattr(c, "limit_up", 0) or 0)
-                sell_p = float(getattr(snap, "sell_price", 0) or 0)
-                buy_p = float(getattr(snap, "buy_price", 0) or 0)
-                if ld_c > 0 and 0 < sell_p <= ld_c + 1e-6:
-                    close_p = ld_c
-                elif lu_c > 0 and buy_p >= lu_c - 1e-6 and buy_p > 0:
-                    close_p = lu_c
-            except Exception:
+                ld_c = Decimal(str(getattr(c, "limit_down", 0)))
+                lu_c = Decimal(str(getattr(c, "limit_up", 0)))
+                ask = Decimal(str(getattr(snap, "sell_price", None)))
+                bid = Decimal(str(getattr(snap, "buy_price", None)))
+                last = Decimal(str(raw_close))
+                down_locked = ld_c.is_finite() and ld_c > 0 and ask == ld_c and bid == 0 and (open_zero or last == ld_c)
+                up_locked = lu_c.is_finite() and lu_c > 0 and bid == lu_c and ask == 0 and (open_zero or last == lu_c)
+                if down_locked or up_locked:
+                    close_p = float(ld_c if down_locked else lu_c)
+            except (InvalidOperation, ValueError, TypeError):
                 pass
-        # P2-3 & Round 2 P2-4: Check contract `trading_suspended`, and preserve prior halt ONLY if it came
-        # from a live tick TODAY (so an unsubscribed symbol suspended yesterday NEVER stays halted today!).
-        snap_suspend = getattr(snap, "suspend", None)
-        contract_suspended = bool(getattr(c, "trading_suspended", False)) if c is not None else False
-        today_tw = self._today_tw_date_str()
-        tick_halt_entry = self._tick_halt_tw_date.get(code)
-        prev_tick_halted_today = bool(
-            tick_halt_entry is not None and tick_halt_entry[0] == today_tw and tick_halt_entry[1]
-        )
-        if snap_suspend is not None:
-            is_halted = bool(snap_suspend) or contract_suspended
-        else:
-            is_halted = contract_suspended or prev_tick_halted_today
+        is_halted = bool(snap_suspend) or self._tw_halted(code)
 
         return Quote(
             symbol=code,
@@ -1071,7 +1148,9 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             extended_change_pct=None,
             extended_session=None,
             extended_hours_supported=False,
-            rth_session_ready=rth_session_ready,
+            rth_session_ready=rth_session_ready and not is_halted,
+            tw_limit_down_locked=down_locked,
+            tw_limit_up_locked=up_locked,
             is_halted=is_halted,
         )
 
@@ -1090,7 +1169,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 return
 
             def _to_f(val: Any) -> float:
-                if val is None or val == "":
+                if val is None or isinstance(val, bool) or val == "":
                     return 0.0
                 try:
                     f = float(val)
@@ -1098,26 +1177,32 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 except Exception:
                     return 0.0
 
+            ts_iso, is_stale = self._parse_tw_snapshot_ts(tick)
+            suspend = getattr(tick, "suspend", None)
+            if suspend:
+                self._observe_tw_halt(code, True, datetime.fromisoformat(ts_iso).timestamp() if ts_iso else None)
             close_f = _to_f(getattr(tick, "close", None))
-            if close_f <= 0:
+            if close_f <= 0 or not self._within_daily_limits(code, close_f, self._contract_cache.get(code)):
                 return
             now_mono = time.monotonic()
-            self._note_real_tick(getattr(tick, "datetime", None))
+            # An earlier real print can prove today's open without renewing the stream.
+            source_time = datetime.fromisoformat(ts_iso) if ts_iso else None
+            if source_time:
+                self._note_real_tick(source_time)
             if bool(getattr(tick, "intraday_odd", False)):
                 # P0-6: odd-lot prints NEVER overwrite the common-lot quote
-                self._odd_tick_cache[code] = (now_mono, close_f)
-                self._last_stream_mono = now_mono
-                self._last_broker_ok_mono = now_mono
+                if not is_stale and source_time:
+                    age = max(0.0, time.time() - source_time.timestamp())
+                    self._odd_tick_cache[code] = (now_mono - age, close_f)
+                    self._last_stream_mono = self._last_broker_ok_mono = now_mono
+                elif not source_time:
+                    self._odd_tick_cache.setdefault(code, (None, close_f))
                 return
             prev_cached = self._snap_cache.get(code)
             prev_q = prev_cached[1] if prev_cached is not None else None
 
-            raw_dt = getattr(tick, "datetime", None)
-            if isinstance(raw_dt, datetime):
-                dt_tw = raw_dt if raw_dt.tzinfo is not None else raw_dt.replace(tzinfo=TW_TZ)
-                ts_iso = dt_tw.astimezone(timezone.utc).isoformat()
-            else:
-                ts_iso = datetime.now(timezone.utc).isoformat()
+            if is_stale and prev_q is not None:
+                return
 
             base = self.market_data.get_cached_raw_quote_no_override(code)
             base_is_live = bool(base.high_52w_is_live and base.source != "snapshot")
@@ -1161,8 +1246,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
 
             dd = round(((close_f - high_52w) / high_52w) * 100.0, 2) if high_52w > 0 else 0.0
             open_f = _to_f(getattr(tick, "open", None))
-            is_halted = bool(getattr(tick, "suspend", False))
-            self._tick_halt_tw_date[code] = (self._today_tw_date_str(), is_halted)
+            is_halted = bool(suspend)
 
             q = Quote(
                 symbol=code,
@@ -1175,7 +1259,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 timestamp=ts_iso,
                 source="shioaji_tw",
                 is_override=False,
-                is_stale=False,
+                is_stale=is_stale,
                 high_52w_is_live=base_is_live,
                 extended_price=None,
                 extended_change_pct=None,
@@ -1184,7 +1268,10 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 rth_session_ready=(open_f > 0.0),
                 is_halted=is_halted,
             )
-            self._snap_cache[code] = (now_mono, q)
+            if self._store_tw_quote(code, now_mono, q, suspend=suspend) is not q and not is_halted:
+                return
+            if is_stale:
+                return
             self._last_stream_mono = now_mono
             self._last_broker_ok_mono = now_mono
             self._stream_tick_count += 1
@@ -1269,7 +1356,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             ask1_volume=int(book[1].get("ask1_volume") or 0) if book else 0,
             bid1_volume=int(book[1].get("bid1_volume") or 0) if book else 0,
             book_age_sec=max(now - book[0], 0.0) if book else None,
-            trade_age_sec=max(now - trade[0], 0.0) if trade else None,
+            trade_age_sec=max(now - trade[0], 0.0) if trade and trade[0] is not None else None,
         )
 
     def get_best_bid_ask(
@@ -1343,7 +1430,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             snaps = self._api.snapshots([c]) or []
         except Exception:
             return None
-        if not snaps:
+        if not snaps or self._normalize_tw_code(getattr(snaps[0], "code", "")) != TW_HEARTBEAT_SYMBOLS[0]:
             return None
         ts_iso, _ = self._parse_tw_snapshot_ts(snaps[0])
         try:
@@ -1517,7 +1604,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                         continue
                     q = self._parse_snapshot_quote(code, snap)
                     if q is not None:
-                        self._snap_cache[code] = (now, q)
+                        self._store_tw_quote(code, now, q)
                         self._quote_fallback_active = False
                         self._consecutive_quote_errors = 0
                         self._quote_error_symbols.discard(code)
@@ -1563,7 +1650,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                     continue
                 q = self._parse_snapshot_quote(code, snap)
                 if q is not None:
-                    self._snap_cache[code] = (now, q)
+                    self._store_tw_quote(code, now, q)
                     self._quote_fallback_active = False
                     self._consecutive_quote_errors = 0
                     self._quote_error_symbols.discard(code)
@@ -1583,6 +1670,13 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 self._quote_error_symbols.clear()
                 self._refresh_broker_trades()
 
+    def _with_halt(self, sym, quote):
+        with self._sub_lock:
+            return overlay_halt(quote, self._tw_halted(sym) or getattr(quote, "is_halted", False))
+
+    def _fallback_quote(self, sym):
+        return self._with_halt(sym, self.market_data.get_raw_quote_no_override(sym))
+
     def get_cached_quote_with_age(self, symbol: str) -> tuple[Optional[Quote], Optional[float]]:
         sym = self._normalize_tw_code(symbol)
         snap_q: Optional[Quote] = None
@@ -1590,11 +1684,12 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         cached = self._snap_cache.get(sym)
         if cached is not None and cached[1].price > 0 and not cached[1].is_override:
             snap_age = max(time.monotonic() - float(cached[0]), 0.0)
-            snap_q = cached[1]
+            snap_q = self._with_halt(sym, cached[1])
             if is_quote_valuation_stale(snap_q, snap_age) and not snap_q.is_stale:
                 snap_q = snap_q.model_copy(update={"is_stale": True})
 
         raw_q, raw_age = self.market_data.get_cached_raw_quote_with_age_no_override(sym)
+        raw_q = self._with_halt(sym, raw_q)
         if raw_q is not None and is_quote_valuation_stale(raw_q, raw_age) and not raw_q.is_stale:
             raw_q = raw_q.model_copy(update={"is_stale": True})
 
@@ -1634,31 +1729,33 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         now = time.monotonic()
         cached = self._snap_cache.get(sym)
         if cached and (now - cached[0]) < self._effective_snap_ttl(sym):
-            return cached[1]
+            return self._with_halt(sym, cached[1])
         if not (self._connected and self._api is not None):
-            return self.market_data.get_raw_quote_no_override(sym)
+            return self._fallback_quote(sym)
         # Single-flight: concurrent callers for the same symbol share ONE snapshots() request
         with self._single_flight_lock(sym):
             now = time.monotonic()
             cached = self._snap_cache.get(sym)
             if cached and (now - cached[0]) < self._effective_snap_ttl(sym):
-                return cached[1]
+                return self._with_halt(sym, cached[1])
             return self._get_quote_snapshot_locked(sym, now)
 
     def _get_quote_snapshot_locked(self, sym: str, now: float) -> Quote:
         if self._connected and self._api is not None:
             try:
                 contract = self._get_tw_contract(sym)
+                if self._normalize_tw_code(getattr(contract, "code", "")) != sym:
+                    return self._fallback_quote(sym)
             except Exception as c_exc:
                 logger.debug("Shioaji TW contract lookup missed for %s (%s); using Yahoo quote", sym, c_exc)
-                return self.market_data.get_raw_quote_no_override(sym)
+                return self._fallback_quote(sym)
             try:
                 self._record_snapshot_call(1)
                 snaps = self._api.snapshots([contract])
                 if snaps:
                     q = self._parse_snapshot_quote(sym, snaps[0])
                     if q is not None:
-                        self._snap_cache[sym] = (now, q)
+                        q = self._store_tw_quote(sym, now, q)
                         self._quote_fallback_active = False
                         self._consecutive_quote_errors = 0
                         self._quote_error_symbols.discard(sym)
@@ -1678,7 +1775,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 if len(self._quote_error_symbols) >= 2:
                     self._quote_error_symbols.clear()
                     self._refresh_broker_trades()
-        return self.market_data.get_raw_quote_no_override(sym)
+        return self._fallback_quote(sym)
 
     def get_kbars(self, symbol: str, days: int = 120) -> list[KBar]:
         bars, _ = self.get_kbars_with_source(symbol, days=days, allow_synthetic_fallback=False)
@@ -1817,7 +1914,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 message="限價單必須指定大於 0 的限價",
             )
 
-        if not self._connected or self._api is None or self._tw_account is None:
+        if not self._session_account_ok() or self._api is None or self._tw_account is None:
             return BrokerOrderResult(
                 broker_order_id="",
                 status="rejected",
@@ -1894,6 +1991,8 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             if isinstance(cls, type) and issubclass(cls, BaseException)
         )
         try:
+            if not self._session_account_ok():
+                return BrokerOrderResult("", "rejected", None, 0, 0, message=self._last_error)
             trade = self._api.place_order(contract, order)
         except Exception as exc:
             kind = classify_place_order_exception(sj, exc)
@@ -1960,19 +2059,29 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 fill_price=None,
                 notional_usd=round((eff_price or req.limit_price) * req.quantity, 2),
                 fee_usd=0.0,
+                initial_update=self._parse_trade_to_update(trade, placement=True),
                 message="永豐台股未回傳委託單號，已鎖定該批次並交由 list_trades 對帳確認",
             )
 
         # P2-3: Record exact placed lot multiplier (1 for IntradayOdd, 1000 for Common) BEFORE parsing or refresh
         # so a later lot-less trade update from `list_trades()` can NEVER erase our known lot type!
         placed_mult = 1 if req.quantity < 1000 else 1000
-        self._order_lot_mult_by_id[order_id] = placed_mult
+        day, conflict = _trade_day(status_obj, False, order_obj)
+        if not conflict and self.owns_trade_account(account_identity(getattr(order_obj, "account", None))):
+            self._order_lot_mult_by_id[order_id, day] = placed_mult
         if len(self._order_lot_mult_by_id) > 500:
             for old_oid in list(self._order_lot_mult_by_id.keys())[:-400]:
                 self._order_lot_mult_by_id.pop(old_oid, None)
 
         parsed_init = self._parse_trade_to_update(trade)
-        if parsed_init is not None and parsed_init.status == "rejected":
+        if parsed_init is not None and (parsed_init.status == "unknown" or parsed_init.unproven_working):
+            self._active_trades[order_id] = trade
+            self._trades_dirty = True
+            return BrokerOrderResult(
+                broker_order_id=order_id, status="unknown", fill_price=None, notional_usd=0,
+                fee_usd=0, message=parsed_init.message, initial_update=parsed_init,
+            )
+        if parsed_init is not None and parsed_init.status == "rejected" and not parsed_init.filled_qty:
             return BrokerOrderResult(
                 broker_order_id=order_id,
                 status="rejected",
@@ -2002,6 +2111,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         return BrokerOrderResult(
             broker_order_id=order_id,
             status="submitted",
+            initial_update=parsed_init,
             fill_price=None,
             notional_usd=fb.gross_order_value_usd,
             fee_usd=fb.total_fees_usd,
@@ -2132,7 +2242,17 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             return 1000
         return None
 
-    def _parse_trade_to_update(self, trade: Any) -> Optional[BrokerOrderUpdate]:
+    def owns_trade_account(self, identity):
+        account = getattr(self, "_tw_account", None)
+        pinned = getattr(self, "_pinned_account_identity", None)
+        return ((pinned is None or identity == pinned)
+                and ((pinned is None and not self._require_branch()) or self._session_account_ok())
+                and owns_account(account, identity, "S", self._require_branch()))
+
+    def _require_branch(self):
+        return not getattr(getattr(self, "settings", None), "shioaji_simulation", True)
+
+    def _parse_trade_to_update(self, trade: Any, *, placement: bool = False) -> Optional[BrokerOrderUpdate]:
         order_obj = getattr(trade, "order", None)
         status_obj = getattr(trade, "status", None)
         contract_obj = getattr(trade, "contract", None)
@@ -2140,7 +2260,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             return None
 
         order_id = str(getattr(order_obj, "id", "") or getattr(status_obj, "id", "") or "").strip()
-        if not order_id:
+        if not order_id and not placement:
             return None
         sym = self._normalize_tw_code(getattr(contract_obj, "code", ""))
         raw_action = getattr(order_obj, "action", None)
@@ -2155,22 +2275,21 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             return None
 
         mult_int = self._lot_share_multiplier(order_obj)
-        if mult_int is not None:
-            self._order_lot_mult_by_id[order_id] = mult_int
-        else:
-            # P2-3 / P2-4: Prefer immutable placement-time lot map (survives `_active_trades` overwrite!), then `_active_trades`
-            mult_int = self._order_lot_mult_by_id.get(order_id)
-            if mult_int is None:
-                cached_tr = self._active_trades.get(order_id)
-                if cached_tr is not None:
-                    mult_int = self._lot_share_multiplier(getattr(cached_tr, "order", None))
+        day, conflict = _trade_day(status_obj, False, order_obj)
+        lot_key = (order_id, day)
+        identity = account_identity(getattr(order_obj, "account", None))
+        if order_id and not conflict and self.owns_trade_account(identity):
+            if mult_int is not None:
+                self._order_lot_mult_by_id[lot_key] = mult_int
+            else:
+                mult_int = self._order_lot_mult_by_id.get(lot_key)
         if mult_int is None:
             logger.error(
                 "Shioaji TW trade %s (%s) missing recognizable order_lot; refusing 1000x guess -> unknown",
                 order_id,
                 sym,
             )
-            order_price = float(getattr(order_obj, "price", 0) or 0)
+            order_price = float(self._parse_decimal(getattr(order_obj, "price", 0)))
             return BrokerOrderUpdate(
                 broker_order_id=order_id,
                 symbol=sym,
@@ -2184,79 +2303,25 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 price_is_tentative=True,
                 has_fractional_fill=False,
                 exact_filled_qty=None,
-                message="永豐台股回傳缺少 order_lot 欄位（整股／零股不明），已轉人工核對以防 1000 倍股數誤判",
+                identity_conflict=True, sdk_report=True,
+                account_identity=identity, trade_date_ymd=day,
+                message="永豐台股回報無法辨認整股或零股，仍保留圈存。請核對券商委託股數。"
             )
 
         mult = Decimal(mult_int)
-        order_qty_dec = self._parse_decimal(getattr(order_obj, "quantity", 0)) * mult
-        order_qty = int(order_qty_dec)
-        order_price = float(getattr(order_obj, "price", 0) or 0)
+        raw_quantity = getattr(order_obj, "quantity", None)
+        order_qty_dec = self._parse_decimal(raw_quantity) * mult if raw_quantity is not None else None
+        order_price = getattr(order_obj, "price", 0) or 0
 
-        raw_st_obj = getattr(status_obj, "status", "Submitted") if status_obj else "Submitted"
-        raw_status = str(getattr(raw_st_obj, "value", raw_st_obj) or "Submitted")
-        filled_qty_dec = (
-            self._parse_decimal(getattr(status_obj, "deal_quantity", 0)) * mult
-            if status_obj
-            else Decimal("0")
-        )
-
-        avg_price: Optional[float] = None
-        tot_q_dec = Decimal("0")
-        deals = getattr(status_obj, "deals", None) if status_obj else None
-        if deals:
-            tot_val_dec = Decimal("0")
-            for d in deals:
-                dq_dec = self._parse_decimal(getattr(d, "quantity", 0)) * mult
-                dp_dec = self._parse_decimal(getattr(d, "price", 0))
-                if dq_dec > 0 and dp_dec > 0:
-                    tot_q_dec += dq_dec
-                    tot_val_dec += dq_dec * dp_dec
-            if tot_q_dec > 0:
-                filled_qty_dec = max(filled_qty_dec, tot_q_dec)
-                avg_price = round(float(tot_val_dec / tot_q_dec), 4)
-
-        price_is_tentative = False
-        if filled_qty_dec > 0 and tot_q_dec < filled_qty_dec:
-            raw_broker_avg = getattr(status_obj, "avg_price", None) if status_obj else None
-            broker_avg_f = 0.0
-            if raw_broker_avg is not None:
-                try:
-                    cand_avg = float(raw_broker_avg)
-                    if math.isfinite(cand_avg) and cand_avg > 0:
-                        broker_avg_f = cand_avg
-                except Exception:
-                    broker_avg_f = 0.0
-            if broker_avg_f > 0:
-                avg_price = round(broker_avg_f, 4)
-            else:
-                price_is_tentative = True
-                if avg_price is None and order_price > 0:
-                    avg_price = round(order_price, 4)
-
-        mapped = self._map_status(raw_status, filled_qty_dec, order_qty_dec)
-        msg = str(getattr(status_obj, "msg", "") or raw_status) if status_obj else raw_status
-        detail = ORDER_DETAIL_INACTIVE_PENDING if (is_inactive_status(raw_status) and mapped == "unknown") else ""
-        if detail:
-            msg = f"永豐委託尚未取得交易所確認（Inactive），維持圈存鎖定待回報：{msg}"
-        return BrokerOrderUpdate(
-            broker_order_id=order_id,
-            symbol=sym,
-            action=act,
-            status=mapped,  # type: ignore[arg-type]
-            order_qty=order_qty,
-            filled_qty=int(filled_qty_dec),
-            avg_fill_price=avg_price,
-            limit_price=round(order_price, 4) if order_price > 0 else None,
-            deals_qty=int(tot_q_dec),
-            price_is_tentative=price_is_tentative,
-            has_fractional_fill=False,
-            exact_filled_qty=None,
-            message=msg,
-            status_detail=detail,
+        return parse_execution(
+            status_obj, order_id=order_id, symbol=sym, action=act,
+            order=order_obj, account=getattr(self, "_tw_account", None),
+            require_branch=self._require_branch(),
+            quantity=order_qty_dec, limit=order_price, multiplier=mult,
         )
 
     def _refresh_broker_trades(self) -> tuple[bool, list[Any]]:
-        if not self._connected or self._api is None:
+        if not self._session_account_ok() or self._api is None:
             return False, []
         # P1-3: Clear dirty flag BEFORE calling update_status() so any order callback firing concurrently
         # during the RPC re-sets `_trades_dirty = True` and is NEVER dropped!
@@ -2267,33 +2332,9 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             else:
                 self._api.update_status()
             live_trades = list(self._api.list_trades() or [])
-            # Filter strictly to Taiwan stock account trades (never mix with H-account if shared)
-            tw_acct_id = str(getattr(self._tw_account, "account_id", "") or "").strip()
-            if tw_acct_id:
-                filtered = []
-                for tr in live_trades:
-                    tr_acc = getattr(getattr(tr, "order", None), "account", None)
-                    tr_aid = str(getattr(tr_acc, "account_id", "") or "").strip()
-                    if not tr_aid or tr_aid == tw_acct_id:
-                        filtered.append(tr)
-                live_trades = filtered
             # P1-3: ALWAYS rebuild `_cached_trade_updates` right here so callers like `_reconcile_unknown_orders`
             # or `check_session_health` NEVER leave `sync_open_orders(force=False)` reading a stale cache!
-            fresh_cache: dict[str, BrokerOrderUpdate] = {}
-            live_ids: set[str] = set()
-            for tr in live_trades:
-                upd = self._parse_trade_to_update(tr)
-                if upd is not None:
-                    live_ids.add(upd.broker_order_id)
-                    fresh_cache[upd.broker_order_id] = upd
-                    if upd.status in ("filled", "cancelled", "rejected") and not upd.price_is_tentative:
-                        self._active_trades.pop(upd.broker_order_id, None)
-                    else:
-                        self._active_trades[upd.broker_order_id] = tr
-            self._cached_trade_updates = fresh_cache
-            for cached_id in list(self._active_trades.keys()):
-                if cached_id not in live_ids:
-                    self._active_trades.pop(cached_id, None)
+            live_trades = stage_snapshots(self, live_trades)
             self._last_trade_poll_mono = time.monotonic()
             self._mark_broker_healthy_ok()
             return True, live_trades
@@ -2312,20 +2353,13 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             return False, []
 
     def list_all_trades(self) -> list[BrokerOrderUpdate]:
-        ok, live_trades = self._refresh_broker_trades()
-        if not ok:
-            return []
-        out: list[BrokerOrderUpdate] = []
-        for tr in live_trades:
-            upd = self._parse_trade_to_update(tr)
-            if upd is not None:
-                out.append(upd)
-        return out
+        ok, _ = self._refresh_broker_trades()
+        return [u for day in self._dated_trade_updates.values() for u in day.values()] if ok else []
 
     def sync_open_orders(
         self, order_ids: list[str], *, force: bool = True
     ) -> dict[str, BrokerOrderUpdate]:
-        if not self._connected or self._api is None or not order_ids:
+        if not self._session_account_ok() or self._api is None or not order_ids:
             return {}
         now_mono = time.monotonic()
         if (
@@ -2335,34 +2369,18 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             and (now_mono - self._last_trade_poll_mono) < self._trade_poll_min_interval_sec
             and all(
                 oid in self._cached_trade_updates and not self._cached_trade_updates[oid].price_is_tentative
+                and self._cached_trade_updates[oid].status != "filled"
+                and not self._cached_trade_updates[oid].deal_conflict
+                and not self._cached_trade_updates[oid].price_conflict
                 for oid in order_ids
             )
         ):
             return {oid: self._cached_trade_updates[oid] for oid in order_ids}
 
-        ok, live_trades = self._refresh_broker_trades()
-        if not ok:
-            return {}
-
-        wanted = set(order_ids)
-        updates: dict[str, BrokerOrderUpdate] = {}
-        fresh_cache: dict[str, BrokerOrderUpdate] = {}
-        live_ids: set[str] = set()
-        for tr in live_trades:
-            upd = self._parse_trade_to_update(tr)
-            if upd is not None:
-                live_ids.add(upd.broker_order_id)
-                fresh_cache[upd.broker_order_id] = upd
-                if upd.broker_order_id in wanted:
-                    updates[upd.broker_order_id] = upd
-                    if upd.status in ("filled", "cancelled", "rejected") and not upd.price_is_tentative:
-                        self._active_trades.pop(upd.broker_order_id, None)
-                    else:
-                        self._active_trades[upd.broker_order_id] = tr
-        self._cached_trade_updates = fresh_cache
-        for cached_id in list(self._active_trades.keys()):
-            if cached_id not in live_ids:
-                self._active_trades.pop(cached_id, None)
+        ok, _ = self._refresh_broker_trades()
+        # The refresh already staged this batch. A second parse would lose poll provenance.
+        updates = {oid: self._cached_trade_updates[oid] for oid in order_ids
+                   if ok and oid in self._cached_trade_updates}
         return updates
 
     def get_order_status(self, broker_order_id: str) -> Optional[BrokerOrderUpdate]:
@@ -2371,7 +2389,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
 
     def list_positions(self) -> Optional[list[BrokerPosition]]:
         """Query Taiwan stock positions strictly in **shares (Unit.Share)** so odd-lot & common-lot merge cleanly."""
-        if not self._connected or self._api is None or self._tw_account is None:
+        if not self._session_account_ok() or self._api is None or self._tw_account is None:
             return None
         try:
             sj = self._import_shioaji()
@@ -2507,7 +2525,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
         - In simulation mode, Shioaji returns a zero default placeholder, so return None (not authoritative).
         - Balance endpoint errors use an isolated counter and NEVER degrade SELL / take-profit exits!
         """
-        if not self._connected or self._api is None or self._tw_account is None:
+        if not self._session_account_ok() or self._api is None or self._tw_account is None:
             return None
         if self.settings.shioaji_simulation:
             return None
@@ -2549,6 +2567,7 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             logger.warning("Shioaji TW account_balance returned errmsg=%r (balance=%s); rejecting", errmsg, bal_val)
             return None
 
+        settlement_rows = []
         pending_payable = 0.0
         pending_receivable = 0.0
         settlement_verified = True
@@ -2561,41 +2580,18 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
                 now_tw = datetime.now(TW_TZ)
                 past_t0_bank_cutoff = now_tw.hour >= 10
                 for s in settlements_raw:
-                    raw_amt = getattr(s, "amount", None)
-                    if raw_amt is None:
-                        settlement_verified = False
-                        continue
                     try:
-                        amt = float(raw_amt)
-                    except Exception:
+                        row = _settlement_row(s)
+                    except (ValueError, TypeError, OverflowError):
                         settlement_verified = False
                         continue
-                    if not math.isfinite(amt):
-                        settlement_verified = False
+                    settlement_rows.append(row)
+                    if row.t_day == 0 and past_t0_bank_cutoff:
                         continue
-                    if abs(amt) <= 1e-9:
-                        continue
-                    # P2-5: Avoid double-counting T=0 same-day settlement after Taiwan 10:00 AM bank posting cutoff!
-                    raw_t = getattr(s, "T", None)
-                    try:
-                        t_int = int(raw_t) if raw_t is not None else None
-                    except Exception:
-                        t_int = None
-                    if t_int == 0:
-                        if past_t0_bank_cutoff:
-                            continue
-                        # P1-E: Before 10:00 AM TW bank posting cutoff, retain BOTH T=0 payables AND T=0 receivables!
-                        # (`pending_receivable` does NOT inflate `available_cash_usd` buying power, while preventing
-                        # false `cash_mismatch` buy blocks between 09:00 and 10:00 on the day a sale settles!)
-                        if amt < 0:
-                            pending_payable += abs(amt)
-                        else:
-                            pending_receivable += amt
-                        continue
-                    if amt < 0:
-                        pending_payable += abs(amt)
+                    if row.amount < 0:
+                        pending_payable -= row.amount
                     else:
-                        pending_receivable += amt
+                        pending_receivable += row.amount
         except Exception as exc:
             settlement_verified = False
             logger.warning("Shioaji TW settlements() failed; marking settlement_verified=False: %s", exc)
@@ -2609,34 +2605,27 @@ class ShioajiTWBroker(ShioajiQuotaMixin, BrokerAdapter):
             pending_payable_usd=round(pending_payable, 2),
             pending_receivable_usd=round(pending_receivable, 2),
             settlement_verified=settlement_verified,
+            settlement_rows=tuple(settlement_rows),
             raw_status=raw_status,
             message=errmsg or "已取得永豐台股交割帳戶餘額 (TWD)",
         )
 
-    def cancel_order(self, broker_order_id: str) -> tuple[bool, str]:
-        if not self._connected or self._api is None:
+    def cancel_order(self, broker_order_id: str, *, verify=None) -> tuple[bool, str]:
+        if not self._session_account_ok() or self._api is None:
             return False, "永豐台股 Shioaji 尚未連線，無法撤單"
         cur = self.get_order_status(broker_order_id)
-        if cur is not None and cur.status == "filled":
+        if (cur is None or cur.identity_conflict or cur.unverified_cancel
+                or not cur.cancel_conserved() or not self.owns_trade_account(cur.account_identity) or (verify and not verify(cur))):
+            return False, "撤單前無法確認委託歸屬"
+        if cur.status == "filled":
             return False, f"委託 {broker_order_id} 已全部成交，無法撤單"
         if cur is not None and cur.status in ("cancelled", "rejected"):
             self._active_trades.pop(broker_order_id, None)
             return True, f"永豐台股委託 {broker_order_id} 已處於撤單／拒單終態"
 
         trade = self._active_trades.get(broker_order_id)
-        if trade is None:
-            acct_id = str(getattr(self._tw_account, "account_id", "") or "").strip()
-            try:
-                for t in self._api.list_trades() or []:
-                    tid = str(getattr(getattr(t, "order", None), "id", ""))
-                    t_aid = str(getattr(getattr(getattr(t, "order", None), "account", None), "account_id", "") or "").strip()
-                    if tid == broker_order_id and (not acct_id or not t_aid or t_aid == acct_id):
-                        trade = t
-                        break
-            except Exception:
-                pass
-        if trade is None:
-            return False, f"找不到永豐台股委託單 {broker_order_id}"
+        if not cancel_target_matches(self, trade, cur, verify):
+            return False, "撤單前無法確認委託歸屬"
         try:
             self._trades_dirty = True
             resp = self._api.cancel_order(trade)

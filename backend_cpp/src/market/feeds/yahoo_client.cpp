@@ -24,9 +24,17 @@ bool truthy_number(const FeedJson& v) {
 }
 
 std::optional<std::int64_t> int_of(const FeedJson& v) {
+    if (v.is_number_unsigned() && v.get<std::uint64_t>() > static_cast<std::uint64_t>(INT64_MAX)) return std::nullopt;
     if (v.is_number_integer()) return v.get<std::int64_t>();
     if (const auto t = number_text(v)) return py_int_of_float(*t);
     return std::nullopt;
+}
+
+// Bound by the civil-date domain before multiplication and timezone conversion.
+std::optional<std::int64_t> epoch_ms(const FeedJson& v) {
+    const auto seconds = int_of(v);
+    if (!seconds || *seconds <= 0 || *seconds >= 253'402'214'400LL) return std::nullopt;
+    return *seconds * 1'000;
 }
 
 const FeedJson* find(const FeedJson& obj, const char* key) {
@@ -120,13 +128,13 @@ std::vector<KBar> YahooClient::parse_bars(const FeedJson& result, core::Market m
     const FeedJson* c = find(q, "close");
     const FeedJson* v = find(q, "volume");
     for (std::size_t i = 0; i < ts->size(); ++i) {
-        const auto t = int_of((*ts)[i]);
+        const auto t = epoch_ms((*ts)[i]);
         const auto ro = arr_px(o, i), rh = arr_px(h, i), rl = arr_px(l, i), rc = arr_px(c, i);
         if (!t || !ro || !rh || !rl || !rc) continue;
         std::int64_t vol = 0;
         if (v != nullptr && v->is_array() && i < v->size()) vol = int_of((*v)[i]).value_or(0);
         KBar k;
-        k.time = market_date_of(market, *t * 1000);
+        k.time = market_date_of(market, *t);
         k.open = *ro;
         k.high = core::max_of(core::max_of(*rh, *ro), *rc);
         k.low = core::min_of(core::min_of(*rl, *ro), *rc);
@@ -147,7 +155,7 @@ std::vector<SplitEvent> YahooClient::parse_splits(const FeedJson& result, core::
         const FeedJson* d = find(row, "date");
         const FeedJson* n = find(row, "numerator");
         const FeedJson* de = find(row, "denominator");
-        const auto ts = d != nullptr ? int_of(*d) : std::nullopt;
+        const auto ts = d != nullptr ? epoch_ms(*d) : std::nullopt;
         const auto nt = n != nullptr ? number_text(*n) : std::nullopt;
         const auto dt = de != nullptr ? number_text(*de) : std::nullopt;
         if (!ts || *ts <= 0 || !nt || !dt) continue;
@@ -157,7 +165,7 @@ std::vector<SplitEvent> YahooClient::parse_splits(const FeedJson& result, core::
         if (!ratio) continue;
         const std::int64_t delta = *ratio - core::Ratio::kScale;
         if ((delta < 0 ? -delta : delta) <= 100) continue;  // |ratio - 1| <= 1e-6
-        SplitEvent s{market_date_of(market, *ts * 1000), core::Ratio::from_raw(*ratio)};
+        SplitEvent s{market_date_of(market, *ts), core::Ratio::from_raw(*ratio)};
         tmp.emplace_back(s.date, s);
     }
     std::stable_sort(tmp.begin(), tmp.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -211,18 +219,20 @@ Quote YahooClient::build_quote(const std::string& sym, const std::vector<KBar>& 
         break;
     }
     const FeedJson* rmt = find(meta, "regularMarketTime");
-    const auto rmt_s = rmt != nullptr ? int_of(*rmt) : std::nullopt;
-    q.rth_session_ready = rmt_s && *rmt_s > 0;
-    q.ts_utc_ms = q.rth_session_ready ? *rmt_s * 1000 : now_utc_ms;
+    const auto stamp = rmt != nullptr ? epoch_ms(*rmt) : std::nullopt;
+    q.ts_utc_ms = stamp && *stamp <= now_utc_ms ? *stamp : 0;
+    q.is_stale = q.ts_utc_ms == 0 || (market == core::Market::TW && now_utc_ms - q.ts_utc_ms > 900'000);
+    q.rth_session_ready = !q.is_stale;
     q.split_adjusted_through_date = std::move(split_through);
     return q;
 }
 
 void YahooClient::mark_stale_print(Quote& q, std::int64_t now_utc_ms, std::int64_t stale_after_ms) noexcept {
-    // M5-Fix P1-E + P1-02: a live account's Yahoo fallback is stale once regularMarketTime is older OR ahead by > limit
-    if (stale_after_ms > 0 && q.ts_utc_ms > 0 &&
-        (now_utc_ms - q.ts_utc_ms > stale_after_ms || q.ts_utc_ms - now_utc_ms > stale_after_ms)) {
+    if (q.ts_utc_ms > now_utc_ms) {
         q.is_stale = true;
+        q.rth_session_ready = false;
+    } else if (q.ts_utc_ms > 0 && stale_after_ms > 0 && now_utc_ms - q.ts_utc_ms > stale_after_ms) {
+        q.is_stale = true;  // An aged, dated RTH print retains its session identity.
     }
 }
 
@@ -269,6 +279,7 @@ std::optional<YahooQuoteResult> YahooClient::fetch_quote(const std::string& sym,
             try {
                 doc = parse_feed_json(r.body);
             } catch (const FeedParseError&) {
+                saw_outage = true;
                 continue;
             }
             result = chart_result(*doc);
@@ -321,6 +332,7 @@ std::optional<YahooQuoteResult> YahooClient::fetch_quote(const std::string& sym,
 
 std::optional<YahooHistory> YahooClient::fetch_full_history(const std::string& sym) {
     if (!enabled_ || breaker_open()) return std::nullopt;
+    bool parse_failed = false;
     const std::int64_t period2 = clock_.now_utc_ms() / 1000 + 86'400;
     const std::string query =
         "period1=0&period2=" + std::to_string(period2) + "&interval=1d&includePrePost=false&events=split";
@@ -341,7 +353,8 @@ std::optional<YahooHistory> YahooClient::fetch_full_history(const std::string& s
             try {
                 doc = parse_feed_json(r.body);
             } catch (const FeedParseError&) {
-                break;
+                parse_failed = true;
+                continue;
             }
             const FeedJson* result = chart_result(doc);
             if (result == nullptr) break;
@@ -362,6 +375,12 @@ std::optional<YahooHistory> YahooClient::fetch_full_history(const std::string& s
             return YahooHistory{std::move(bars), parse_splits(*result, market_)};
         }
     }
+    if (parse_failed) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto mono = clock_.now_mono_ms();
+        fail_until_mono_[sym] = mono + kOutageCooldownMs;
+        if (++fail_streak_ >= kBreakerStreak) circuit_open_until_mono_ = mono + kBreakerMs;
+    }
     return std::nullopt;
 }
 
@@ -374,6 +393,7 @@ core::Px YahooClient::usd_twd_rate() {
             return r2(fx_rate_);
         }
     }
+    bool parse_failed = false;
     const std::size_t first = preferred();
     for (std::size_t k = 0; k < kHosts.size(); ++k) {
         const std::size_t idx = (first + k) % kHosts.size();
@@ -398,10 +418,12 @@ core::Px YahooClient::usd_twd_rate() {
             fx_next_retry_ms_ = 0;
             return fx_rate_;
         } catch (const FeedParseError&) {
+            parse_failed = true;
             continue;
         }
     }
     const std::lock_guard<std::mutex> lock(mutex_);
+    if (parse_failed && ++fail_streak_ >= kBreakerStreak) circuit_open_until_mono_ = clock_.now_mono_ms() + kBreakerMs;
     fx_next_retry_ms_ = now + 180'000;
     return r2(fx_rate_);
 }

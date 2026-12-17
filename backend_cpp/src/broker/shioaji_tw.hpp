@@ -18,6 +18,7 @@
 //   balance     nullopt in simulation and for Unfetch / Fetching / errmsg; T+0 settlements ignored after 10:00.
 #pragma once
 
+#include "broker/quote_safety.hpp"
 #include "broker/shioaji_common.hpp"
 #include "market/fees_tw.hpp"
 
@@ -39,6 +40,11 @@ struct TwContract {
     std::optional<core::Px> limit_down;
     std::string update_date;  // YYYY-MM-DD (normalized)
     bool trading_suspended{false};
+
+    [[nodiscard]] bool tw_price_band_valid() const noexcept {
+        return reference && reference->is_positive() && limit_down && limit_down->is_positive() &&
+               limit_up && limit_up->is_positive();
+    }
 };
 
 struct YdRow {
@@ -54,6 +60,11 @@ std::optional<BrokerAccountBalance> parse_tw_balance(const FeedJson& balance, co
                                                      std::int64_t now_utc_ms, std::string_view settlement_rpc_error = {});
 // ReserveStockResponse -> (ok, message).
 std::pair<bool, std::string> parse_reserve_response(const FeedJson& response);
+ReserveStockOutcome parse_reserve_response_checked(const FeedJson& response, const std::string& expected_code = {},
+                                                   core::Shares expected_shares = {},
+                                                   const std::string& expected_account_id = {},
+                                                   const std::string& expected_broker_id = {},
+                                                   std::string_view expected_exchange = {});
 DispositionInfo disposition_from(const FeedJson& stock_info);
 
 class ShioajiTWBroker final : public ShioajiBrokerBase {
@@ -89,6 +100,9 @@ public:
     std::optional<BrokerAccountBalance> get_account_balance() override;
     std::optional<DispositionInfo> get_disposition_info(const std::string& symbol) override;
     std::pair<bool, std::string> reserve_stock(const std::string& symbol, core::Shares shares) override;
+    ReserveStockOutcome reserve_stock_checked(const std::string& symbol, core::Shares shares) override;
+    std::optional<std::map<std::string, core::Shares>> list_reserved_stocks() override;
+    std::optional<std::vector<ReserveStockDetailItem>> list_reserve_details() override;
 
     static std::string normalize_code(const std::string& symbol);
     [[nodiscard]] std::set<std::string> subscribed_common() const;
@@ -100,25 +114,84 @@ protected:
     void on_event(const std::string& method, const FeedJson& params) override;
     void on_connected(const FeedJson& open_result) override;
     std::optional<BrokerTradeStatus> parse_trade(const FeedJson& wire) override;
+    void on_trades_batch_validated(const std::vector<FeedJson>& ours,
+                                   const std::map<std::string, std::vector<BrokerTradeStatus>>& by_id,
+                                   const std::set<std::string>& amb_ids) override;
     void on_disconnected() override;
-    void on_streams_lost() override;
+    void on_streams_lost(const FeedJson& session_ev) override;
+    bool verify_peer_relogin_account(const FeedJson& session_ev) const override;
     void on_resync_completed() override;
 
 private:
     struct Guard;
     std::optional<TwContract> contract(const std::string& code);
+    void reset_stream_state();
     [[nodiscard]] bool contract_fresh(const TwContract& c) const;
     void maybe_refresh_daily_contracts();
     std::optional<feeds::Quote> parse_snapshot(const std::string& code, const FeedJson& snap,
                                                std::optional<LiveBookEvent>* out_book = nullptr);
     std::optional<feeds::Quote> on_tick(const FeedJson& params, std::optional<LiveTradeEvent>* out_trade = nullptr);
     std::optional<LiveBookEvent> on_bidask(const FeedJson& params);
+    [[nodiscard]] bool tw_tick_spike_passes(const std::string& code, core::Px eff, core::Px tick_open,
+                                            const feeds::Quote* prev_q, std::int64_t mono, std::int64_t ts_utc_ms);
     [[nodiscard]] std::int64_t tw_focus_extra_count_locked() const noexcept;
     [[nodiscard]] std::int64_t tw_stream_count_locked() const noexcept;
     std::int64_t effective_snap_ttl_ms(const std::string& code);
     std::optional<feeds::Quote> fresh_cached(const std::string& code);
     [[nodiscard]] std::string today_tw() const;
-    void store_quote(const std::string& code, const feeds::Quote& q, std::optional<LiveBookEvent> book_hint = std::nullopt);
+    void store_quote(const std::string& code, feeds::Quote& q, std::optional<LiveBookEvent> book_hint = std::nullopt);
+
+    bool observe_tw_halt_locked(const std::string& code, const std::string& today, std::int64_t ts,
+                                std::optional<bool> suspend, bool valid_time) {
+        if (suspend && valid_time) {
+            auto& state = tick_halt_[code];
+            const auto prior_ts = state.ts_utc_ms;
+            if (state.update(ts, *suspend)) {
+                if (!*suspend && core::to_iso(core::to_taipei(prior_ts).local.date) == today)
+                    tw_resume_after_ts_[code] = ts;
+                tw_spike_candidate_.erase(code);
+                common_book_.erase(code);
+                invalidate_cached_quote(snap_cache_, code, tw_halted(contracts_, tick_halt_, code, today));
+            }
+        }
+        return suspend.value_or(false) || tw_halted(contracts_, tick_halt_, code, today);
+    }
+
+    void overlay_tw_cached_locked(const std::string& code, feeds::Quote& q) const {
+        const auto today = today_tw();
+        overlay_quote_halt(q, tw_halted(contracts_, tick_halt_, code, today));
+        if (!tw_snapshot_time_valid(q.ts_utc_ms, deps_.clock.now_utc_ms(), today)) {
+            q.is_stale = true;
+            q.rth_session_ready = false;
+        }
+    }
+
+    void overlay_tw_fallback_locked(const std::string& code, feeds::Quote& q) const {
+        const auto today = today_tw();
+        overlay_quote_halt(q, tw_halted(contracts_, tick_halt_, code, today));
+        // Only the broker's explicit resume print can qualify at the boundary.
+        const auto it = tw_resume_after_ts_.find(code);
+        if (it != tw_resume_after_ts_.end() && q.ts_utc_ms <= it->second &&
+            core::to_iso(core::to_taipei(it->second).local.date) == today) {
+            q.is_stale = true;
+            q.rth_session_ready = false;
+        }
+    }
+
+    static core::Px locked_book_price(feeds::Quote& q, const TwContract& contract, const FeedJson& snap, core::Px close) {
+        const auto sell = wire_px(field(snap, "sell_price")), buy = wire_px(field(snap, "buy_price"));
+        if (contract.limit_down && sell && sell->is_positive() && *sell == *contract.limit_down &&
+            (!buy || !buy->is_positive())) {
+            q.tw_limit_down_locked = true;
+            return *contract.limit_down;
+        }
+        if (contract.limit_up && buy && buy->is_positive() && *buy == *contract.limit_up &&
+            (!sell || !sell->is_positive())) {
+            q.tw_limit_up_locked = true;
+            return *contract.limit_up;
+        }
+        return close;
+    }
 
     market::TwFeeParams fees_;
     std::shared_ptr<Guard> guard_;
@@ -138,7 +211,9 @@ private:
     std::map<std::string, std::string> odd_book_day_;
     std::map<std::string, BestBidAsk> common_book_;
     std::map<std::string, std::string> common_book_day_;
-    std::map<std::string, std::pair<std::string, bool>> tick_halt_;
+    std::map<std::string, QuoteHalt> tick_halt_;
+    std::map<std::string, std::int64_t> tw_resume_after_ts_;  // One Taipei-dated resume per code.
+    std::map<std::string, SpikeCandidate> tw_spike_candidate_;
     // M5-Fix P2-7: this adapter's OWN last stream time per code {tick Common, tick IntradayOdd, book Common, book
     // IntradayOdd} - the ordering guard of its own caches.  The QuoteBoard is shared with the other tier's adapter: its
     // "older" verdict only gates the board and the board listeners.
@@ -154,8 +229,14 @@ private:
     bool focus_tick_extra_{false};
     bool focus_odd_extra_{false};
     std::mutex sub_rpc_mu_;  // P2-01: serializes sync_subscriptions & set_book_focus RPCs strictly outside mutex_
-    std::map<std::string, std::int64_t> lot_mult_;
-    std::vector<std::string> lot_mult_order_;
+    struct TwLotHint {
+        std::int64_t mult{0};
+        std::string symbol;
+        core::Action action{core::Action::Buy};
+    };
+    void remember_lot_mult_locked(const std::string& oid, const std::string& day, const TwLotHint& hint);
+    std::map<std::pair<std::string, std::string>, TwLotHint> lot_mult_;  // R11-15 + R12-10: staged & bounded FIFO
+    std::vector<std::pair<std::string, std::string>> lot_mult_order_;
     std::string real_tick_after_open_day_;
     std::string contract_update_seen_day_;
     std::int64_t probe_last_mono_{-1'000'000'000};

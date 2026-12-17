@@ -83,6 +83,10 @@ public:
             ++resync_completed_calls;
         }
     }
+    void acknowledge_order_sync_clean(std::int64_t) override {
+        const std::lock_guard<std::mutex> lock(mu);
+        ++ack_clean_calls;
+    }
     void set_sync_trigger(std::function<void()> trig) override {
         const std::lock_guard<std::mutex> lock(mu);
         sync_trigger = std::move(trig);
@@ -130,12 +134,24 @@ public:
         if (!results.empty()) {
             auto x = results.front();
             results.pop_front();
+            if (!x.broker_order_id.empty()) placed_by_id[x.broker_order_id] = r;
             return x;
         }
         broker::BrokerOrderResult ok;
         ok.status = broker::OrderOutcome::Submitted;
         ok.broker_order_id = "MOCK-" + std::to_string(place_calls);
         ok.message = "mock accepted";
+        if (clock != nullptr) {
+            auto& trade = ok.initial_trade.emplace();
+            trade.broker_order_id = ok.broker_order_id;
+            trade.symbol = r.symbol.value();
+            trade.action = r.action;
+            trade.has_action = true;
+            trade.status = broker::TradeStatus::Submitted;
+            trade.order_qty = r.quantity;
+            trade.order_datetime_ms = clock->now_utc_ms();
+        }
+        placed_by_id[ok.broker_order_id] = r;
         return ok;
     }
     std::pair<bool, std::string> cancel_order(const std::string& id) override {
@@ -143,6 +159,19 @@ public:
         if (cancel_throws) throw std::runtime_error("cancel RPC timeout");
         last_cancel_id = id;
         return cancel_result;
+    }
+    std::pair<bool, std::string> cancel_order_with_hint(const std::string& id, const broker::IBroker::CancelTargetHint& hint) override {
+        last_cancel_hint = hint;
+        return cancel_order(id);
+    }
+    broker::BrokerCancelOutcome cancel_order_checked(const std::string& id, const broker::IBroker::CancelTargetHint& hint,
+                                                     bool /*force_through_price_conflict*/ = false) override {
+        last_cancel_hint = hint;
+        auto [ok, msg] = cancel_order(id);
+        if (cancel_observation) return *cancel_observation;
+        const auto disp = cancel_dispatch_override.value_or(
+            ok ? broker::CancelDispatchState::Dispatched : broker::CancelDispatchState::Unknown);
+        return {ok, std::move(msg), disp};
     }
     std::optional<broker::BrokerTradeStatus> get_order_status(const std::string& id) override {
         const std::lock_guard<std::mutex> lock(mu);
@@ -220,7 +249,29 @@ public:
     std::pair<bool, std::string> reserve_stock(const std::string& s, Shares n) override {
         const std::lock_guard<std::mutex> lock(mu);
         reserves.emplace_back(s, n.count());
+        if (reserve_throws) throw std::runtime_error("reserve RPC timeout");
         return reserve_result;
+    }
+    broker::ReserveStockOutcome reserve_stock_checked(const std::string& s, Shares n) override {
+        const std::lock_guard<std::mutex> lock(mu);
+        reserves.emplace_back(s, n.count());
+        if (reserve_throws) throw std::runtime_error("reserve RPC timeout");
+        if (reserve_outcome_kind) return {*reserve_outcome_kind, reserve_result.second};
+        if (reserve_result.first) return {broker::ReserveOutcomeKind::Accepted, reserve_result.second};
+        const bool unk = reserve_result.second.find("結果不明") != std::string::npos ||
+                         reserve_result.second.find("逾時") != std::string::npos;
+        return {unk ? broker::ReserveOutcomeKind::OutcomeUnknown : broker::ReserveOutcomeKind::Rejected,
+                reserve_result.second};
+    }
+    std::optional<std::map<std::string, core::Shares>> list_reserved_stocks() override {
+        const std::lock_guard<std::mutex> lock(mu);
+        ++list_reserved_calls;
+        return reserved_stocks;
+    }
+    std::optional<std::vector<broker::ReserveStockDetailItem>> list_reserve_details() override {
+        const std::lock_guard<std::mutex> lock(mu);
+        ++list_reserve_details_calls;
+        return reserve_details;
     }
     std::optional<broker::MarketOpenEvidence> market_open_evidence() override { return evidence; }
     std::optional<bool> probe_market_activity_today() override {
@@ -243,6 +294,12 @@ public:
     std::map<std::string, broker::DispositionInfo> dispositions;
     std::vector<std::pair<std::string, std::int64_t>> reserves;
     std::pair<bool, std::string> reserve_result{true, "預收券成功"};
+    std::optional<broker::ReserveOutcomeKind> reserve_outcome_kind;
+    bool reserve_throws{false};
+    std::optional<std::map<std::string, core::Shares>> reserved_stocks;
+    std::optional<std::vector<broker::ReserveStockDetailItem>> reserve_details;
+    std::int64_t list_reserved_calls{0};
+    std::int64_t list_reserve_details_calls{0};
     std::optional<broker::MarketOpenEvidence> evidence;
     std::optional<bool> probe;
     std::int64_t probe_calls{0};
@@ -262,15 +319,23 @@ public:
     }
     void set_status(const std::string& id, broker::TradeStatus s, std::int64_t order_qty, std::int64_t filled,
                     std::optional<Px> avg = std::nullopt, const std::string& sym = "", core::Action a = core::Action::Buy) {
+        const std::lock_guard<std::mutex> lock(mu);
         broker::BrokerTradeStatus t;
         t.broker_order_id = id;
         t.symbol = sym;
         t.action = a;
+        if (t.symbol.empty()) {
+            if (const auto pit = placed_by_id.find(id); pit != placed_by_id.end()) {
+                t.symbol = pit->second.symbol.value();
+                t.action = pit->second.action;
+            }
+        }
+        t.has_action = true;
         t.status = s;
         t.order_qty = Shares::of(order_qty);
         t.filled_qty = Shares::of(filled);
         t.avg_fill_price = avg;
-        const std::lock_guard<std::mutex> lock(mu);
+        if (clock != nullptr) t.order_datetime_ms = clock->now_utc_ms();
         statuses[id] = t;
     }
 
@@ -281,6 +346,7 @@ public:
     bool resync_pending{false};
     std::int64_t session_gen{1};
     std::int64_t resync_completed_calls{0};
+    std::int64_t ack_clean_calls{0};
     std::function<void()> sync_trigger;
     std::function<void()> on_balance_call;
     bool live_balance_check{false};
@@ -292,6 +358,7 @@ public:
     std::map<std::string, Px> quotes;
     std::deque<broker::BrokerOrderResult> results;
     std::vector<broker::BrokerOrderRequest> placed;
+    std::map<std::string, broker::BrokerOrderRequest> placed_by_id;
     std::int64_t place_calls{0};
     std::int64_t cancel_calls{0};
     std::int64_t sync_calls{0};
@@ -300,6 +367,8 @@ public:
     std::int64_t list_positions_calls{0};
     std::string last_cancel_id;
     std::pair<bool, std::string> cancel_result{true, "cancel sent"};
+    std::optional<broker::BrokerCancelOutcome> cancel_observation;
+    std::optional<broker::CancelDispatchState> cancel_dispatch_override;
     std::map<std::string, broker::BrokerTradeStatus> statuses;
     std::vector<broker::BrokerTradeStatus> all_trades;
     std::optional<std::vector<broker::BrokerPosition>> positions;
@@ -309,6 +378,7 @@ public:
     std::function<void(const broker::BrokerOrderRequest&)> on_place;
     std::function<void(const broker::BrokerTradeStatus&)> callback;
     std::function<std::optional<feeds::Quote>(const std::string&)> quote_hook;  // consulted first by get_quote
+    std::optional<broker::IBroker::CancelTargetHint> last_cancel_hint;
 };
 
 inline broker::BrokerOrderResult result(broker::OrderOutcome st, const std::string& id, const std::string& msg = "",
@@ -320,6 +390,23 @@ inline broker::BrokerOrderResult result(broker::OrderOutcome st, const std::stri
     r.message = msg;
     r.error_code = code;
     r.fill_price = fill;
+    return r;
+}
+
+// Script an affirmative synchronous fill. Bare results stay bare for ownership tests.
+inline broker::BrokerOrderResult filled_result(const std::string& id, const std::string& symbol, core::Action action,
+                                               Shares qty, Px price, std::int64_t placed_ms) {
+    auto r = result(broker::OrderOutcome::Filled, id, "成交", broker::BrokerErrorCode::None, price);
+    auto& t = r.initial_trade.emplace();
+    t.broker_order_id = id;
+    t.symbol = symbol;
+    t.action = action;
+    t.has_action = true;
+    t.order_datetime_ms = placed_ms;
+    t.order_qty = qty;
+    t.filled_qty = qty;
+    t.avg_fill_price = price;
+    t.status = broker::TradeStatus::Filled;
     return r;
 }
 

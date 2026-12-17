@@ -207,7 +207,7 @@ TEST_SUITE("wave0.p5.ops_api") {
     }
 
     TEST_CASE("P1-27 & D07-P2: security headers, duplicate header 400, empty proxy header 403, PIN change revokes WS sessions/tickets, emergency kill bypasses global lockout") {
-        m4capi::Rig rig;
+        m4capi::Rig rig(false, /*trust_reverse_proxy=*/true);
 
         // 1) Security headers on /api/health
         const auto h = rig.call("GET", "/api/health");

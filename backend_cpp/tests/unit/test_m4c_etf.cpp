@@ -318,6 +318,8 @@ TEST_SUITE("m4c.etf") {
         upd.broker_order_id = nv.broker_order_id;
         upd.symbol = "NVDA";
         upd.action = Action::Buy;
+        upd.has_action = true;
+        upd.order_datetime_ms = e.clock.now_utc_ms();
         upd.status = broker::TradeStatus::PartiallyFilled;
         upd.order_qty = nv.quantity;
         upd.filled_qty = Shares::of(10);

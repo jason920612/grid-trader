@@ -29,6 +29,8 @@ namespace gt::broker {
 struct BrokerFactoryConfig {
     std::filesystem::path python;
     std::filesystem::path sidecar_script;       // broker_sidecar/sidecar.py (both tiers by default)
+    ShioajiTransportKind shioaji_transport{ShioajiTransportKind::Python};
+    std::filesystem::path shioaji_bin;          // official standalone Rust shioaji binary (Http transport)
     std::filesystem::path sim_script_override;  // tests: fake_sidecar.py for the SIM tier only
     std::vector<std::string> sim_extra_args;
     std::filesystem::path runtime_dir;
@@ -68,9 +70,10 @@ public:
     [[nodiscard]] std::shared_ptr<IBroker> existing_broker(core::BrokerType type) const;
     // sha256 over every credential field (length-prefixed) - never the secrets themselves; "" without credentials.
     [[nodiscard]] static std::string credentials_fingerprint(const std::optional<ShioajiCredentials>& creds);
-    // V-13: idempotently tear down all brokers (stopping async threads + disconnecting) and all sidecars.
+    // V-13: idempotently tear down all brokers (stopping async threads + disconnecting) and all transports.
     void shutdown();
     [[nodiscard]] std::shared_ptr<SidecarSupervisor> supervisor(SidecarTier tier) const;
+    [[nodiscard]] std::shared_ptr<IShioajiTransport> transport(SidecarTier tier) const;
     static SidecarTier tier_of(core::BrokerType type) noexcept;  // live accounts -> Live, else Sim
     feeds::MarketDataProvider& market_data(bool paper, core::Market market);
     // D05-P1-2: dedicated MarketDataProvider & QuoteBoard for SidecarTier::Sim so simulation ticks/snapshots never
@@ -80,7 +83,7 @@ public:
     SessionPool& session_pool(SidecarTier tier);
 
 private:
-    tl::expected<std::shared_ptr<SidecarSupervisor>, std::string> ensure_sidecar(SidecarTier tier);
+    tl::expected<std::shared_ptr<IShioajiTransport>, std::string> ensure_transport(SidecarTier tier);
 
     BrokerFactoryConfig cfg_;
     const core::IClock& clock_;
@@ -91,7 +94,7 @@ private:
     storage::KbarStore* history_;
     mutable std::mutex mutex_;
     std::array<std::unique_ptr<feeds::MarketDataProvider>, 6> md_;  // [paper US/TW, live US/TW, sim US/TW]
-    std::array<std::shared_ptr<SidecarSupervisor>, 2> sidecars_;     // [live, sim]; shared with the brokers (P1-1)
+    std::array<std::shared_ptr<IShioajiTransport>, 2> sidecars_;     // [live, sim]; shared with the brokers (P1-1)
     std::array<SessionPool, 2> pools_;
     struct Built {
         std::shared_ptr<IBroker> broker;

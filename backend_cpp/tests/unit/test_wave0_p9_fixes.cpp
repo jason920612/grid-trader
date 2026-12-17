@@ -127,6 +127,8 @@ TEST_SUITE("wave0.p9.fixes") {
             u1.broker_order_id = o.broker_order_id;
             u1.symbol = "NVDA";
             u1.action = Action::Sell;
+            u1.has_action = true;
+            u1.order_datetime_ms = e.clock.now_utc_ms();
             u1.status = broker::TradeStatus::PartiallyFilled;
             u1.order_qty = sh(51);
             u1.filled_qty = sh(50);
@@ -143,6 +145,7 @@ TEST_SUITE("wave0.p9.fixes") {
 
             broker::BrokerTradeStatus u3 = u2;
             u3.price_is_tentative = false;
+            u3.exact_avg_fill_price = ratio("96.80");
             (void)engine::process_single_order_update(*e.ctx, u3);
 
             const auto settled = *e.ctx->db().get_order_by_id(o.id);
@@ -172,6 +175,8 @@ TEST_SUITE("wave0.p9.fixes") {
             u1.broker_order_id = o.broker_order_id;
             u1.symbol = "NVDA";
             u1.action = Action::Sell;
+            u1.has_action = true;
+            u1.order_datetime_ms = e.clock.now_utc_ms();
             u1.status = broker::TradeStatus::PartiallyFilled;
             u1.order_qty = sh(51);
             u1.filled_qty = sh(50);
@@ -233,7 +238,7 @@ TEST_SUITE("wave0.p9.fixes") {
         c.created_at = e.ctx->now_iso();
         e.ctx->db().save_compensation_order(c, e.ctx->now_iso());
 
-        CHECK_THROWS_AS((void)engine::reverse_manual_fill(*e.ctx, o.id, ""), engine::EngineError);
+        CHECK_THROWS_AS((void)engine::reverse_manual_fill(*e.ctx, o.id, "", engine::review_revision(*e.ctx->db().get_order_by_id(o.id))), engine::EngineError);
     }
 
     TEST_CASE("V-04 & V-05 & P2-10: Expired user_cancel terminates protection, TW mixed T+0/T+1 no double-deduct, OCO cancels Active TP comp") {

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, ROUND_HALF_UP, localcontext
 from typing import Callable, Literal, Optional
 
 from ..models import AnchorMode, FeeBreakdown, MarketType, TakeProfitTierState, TrancheState
@@ -154,6 +154,17 @@ def snap_tw_order_qty(qty: int) -> int:
     return (q // 1000) * 1000
 
 
+def statutory_fee(quantity: int, gross) -> int:
+    return max(20 if quantity >= 1000 else 1, int(max(decimal_amount(gross), 0) * 1425 // 1_000_000))
+
+
+def tw_sale_tax(symbol, gross, stock_tax_pct, etf_tax_pct):
+    if is_tw_bond_etf(symbol):
+        return 0.0
+    rate = etf_tax_pct if is_tw_etf(symbol) else stock_tax_pct
+    return float((decimal_amount(gross) * decimal_amount(max(rate, 0))) // 100)
+
+
 def _calc_single_tw_leg_fee(
     action: Literal["BUY", "SELL"],
     quantity: int,
@@ -168,22 +179,13 @@ def _calc_single_tw_leg_fee(
     etf_tax_pct: float,
 ) -> dict:
     """Compute exact Taiwan brokerage commission + securities transaction tax for one atomic leg."""
-    gross = round(quantity * unit_price, 2)
+    gross = cents(allocate(unit_price, quantity))
     min_fee = odd_min_fee if order_lot == "IntradayOdd" else common_min_fee
     raw_comm = gross * TW_STATUTORY_FEE_RATE * discount
     floored_comm = float(math.floor(raw_comm + 1e-9))
     hit_min_fee = bool((discount > 0 or min_fee > 0) and floored_comm < min_fee)
     commission = round(max(floored_comm, min_fee) if (discount > 0 or min_fee > 0) else 0.0, 2)
-    if action == "SELL":
-        if is_tw_bond_etf(symbol):
-            tax_rate = 0.0
-        elif is_tw_etf(symbol):
-            tax_rate = max(etf_tax_pct, 0.0) / 100.0
-        else:
-            tax_rate = max(stock_tax_pct, 0.0) / 100.0
-        tax = float(math.floor(gross * tax_rate + 1e-9))
-    else:
-        tax = 0.0
+    tax = tw_sale_tax(symbol, gross, stock_tax_pct, etf_tax_pct) if action == "SELL" else 0.0
     total = round(commission + tax, 2)
     return {
         "quantity": int(quantity),
@@ -302,7 +304,7 @@ def optimize_tw_order_legs(
     net_settle = (
         round(gross_total + fees_total, 2)
         if action == "BUY"
-        else round(max(gross_total - fees_total, 0.0), 2)
+        else cents(gross_total, -fees_total)
     )
 
     parts_zh = [
@@ -404,7 +406,7 @@ def compute_tw_order_fees(
             "net_settlement_twd": (
                 round(leg["gross_twd"] + leg["total_fees_twd"], 2)
                 if action == "BUY"
-                else round(max(leg["gross_twd"] - leg["total_fees_twd"], 0.0), 2)
+                else cents(leg["gross_twd"], -leg["total_fees_twd"])
             ),
         }
     else:
@@ -436,7 +438,7 @@ def compute_tw_order_fees(
     effective_rate_pct = round((commission / gross) * 100.0, 4) if gross > 0 else 0.0
     cash_delta = -net_settlement if action == "BUY" else net_settlement
 
-    return FeeBreakdown(
+    fees = FeeBreakdown(
         action=action,
         quantity=qty,
         unit_price=round(price, 2),
@@ -469,6 +471,128 @@ def compute_tw_order_fees(
         cash_delta_usd=cash_delta,
         warning=None,
     )
+    if action == "BUY":
+        fees._tw_buy_reserve = cents(*(
+            cents(leg["gross_twd"], max(leg["total_fees_twd"], statutory_fee(leg["quantity"], leg["gross_twd"])))
+            for leg in plan["legs"]
+        ))
+    return fees
+
+
+def _us_fee_parts(action, qty, promo, overflow, promo_rate, overflow_rate, minimum, taf, taf_max, sec):
+    """Apply floors and rounding once, after accumulating the order's tier slices."""
+    raw = (promo * decimal_amount(promo_rate) + overflow * decimal_amount(overflow_rate)) / 100
+    commission = cents(max(raw, Decimal(".01"), decimal_amount(minimum) if overflow else 0))
+    if action != "SELL":
+        return commission, 0.0, 0.0
+    taf_due = (qty * decimal_amount(taf)).quantize(Decimal(".01"), rounding=ROUND_CEILING)
+    return commission, cents(min(taf_due, decimal_amount(taf_max))), cents((promo + overflow) * decimal_amount(sec) / 10**6)
+
+
+def raw_sequence(seq):
+    return None if seq in (None, "") else str(seq)
+
+
+def possible_legacy_sequence(seq):
+    """Old length-prefixed sort keys can collide with genuine zero-padded broker IDs."""
+    s = raw_sequence(seq)
+    if not s:
+        return False
+    if re.fullmatch(r"(?:[01nN]:)?[0-9]{1,20}[:|][0-9]+(?::[0-9]+)?", s):
+        return True
+    if s.startswith("000") and s.isascii() and s.isdigit():
+        return any((s[:width].lstrip("0") == str(len(s) - width)) for width in range(4, min(21, len(s))))
+    return False
+
+
+def seq_sort_key(seq):
+    """Compare broker identifiers without integer conversion or changing the stored text."""
+    s = raw_sequence(seq)
+    if s is None:
+        return (0, 0, "", "")
+    if s.isascii() and s.isdigit():
+        digits = s.lstrip("0") or "0"
+        return (1, len(digits), digits, s)
+    return (2, 0, s, s)
+
+
+def execution_key(created_at, seq, order_id, fallback_idx):
+    return created_at, seq_sort_key(seq), order_id if seq not in (None, "") else "", fallback_idx
+
+
+def fill_sort_key(row, fallback_idx=0):
+    seq = row["deal_seq"] if "deal_seq" in row.keys() else None
+    return execution_key(row["created_at"], seq, row["order_id"], fallback_idx)
+
+
+def _alloc_sort_key(pair):
+    idx, row = pair
+    return fill_sort_key(row, idx)
+
+
+def us_fee_allocations(rows, settings, revised=None, *, versions=None):
+    """Allocate monthly quota in execution order, including volume from imported orders."""
+    ordered = [r for _, r in sorted(enumerate(rows), key=_alloc_sort_key)]
+    usage = {}
+    for row in ordered:
+        rates = versions.get(row["id"], settings) if versions else settings
+        cap = decimal_amount(rates.monthly_fee_cap_usd)
+        month = row["created_at"][:7]
+        gross = decimal_amount((revised or {}).get(row["id"], row["notional_usd"]))
+        used = usage.get(month, Decimal(0))
+        usage[month] = used + gross
+        yield row, gross, min(gross, max(cap - used, 0))
+
+
+def us_total_fee(action, qty, promo, overflow, settings):
+    return cents(*_us_fee_parts(
+        action, qty, promo, overflow, settings.fee_rate_pct, settings.overflow_fee_rate_pct,
+        settings.overflow_min_fee_usd, settings.taf_fee_per_share_usd, settings.taf_max_fee_usd,
+        settings.sec_fee_rate_per_million,
+    ))
+
+
+def us_flat_minimum(action, settings):
+    return (not (settings.fee_rate_pct or settings.overflow_fee_rate_pct or settings.overflow_min_fee_usd)
+            and (action == "BUY" or not (settings.taf_fee_per_share_usd or settings.sec_fee_rate_per_million)))
+
+
+def incremental_fee(quote_total, booked):
+    """A lower cumulative quote cannot refund an earlier execution."""
+    return max(0.0, cents(quote_total, -booked))
+
+
+def us_fee_timeline(rows, settings, revised=None, *, versions=None):
+    """Return each order's cumulative fee and the marginal fee for each execution in ledger order."""
+    totals, fees, notionals = {}, {}, {}
+    for row, gross, eligible in us_fee_allocations(rows, settings, revised, versions=versions):
+        oid, fid = row["order_id"], row["id"]
+        if fid is None:  # legacy volume, no attributable execution to reprice
+            continue
+        qty, promo, overflow = totals.get(oid, (0, Decimal(0), Decimal(0)))
+        qty += row["delta_qty"]
+        promo += eligible
+        overflow += gross - eligible
+        totals[oid] = qty, promo, overflow
+        rates = versions.get(fid, settings) if versions else settings
+        total = us_total_fee(row["action"], qty, promo, overflow, rates)
+        previous, slices = fees.get(oid, (0, {}))
+        slices[fid] = incremental_fee(total, previous)
+        fees[oid] = cents(previous, slices[fid]), slices
+        if us_flat_minimum(row["action"], rates):
+            notionals.setdefault(oid, {})[fid] = gross
+        else:
+            notionals.pop(oid, None)
+    for oid, chunks in notionals.items():
+        total, slices = fees[oid]
+        gross = sum(chunks.values())
+        if len(chunks) == len(slices) > 1 and total > 0 and gross > 0:
+            # Round each share once. The first largest execution gets the rounding difference.
+            for fid, part in chunks.items():
+                slices[fid] = float(allocate(total, part, gross))
+            best = max(chunks, key=chunks.get)
+            slices[best] = cents(slices[best], total, -cents(*slices.values()))
+    return fees
 
 
 def compute_order_fees(
@@ -488,7 +612,7 @@ def compute_order_fees(
     and exact net USD cash outflow (BUY) or inflow (SELL)."""
     qty = max(int(quantity), 0)
     price = max(float(unit_price), 0.0)
-    gross = round(qty * price, 2)
+    gross = cents(allocate(price, qty))
     used_before = max(float(monthly_used_before_usd), 0.0)
     cap = max(float(monthly_cap_usd), 0.0)
     used_after = round(used_before + gross, 2)
@@ -514,36 +638,20 @@ def compute_order_fees(
         )
 
     # Split notional between promo quota (<= $50,000) and overflow portion (> $50,000)
-    promo_remaining = max(cap - used_before, 0.0)
-    promo_notional = min(gross, promo_remaining)
-    overflow_notional = max(gross - promo_notional, 0.0)
-    is_overflow = overflow_notional > 0.0
-
-    raw_commission = (
-        promo_notional * (promo_fee_rate_pct / 100.0)
-        + overflow_notional * (overflow_fee_rate_pct / 100.0)
+    promo_notional = min(allocate(gross), max(allocate(cap) - allocate(used_before), 0))
+    overflow_notional = allocate(gross) - promo_notional
+    is_overflow = overflow_notional > 0
+    commission, taf_fee, sec_fee = _us_fee_parts(
+        action, qty, promo_notional, overflow_notional, promo_fee_rate_pct, overflow_fee_rate_pct,
+        overflow_min_fee_usd, taf_per_share_usd, taf_max_usd, sec_rate_per_million,
     )
-    if is_overflow and overflow_min_fee_usd > 0:
-        raw_commission = max(raw_commission, overflow_min_fee_usd)
-    commission = round(max(raw_commission, 0.01), 2)
-
     effective_rate_pct = round((commission / gross) * 100.0, 4)
-
-    # US regulatory fees apply on SELL orders
-    if action == "SELL":
-        raw_taf = math.ceil(qty * taf_per_share_usd * 100.0) / 100.0
-        taf_fee = round(min(raw_taf, taf_max_usd), 2)
-        sec_fee = round(gross * (sec_rate_per_million / 1_000_000.0), 2)
-    else:
-        taf_fee = 0.0
-        sec_fee = 0.0
-
-    total_fees = round(commission + taf_fee + sec_fee, 2)
+    total_fees = cents(commission, taf_fee, sec_fee)
     if action == "BUY":
         net_settlement = round(gross + total_fees, 2)
         cash_delta = -net_settlement
     else:
-        net_settlement = round(max(gross - total_fees, 0.0), 2)
+        net_settlement = cents(gross, -total_fees)
         cash_delta = net_settlement
 
     warning: Optional[str] = None
@@ -875,6 +983,59 @@ def compute_tp_tiers(
     return tiers
 
 
+def decimal_amount(value) -> Decimal:
+    return Decimal(str(value))
+
+
+def allocate(value, numerator=1, denominator=1, places=2) -> Decimal:
+    """Round a single exact product/division, including signed half-cent ties."""
+    if denominator <= 0:
+        raise ValueError("分攤股數必須大於零")
+    with localcontext() as ctx:
+        ctx.prec = 64
+        result = decimal_amount(value) * decimal_amount(numerator) / decimal_amount(denominator)
+        return result.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_EVEN)
+
+
+def ledger_number(value, numerator=1, denominator=1, places=4):
+    """Adapt an already quantized amount to the numeric fields used by SQLite and Pydantic."""
+    return float(allocate(value, numerator, denominator, places))
+
+
+def cents(*values):
+    return ledger_number(sum(map(decimal_amount, values), Decimal(0)), places=2)
+
+
+def held_gross(owner, shares: int) -> Decimal:
+    if owner is None or shares <= 0:
+        return Decimal(0)
+    if owner.pure_cost is not None:
+        return decimal_amount(owner.pure_cost)
+    basis = decimal_amount(owner.total_cost_basis)
+    avg = decimal_amount(owner.avg_cost)
+    if hasattr(owner, "fees_paid_usd"):
+        gross = basis - decimal_amount(owner.fees_paid_usd)
+        if gross > 0 and allocate(gross, 1, shares) == avg:
+            return allocate(gross)
+    legacy = allocate(avg, shares)
+    return basis if 0 < basis < legacy and legacy - basis <= Decimal("0.005") * shares else legacy
+
+
+def gross_after_sale(owner, shares: int, sold: int):
+    if sold >= shares:
+        return 0
+    gross = held_gross(owner, shares)
+    return cents(gross, -allocate(gross, sold, shares))
+
+
+def cumulative_skim(order, bot, pools, realized):
+    cumulative = allocate(decimal_amount(order.booked_realized_profit_usd) + decimal_amount(realized))
+    booked = decimal_amount(order.booked_skimmed_profit_usd)
+    desired = allocate(max(cumulative, 0), bot.skim_ratio_pct, 100) - booked
+    available = max(0, min(booked, decimal_amount(bot.skimmed_profit_usd), decimal_amount(pools.skimmed_cash_pool_usd)))
+    return cents(cumulative), cents(max(desired, -available))
+
+
 def compute_profit_skim(
     shares_sold: int,
     avg_cost: float,
@@ -883,36 +1044,27 @@ def compute_profit_skim(
     fee_rate: float = 0.0008,
     total_fee_override: Optional[float] = None,
     gross_proceeds_override: Optional[float] = None,
+    cost_basis_override: Optional[float] = None,
 ) -> dict[str, float]:
     """Compute proceeds, fee, realized profit, returned principal, and skimmed cash."""
-    gross = (
-        round(gross_proceeds_override, 2)
-        if gross_proceeds_override is not None
-        else round(shares_sold * sell_price, 2)
-    )
-    fee = round(total_fee_override, 2) if total_fee_override is not None else round(gross * fee_rate, 2)
-    net_proceeds = round(gross - fee, 2)
-    cost_basis = round(shares_sold * avg_cost, 2)
-    realized_profit = round(net_proceeds - cost_basis, 2)
-
-    if realized_profit > 0:
-        skimmed = round(realized_profit * (skim_ratio_pct / 100.0), 2)
-        compounded = round(realized_profit - skimmed, 2)
-        principal_returned = cost_basis
-    else:
-        skimmed = 0.0
-        compounded = 0.0
-        principal_returned = net_proceeds
+    gross = allocate(gross_proceeds_override) if gross_proceeds_override is not None else allocate(sell_price, shares_sold)
+    fee = allocate(total_fee_override) if total_fee_override is not None else allocate(gross, fee_rate)
+    net_proceeds = gross - fee
+    cost_basis = allocate(cost_basis_override) if cost_basis_override is not None else allocate(avg_cost, shares_sold)
+    realized_profit = net_proceeds - cost_basis
+    skimmed = allocate(max(realized_profit, 0), skim_ratio_pct, 100)
+    principal_returned = min(net_proceeds, cost_basis)
+    compounded = net_proceeds - principal_returned - skimmed
 
     return {
-        "gross_proceeds_usd": gross,
-        "fee_usd": fee,
-        "net_proceeds_usd": net_proceeds,
-        "cost_basis_usd": cost_basis,
-        "realized_profit_usd": realized_profit,
-        "principal_returned_usd": principal_returned,
-        "profit_skimmed_usd": skimmed,
-        "profit_compounded_usd": compounded,
+        "gross_proceeds_usd": cents(gross),
+        "fee_usd": cents(fee),
+        "net_proceeds_usd": cents(net_proceeds),
+        "cost_basis_usd": cents(cost_basis),
+        "realized_profit_usd": cents(realized_profit),
+        "principal_returned_usd": cents(principal_returned),
+        "profit_skimmed_usd": cents(skimmed),
+        "profit_compounded_usd": cents(compounded),
     }
 
 

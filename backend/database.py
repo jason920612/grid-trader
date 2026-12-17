@@ -27,7 +27,9 @@ class CorruptRowError(RuntimeError):
         self.cause = cause
         super().__init__(f"Corrupt row in {table} id={row_id} ({label}): {cause}")
 
-from .engine.market_hours import effective_market_date_from_iso
+from .engine.calculator import allocate, cents, execution_key, fill_sort_key, ledger_number, possible_legacy_sequence, raw_sequence
+from .engine.fill_accounting import InconsistentFill, corrected_chunks, excess_amounts, valid_attribution
+from .engine.market_hours import ET_TZ, TW_TZ, effective_market_date_from_iso
 from .models import (
     AppSettings,
     BotConfig,
@@ -42,6 +44,7 @@ from .models import (
     PendingSignal,
     PoolAllocation,
     QueuedCompensationOrder,
+    ledger_raw,
 )
 from .secrets_store import (
     BROKER_SECRET_FIELDS,
@@ -295,6 +298,7 @@ class Database:
             in_memory=self._is_memory,
         )
         self._active_mode: BrokerType = fixed_mode or "paper"
+        self._filled_sync_cursor = ("", "", 0)
 
         # Init global config schema first, run one-time legacy migration, then init active account schema
         self._init_schema_for(self._config_key())
@@ -816,6 +820,9 @@ class Database:
             if not self._is_memory:
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("PRAGMA synchronous = NORMAL")
+            existing = {r["name"] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('orders','order_fills')"
+            )}
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS bots (
@@ -857,8 +864,11 @@ class Database:
                     cum_filled_qty INTEGER NOT NULL,
                     fill_price REAL NOT NULL,
                     notional_usd REAL NOT NULL,
-                    fee_usd REAL NOT NULL,
+                    fee_usd REAL NOT NULL CHECK (fee_usd >= 0),
                     created_at TEXT NOT NULL,
+                    owned_qty INTEGER,
+                    excess_qty INTEGER NOT NULL DEFAULT 0,
+                    excess_cash_delta INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(order_id, cum_filled_qty)
                 );
 
@@ -924,6 +934,62 @@ class Database:
             )
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # Share the C++ migration marker. A missing modern execution is never proof of legacy origin.
+                if existing == {"orders"} and not conn.execute(
+                    "SELECT 1 FROM kv_store WHERE key='schema:order_fills'"
+                ).fetchone():
+                    conn.execute(
+                        "UPDATE orders SET data=json_set(data,'$.legacy_without_fills',json('true')) "
+                        "WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.filled_quantity')>0 ELSE 0 END "
+                        "AND NOT EXISTS (SELECT 1 FROM order_fills WHERE order_id=orders.id)"
+                    )
+                conn.execute(
+                    "INSERT INTO kv_store(key,value,updated_at) VALUES('schema:order_fills','1',?) "
+                    "ON CONFLICT(key) DO NOTHING", (utc_now_iso(),)
+                )
+                # Keep fresh ledgers identical to the shared schema. SQLite cannot add
+                # a CHECK in place to an older column without rebuilding the table.
+                if "order_fills" in existing:
+                    ddl = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='order_fills'"
+                    ).fetchone()[0]
+                    if "fee_usd>=0" not in "".join(ddl.lower().split()):
+                        for op, suffix in (("INSERT", "ins"), ("UPDATE", "upd")):
+                            conn.execute(f"""
+                                CREATE TRIGGER IF NOT EXISTS trg_order_fills_fee_nonneg_{suffix}
+                                BEFORE {op} ON order_fills WHEN NEW.fee_usd < 0
+                                BEGIN SELECT RAISE(ABORT, 'fee_usd must be >= 0'); END;
+                            """)
+                # Preserve per-symbol sell allocations when either engine opens the ledger.
+                # The signed cash delta is in 1/10000 currency units, matching core::Money.
+                fills = {r["name"] for r in conn.execute("PRAGMA table_info(order_fills)")}
+                if "owned_qty" not in fills:
+                    conn.execute("ALTER TABLE order_fills ADD COLUMN owned_qty INTEGER")
+                if "excess_qty" not in fills:
+                    conn.execute("ALTER TABLE order_fills ADD COLUMN excess_qty INTEGER NOT NULL DEFAULT 0")
+                if "excess_cash_delta" not in fills:
+                    conn.execute("ALTER TABLE order_fills ADD COLUMN excess_cash_delta INTEGER NOT NULL DEFAULT 0")
+                if "deal_seq" not in fills:
+                    # Preserve the broker tie-break across polls. Undated legacy fills retain rowid order.
+                    conn.execute("ALTER TABLE order_fills ADD COLUMN deal_seq TEXT")
+                # A prefix alone cannot prove that the broker did not send a
+                # padded ID. Keep the original text until a dated poll confirms it.
+                suspect = conn.execute("""
+                    SELECT f.id, f.order_id, f.deal_seq FROM order_fills f
+                    LEFT JOIN kv_store k ON k.key='raw_deal_seq:' || f.id
+                    WHERE f.deal_seq IS NOT NULL AND (k.value IS NULL OR k.value<>f.deal_seq)
+                      AND (f.deal_seq LIKE '000%' OR instr(f.deal_seq, ':') OR instr(f.deal_seq, '|'))
+                """).fetchall()
+                for fill in suspect:
+                    if possible_legacy_sequence(fill["deal_seq"]):
+                        conn.execute("""
+                            UPDATE orders SET status='needs_review',
+                                data=json_set(data, '$.status','needs_review', '$.tentative_fill_price',json('true'),
+                                              '$.pricing_requires_deals',json('true'), '$.review_kind','deal_anomaly')
+                            WHERE id=? AND json_valid(data)
+                        """, (fill["order_id"],))
+                        conn.execute("INSERT OR IGNORE INTO kv_store(key,value,updated_at) VALUES(?,?,?)",
+                                     ("evidence_pending:" + fill["order_id"], "us_fill_timestamps", utc_now_iso()))
                 # Schema migrations for pre-existing DBs
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
                 if "broker_order_id" not in cols:
@@ -1007,6 +1073,10 @@ class Database:
         with self._tx() as conn:
             row = conn.execute("SELECT value FROM kv_store WHERE key = ?", (key,)).fetchone()
             return str(row["value"]) if row else None
+
+    def delete_kv(self, key: str) -> None:
+        with self._tx() as conn:
+            conn.execute("DELETE FROM kv_store WHERE key=?", (key,))
 
     def set_kv(self, key: str, value: str) -> None:
         with self._tx() as conn:
@@ -1181,6 +1251,24 @@ class Database:
                     pass
         return False
 
+    @staticmethod
+    def _advance_kill_generation(conn, now):
+        conn.execute("""
+            INSERT INTO kv_store(key, value, updated_at) VALUES('kill_switch_generation','1',?)
+            ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1, updated_at=excluded.updated_at
+        """, (now,))
+
+    def kill_switch_generation(self) -> int:
+        return int(self.get_kv("kill_switch_generation") or 0)
+
+    def persist_kill_switch(self, enabled: bool, generation: int) -> int:
+        with self.atomic():
+            self.set_kill_switch_only(enabled)
+            stored = self.kill_switch_generation()
+            if generation > stored:
+                self.set_kv("kill_switch_generation", str(generation))
+            return max(stored, generation)
+
     def set_kill_switch_only(self, enabled: bool) -> bool:
         """P1-1 / P1-3: Atomically toggle ONLY this account's `kill_switch` inside its own DB `BEGIN IMMEDIATE`.
         NEVER touches global `config_db_path` (cannot clobber concurrent PIN/Telegram updates) and
@@ -1200,6 +1288,8 @@ class Database:
                         acct_payload = parsed
                 except Exception:
                     acct_payload = {}
+            if flag and not acct_payload.get("kill_switch"):
+                self._advance_kill_generation(a_conn, now)
             acct_payload["kill_switch"] = flag
             acct_payload["broker_type"] = self._active_mode
             acct_payload["shioaji_simulation"] = self._active_mode in SHIOAJI_SIM_ACCOUNT_IDS
@@ -1348,6 +1438,8 @@ class Database:
                             acct_payload = {}
                     for f in SECRET_FIELDS:
                         acct_payload.pop(f, None)
+                    if "kill_switch" in acct_fields_to_write and settings.kill_switch and not acct_payload.get("kill_switch"):
+                        self._advance_kill_generation(a_conn, now)
                     for f in acct_fields_to_write:
                         acct_payload[f] = getattr(settings, f)
                     acct_payload["broker_type"] = self._active_mode
@@ -1532,6 +1624,12 @@ class Database:
                     )
         return valid, corrupt
 
+    def pending_etf_resumes(self) -> list[tuple[str, str]]:
+        prefix = "etf_resume:"
+        with self._tx() as conn:
+            rows = conn.execute("SELECT key, value FROM kv_store WHERE key GLOB 'etf_resume:*'")
+            return [(row["key"][len(prefix):], row["value"]) for row in rows]
+
     def get_idempotency_result(self, key: str) -> Optional[dict]:
         clean = (key or "").strip()
         if not clean:
@@ -1567,7 +1665,7 @@ class Database:
                     return None
         return None
 
-    def find_orders_by_idempotency_prefix(self, prefix: str) -> list[OrderRecord]:
+    def find_orders_by_idempotency_prefix(self, prefix: str, *, strict=False) -> list[OrderRecord]:
         """Find ALL orders whose `idempotency_key` starts with `prefix` (used for multi-leg Custom ETF replay!)."""
         clean = (prefix or "").strip()
         if not clean:
@@ -1585,6 +1683,8 @@ class Database:
                     if (ord_rec.idempotency_key or "").startswith(clean):
                         out.append(ord_rec)
                 except Exception:
+                    if strict:
+                        raise ValueError("原拆單明細無法讀取，未重複送單。請核對歷史委託。")
                     continue
         return out
 
@@ -1615,7 +1715,7 @@ class Database:
                     bot.id,
                     bot.symbol,
                     bot.status,
-                    bot.model_dump_json(),
+                    bot.model_dump_json(context={"ledger": True}),
                     bot.created_at,
                     bot.updated_at,
                 ),
@@ -1692,11 +1792,36 @@ class Database:
     # ---------- Orders & Order Fills ----------
 
     def list_orders(self, limit: int = 200) -> list[OrderRecord]:
+        return self.list_recent_and_unresolved_orders(limit)
+
+    def list_recent_and_unresolved_orders(self, limit: int = 200) -> list[OrderRecord]:
+        """Only completed history is bounded. Keep every reservation and tentative price visible."""
+        placeholders = ",".join("?" for _ in RESERVED_ORDER_STATUSES)
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT data FROM orders ORDER BY created_at DESC LIMIT ?", (limit,)
+                f"""SELECT data FROM orders
+                    WHERE id IN (SELECT id FROM orders ORDER BY created_at DESC, rowid DESC LIMIT ?)
+                       OR status IN ({placeholders})
+                       OR (CASE WHEN json_valid(data) THEN json_extract(data, '$.tentative_fill_price') END) IN (1,'true')
+                    ORDER BY created_at DESC, rowid DESC""",
+                (limit, *RESERVED_ORDER_STATUSES),
             ).fetchall()
             return [OrderRecord.model_validate_json(r["data"]) for r in rows]
+
+    def order_history(self) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            closed = {r[0] for r in conn.execute("SELECT key FROM kv_store WHERE key GLOB 'review_closed:*'")}
+        result = []
+        for order in self.list_recent_and_unresolved_orders():
+            row = order.model_dump(context={"review_closed": f"review_closed:{order.id}" in closed})
+            if order.status == "needs_review":
+                lock = self.get_kv("price_conflict:" + order.id)
+                if lock:
+                    row["review_kind"] = "cancel_unverified" if lock == "cancel_evidence" else "price_conflict"
+                elif self.get_kv("unverified_cancel:" + order.id):
+                    row["review_kind"] = "cancel_unverified"
+            result.append(row)
+        return result
 
     def list_open_orders(self) -> list[OrderRecord]:
         placeholders = ",".join("?" for _ in OPEN_ORDER_STATUSES)
@@ -1717,13 +1842,38 @@ class Database:
             ).fetchall()
             return [OrderRecord.model_validate_json(r["data"]) for r in rows]
 
-    def list_orders_needing_sync(self) -> list[OrderRecord]:
+    def list_orders_needing_sync(self, session_date: Optional[str] = None) -> list[OrderRecord]:
         """P2-7: SQL-level filtering (NO LIMIT 250 truncation!) so older `needs_review` and
         tentative-price orders NEVER drop off sync, plus recent 5-day cancelled/rejected late-fill recovery.
         """
+        market = account_market(self._active_mode)
+        tz = TW_TZ if market == "TW" else ET_TZ
+        day = datetime.fromisoformat(session_date).date() if session_date else datetime.now(tz).date()
+        start = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+        end = start + timedelta(days=1)
         cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
         placeholders = ",".join("?" for _ in RESERVED_ORDER_STATUSES)
         with self._tx() as conn:
+            # Rotate only confirmed fills. All reserved and tentative rows remain mandatory.
+            mode, cursor_day, after = self._filled_sync_cursor
+            if (mode, cursor_day) != (self._active_mode, day.isoformat()):
+                after = 0
+            page = conn.execute(
+                """
+                SELECT rowid, data FROM orders WHERE rowid > ? AND
+                    (status = 'filled' AND broker_order_id != '' AND broker_order_id NOT LIKE 'MANUAL-%'
+                       AND COALESCE(json_extract(data, '$.manually_filled'), 0) = 0
+                       AND COALESCE(json_extract(data, '$.manual_fill_reversed'), 0) = 0
+                       AND COALESCE(NULLIF(json_extract(data, '$.effective_et_date'), ''),
+                                    NULLIF(json_extract(data, '$.submitted_et_date'), ''),
+                                    CASE WHEN julianday(created_at) >= julianday(?)
+                                          AND julianday(created_at) < julianday(?) THEN ? END) = ?)
+                   AND COALESCE(json_extract(data, '$.tentative_fill_price'), 0) = 0
+                ORDER BY rowid LIMIT 101
+                """,
+                (after, start.isoformat(), end.isoformat(), day.isoformat(), day.isoformat()),
+            ).fetchall()
+            self._filled_sync_cursor = (self._active_mode, day.isoformat(), page[99]["rowid"] if len(page) > 100 else 0)
             rows = conn.execute(
                 f"""
                 SELECT data FROM orders
@@ -1738,6 +1888,7 @@ class Database:
                 """,
                 (*RESERVED_ORDER_STATUSES, cutoff_iso),
             ).fetchall()
+            rows.extend(page[:100])
             return [OrderRecord.model_validate_json(r["data"]) for r in rows]
 
     def list_needs_review_orders(self, bot_id: Optional[str] = None) -> list[OrderRecord]:
@@ -1761,6 +1912,25 @@ class Database:
                 "SELECT data FROM orders WHERE id = ? LIMIT 1", (order_id,)
             ).fetchone()
             return OrderRecord.model_validate_json(row["data"]) if row else None
+
+    def review_target(self, order_id: str) -> OrderRecord:
+        order = self.get_order_by_id(order_id)
+        if order:
+            return order
+        with self._tx() as conn:
+            rows = conn.execute("SELECT data FROM orders WHERE broker_order_id=? LIMIT 2", (order_id,)).fetchall()
+        if not rows or not order_id:
+            raise ValueError("找不到該筆委託單")
+        if len(rows) != 1:
+            raise ValueError("券商單號對應多筆跨日委託，請改以本機委託編號操作")
+        return OrderRecord.model_validate_json(rows[0]["data"])
+
+    def list_orders_by_broker_id(self, broker_order_id: str) -> list[OrderRecord]:
+        if not broker_order_id:
+            return []
+        with self._tx() as conn:
+            rows = conn.execute("SELECT data FROM orders WHERE broker_order_id = ?", (broker_order_id,))
+            return [OrderRecord.model_validate_json(row["data"]) for row in rows]
 
     def get_order_by_broker_id(self, broker_order_id: str) -> Optional[OrderRecord]:
         if not broker_order_id:
@@ -1804,6 +1974,8 @@ class Database:
             return [OrderRecord.model_validate_json(r["data"]) for r in rows]
 
     def save_order(self, order: OrderRecord) -> OrderRecord:
+        if any(not math.isfinite(v) or v < 0 for v in (order.fee_usd, order.booked_fee_usd)):
+            raise InconsistentFill("委託手續費異常，未更動帳款。")
         with self._tx() as conn:
             conn.execute(
                 """
@@ -1824,7 +1996,7 @@ class Database:
                     order.symbol,
                     order.status,
                     order.notional_usd,
-                    order.model_dump_json(),
+                    order.model_dump_json(context={"ledger": True}),
                     order.created_at,
                 ),
             )
@@ -1839,6 +2011,132 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def list_order_fills(self, order_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            return [dict(row) for row in conn.execute(
+                """SELECT id, order_id, broker_order_id, symbol, action, delta_qty, cum_filled_qty,
+                          fill_price, notional_usd, fee_usd, created_at, deal_seq, owned_qty, excess_qty, excess_cash_delta
+                   FROM order_fills WHERE order_id=? ORDER BY cum_filled_qty""", (order_id,),
+            )]
+
+    def owner_fills_chronological(self, order: OrderRecord, *, basket=False) -> list[dict[str, Any]]:
+        leg = "COALESCE(json_extract(o.data, '$.leg_type'), '')"
+        if basket and (not order.bot_id or order.leg_type in ("spot", "custom_etf")):
+            raise ValueError("整籃成交查詢需指定機器人")
+        params = [] if basket else [order.symbol.upper()]
+        if not order.bot_id or order.leg_type == "spot":
+            scope = f"(COALESCE(o.bot_id, '')='' OR {leg}='spot')"
+        elif order.leg_type == "custom_etf":
+            scope = f"o.bot_id=? AND {leg}='custom_etf'"
+            params.append(order.bot_id)
+        else:
+            scope = f"o.bot_id=? AND {leg} NOT IN ('spot','custom_etf')"
+            params.append(order.bot_id)
+            if order.cycle_count is not None:
+                scope += " AND COALESCE(json_extract(o.data, '$.cycle_count'), ?) = ?"
+                params.extend((order.cycle_count, order.cycle_count))
+        if not basket:
+            scope = "upper(f.symbol)=? AND " + scope
+        with self._tx() as conn:
+            rows = [dict(r) for r in conn.execute(
+                f"""SELECT f.rowid, f.id, f.order_id, f.symbol, upper(f.action) AS action, f.created_at, f.deal_seq,
+                           f.delta_qty, f.cum_filled_qty, f.fill_price, f.owned_qty, f.excess_qty, f.excess_cash_delta,
+                           COALESCE(f.owned_qty, f.delta_qty) AS qty, f.notional_usd, f.fee_usd
+                    FROM order_fills f JOIN orders o ON o.id=f.order_id
+                    WHERE {scope}""", params,
+            )]
+        return sorted(rows, key=lambda r: fill_sort_key(r, r["rowid"]))
+
+    @staticmethod
+    def cycle_execution_key(row):
+        instant = datetime.fromisoformat(row["created_at"]).astimezone(timezone.utc)
+        return execution_key(instant, row["deal_seq"], row["order_id"], row["rowid"]) + (row["order_id"], row["id"])
+
+    def cycle_execution_keys(self, order, offset=0):
+        """Use the same insertion order as inventory replay for unsequenced fills."""
+        action = "SELL" if offset < 0 else "BUY" if offset > 0 else order.action
+        with self._tx() as conn:
+            stamps = conn.execute("""
+                SELECT f.rowid, f.id, f.created_at, f.deal_seq, f.order_id
+                FROM order_fills f JOIN orders o ON o.id=f.order_id
+                WHERE o.bot_id=? AND json_extract(o.data, '$.cycle_count')=?
+                  AND COALESCE(json_extract(o.data, '$.leg_type'), '') NOT IN ('spot','custom_etf')
+                  AND f.action=? AND (? != 0 OR o.id=?)""",
+                (order.bot_id, order.cycle_count + offset, action, offset, order.id)).fetchall()
+        return [self.cycle_execution_key(row) for row in stamps]
+
+    def next_cycle_first_ts(self, order: OrderRecord) -> tuple | None:
+        return min(self.cycle_execution_keys(order, 1), default=None)
+
+    def prev_cycle_last_sell_key(self, order: OrderRecord) -> tuple | None:
+        return max(self.cycle_execution_keys(order, -1), default=None)
+
+    def pending_cycle_cancels(self):
+        with self._tx() as conn:
+            return {r["key"].split(":", 1)[1]: set(json.loads(r["value"])) for r in conn.execute(
+                "SELECT key, value FROM kv_store WHERE key GLOB 'cycle_cancel_pending:*'")}
+
+    def deferred_sale_ids(self):
+        with self._tx() as conn:
+            return [r[0].split(":", 1)[1] for r in conn.execute(
+                "SELECT key FROM kv_store WHERE key GLOB 'deferred_t1_plan:*' ORDER BY rowid")]
+
+    def record_transfer_checkpoint(self, key: str, shares: int, basis: float, gross: float) -> None:
+        principal, cost = ledger_raw(gross), ledger_raw(basis)
+        if 0 < principal - cost <= shares * 50:
+            principal = cost
+        if min(principal, cost - principal) < 0 or bool(shares) != bool(principal):
+            raise ValueError("持股本金與含費成本不符，已中止轉移。請核對原始成交價及手續費。")
+        with self._tx() as conn:
+            after = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM order_fills").fetchone()[0]
+        if key.startswith("manual_transfer_ckpt:"):
+            from .engine import spot_replay
+            symbol = key.split(":", 1)[1]
+            spot_replay.checkpoint(self, symbol)
+        self.set_kv(key, json.dumps({
+            "after_rowid": after, "shares": shares, "basis_raw": cost,
+            "gross_raw": principal, "fee_raw": cost - principal, "basis": basis,
+        }))
+
+    def attribute_sale(self, order: OrderRecord, qty: int, owned: int, gross: float, fee: float) -> tuple[float, float]:
+        """Freeze the pre-sale split on the just-inserted execution in the settlement transaction."""
+        excess = qty - owned
+        extra_gross, extra_fee = excess_amounts(gross, fee, excess, qty)
+        if order.filled_quantity:
+            with self._tx() as conn:
+                updated = conn.execute(
+                    """UPDATE order_fills SET owned_qty=?, excess_qty=?, excess_cash_delta=?
+                       WHERE order_id=? AND cum_filled_qty=? AND delta_qty=? AND action='SELL'
+                         AND notional_usd=? AND fee_usd=? AND owned_qty IS NULL""",
+                    (owned, excess, ledger_raw(extra_gross - extra_fee), order.id, order.filled_quantity,
+                     qty, cents(gross), cents(fee)),
+                )
+                if updated.rowcount != 1:
+                    raise InconsistentFill("無法核對賣出成交股數與金額，未更動帳款。")
+        return cents(extra_gross), cents(extra_fee)
+
+    def booked_fills_match(self, order: OrderRecord) -> bool:
+        if any(not math.isfinite(v) or v < 0 for v in (order.fee_usd, order.booked_fee_usd)):
+            return False
+        rows = self.list_order_fills(order.id)
+        if not rows:
+            return not order.filled_quantity or order.legacy_without_fills
+        qty = gross = fees = 0
+        for row in rows:
+            qty += row["delta_qty"]
+            if (not valid_attribution(row) or row["delta_qty"] <= 0 or qty != row["cum_filled_qty"] or row["symbol"] != order.symbol
+                    or row["action"].upper() != order.action or min(row["notional_usd"], row["fee_usd"]) < 0):
+                return False
+            gross += allocate(row["notional_usd"])
+            fees += allocate(row["fee_usd"])
+        return (qty == order.filled_quantity and gross == allocate(order.notional_usd)
+                and fees == allocate(order.booked_fee_usd))
+
+    def require_new_order_fill(self, *args, **kwargs) -> None:
+        """Synchronous settlement must create exactly one new execution in its transaction."""
+        if not self.record_order_fill(*args, **kwargs):
+            raise sqlite3.IntegrityError("已有相同股數的成交明細，未重複入帳，請核對本機帳務。")
+
     def record_order_fill(
         self,
         order_id: str,
@@ -1851,33 +2149,55 @@ class Database:
         notional_usd: float,
         fee_usd: float,
         created_at: Optional[str] = None,
+        deal_seq: Optional[str] = None,
+        *,
+        time_verified: bool = True,
     ) -> bool:
         """Insert a deduplicated fill chunk. Returns False if (order_id, cum_filled_qty) was already settled."""
+        if not math.isfinite(fee_usd) or fee_usd < 0:
+            raise InconsistentFill("成交手續費異常，未更動帳款。")
         ts = created_at or utc_now_iso()
-        with self._tx() as conn:
+        fill_id = f"fill-{uuid.uuid4().hex[:10]}"
+        with self.atomic() as conn:
             cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO order_fills(
+                INSERT INTO order_fills(
                     id, order_id, broker_order_id, symbol, action,
-                    delta_qty, cum_filled_qty, fill_price, notional_usd, fee_usd, created_at
+                    delta_qty, cum_filled_qty, fill_price, notional_usd, fee_usd, created_at, deal_seq
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(order_id, cum_filled_qty) DO NOTHING
                 """,
                 (
-                    f"fill-{uuid.uuid4().hex[:10]}",
+                    fill_id,
                     order_id,
                     broker_order_id,
                     symbol,
                     action,
                     int(delta_qty),
                     int(cum_filled_qty),
-                    round(float(fill_price), 4),
-                    round(float(notional_usd), 2),
-                    round(float(fee_usd), 2),
+                    ledger_number(fill_price, places=4),
+                    cents(notional_usd),
+                    cents(fee_usd),
                     ts,
+                    raw_sequence(deal_seq),
                 ),
             )
-            return cur.rowcount == 1
+            if cur.rowcount == 1:
+                if not time_verified or not created_at:
+                    self.set_kv("unverified_fill_time:" + order_id, "1")
+                if possible_legacy_sequence(deal_seq):
+                    self.set_kv("raw_deal_seq:" + fill_id, str(deal_seq))
+                if account_market(self._active_mode) == "US":
+                    rates = self.get_settings().us_fee_settings()
+                    conn.execute("INSERT INTO kv_store(key,value,updated_at) VALUES(?,?,?)",
+                                 ("us_fee_settings:" + fill_id, json.dumps(rates, sort_keys=True), ts))
+                return True
+            if conn.execute(
+                "SELECT 1 FROM order_fills WHERE order_id=? AND cum_filled_qty=?", (order_id, cum_filled_qty)
+            ).fetchone():
+                return False
+            raise sqlite3.IntegrityError("本機成交明細寫入失敗，請核對帳款。")
 
     def list_fills_since(self, since_iso: str, action: Optional[str] = None) -> list[dict[str, Any]]:
         """Wave 2 (A3): fill chunks booked at/after `since_iso`, joined with their order's owner
@@ -1916,11 +2236,63 @@ class Database:
         monthly traded volume is restored AND re-entry or subsequent broker fills never hit unique-key conflicts!
         """
         with self._tx() as conn:
+            for prefix in ("us_fee_settings:", "fill_us_fee_settings:"):
+                conn.execute("""
+                    DELETE FROM kv_store WHERE key IN (
+                        SELECT ? || id FROM order_fills WHERE order_id=? AND cum_filled_qty>?
+                    )""", (prefix, order_id, int(prev_cum_qty)))
+            if not prev_cum_qty:
+                conn.execute("DELETE FROM kv_store WHERE key=?", ("order_us_fee_settings:" + order_id,))
             cur = conn.execute(
                 "DELETE FROM order_fills WHERE order_id = ? AND cum_filled_qty > ?",
                 (order_id, int(prev_cum_qty)),
             )
             return cur.rowcount
+
+    def split_tentative_fills(self, order_id, rows, cuts):
+        """Keep the cumulative row ID and preserve sale attribution and the original fee contract."""
+        with self.atomic() as conn:
+            for row in rows:
+                end, qty = row["cum_filled_qty"], row["delta_qty"]
+                start = end - qty
+                points = sorted(c for c in cuts if start < c < end)
+                if not points:
+                    continue
+                if not valid_attribution(row) or (row["action"] == "SELL" and row["owned_qty"] is None):
+                    raise InconsistentFill("無法核對原成交股數歸屬，未拆分成交。")
+                previous, gross, fee = start, 0, 0
+                for cut in [*points, end]:
+                    next_gross = allocate(row["notional_usd"], cut - start, qty)
+                    next_fee = allocate(row["fee_usd"], cut - start, qty)
+                    part_gross, part_fee = cents(next_gross, -gross), cents(next_fee, -fee)
+                    size = cut - previous
+                    owned, excess, extra = None, 0, 0
+                    if row["owned_qty"] is not None:
+                        owned = min(size, max(0, row["owned_qty"] - (previous - start)))
+                        excess = size - owned
+                        g, f = excess_amounts(part_gross, part_fee, excess, size)
+                        extra = ledger_raw(g - f)
+                    if cut == end:
+                        conn.execute("""UPDATE order_fills SET delta_qty=?, notional_usd=?, fee_usd=?,
+                                        owned_qty=?, excess_qty=?, excess_cash_delta=? WHERE id=?""",
+                                     (size, part_gross, part_fee, owned, excess, extra, row["id"]))
+                        break
+                    fid = f"fill-{uuid.uuid4().hex[:10]}"
+                    conn.execute("""
+                        INSERT INTO order_fills(id,order_id,broker_order_id,symbol,action,delta_qty,cum_filled_qty,
+                                                fill_price,notional_usd,fee_usd,created_at,deal_seq,
+                                                owned_qty,excess_qty,excess_cash_delta)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, (fid, order_id, row["broker_order_id"], row["symbol"], row["action"], size, cut,
+                          row["fill_price"], part_gross, part_fee, row["created_at"], row["deal_seq"],
+                          owned, excess, extra))
+                    for prefix in ("us_fee_settings:", "fill_us_fee_settings:"):
+                        conn.execute("""
+                            INSERT INTO kv_store(key,value,updated_at)
+                            SELECT ?,value,updated_at FROM kv_store WHERE key=?
+                        """, (prefix + fid, prefix + row["id"]))
+                    previous, gross, fee = cut, next_gross, next_fee
+        return self.list_order_fills(order_id)
 
     def adjust_order_fills_for_price_correction(
         self,
@@ -1928,34 +2300,93 @@ class Database:
         new_avg_price: float,
         new_total_notional: float,
         new_total_fee: float,
+        *,
+        fee_only: bool = False,
+        order: Optional[OrderRecord] = None,
+        cumulative: Optional[float] = None,
+        slice_fees=None,
+        confirmed=None,
     ) -> None:
         """Adjust fill totals when late Shioaji deals finalize a tentative fill price."""
-        with self._tx() as conn:
+        if not math.isfinite(new_total_fee) or new_total_fee < 0:
+            raise InconsistentFill("委託手續費異常，未更動帳款。")
+        with self.atomic() as conn:
             rows = conn.execute(
-                "SELECT id, delta_qty FROM order_fills WHERE order_id = ? ORDER BY cum_filled_qty ASC",
+                "SELECT * FROM order_fills WHERE order_id = ? ORDER BY cum_filled_qty ASC",
                 (order_id,),
             ).fetchall()
             if not rows:
-                return
+                stored = conn.execute("SELECT data FROM orders WHERE id=?", (order_id,)).fetchone()
+                if stored and json.loads(stored["data"]).get("legacy_without_fills") is True:
+                    return
+                raise sqlite3.IntegrityError("本機成交明細遺失，未更動帳款。請核對券商紀錄。")
             total_q = sum(int(r["delta_qty"]) for r in rows)
             if total_q <= 0:
-                return
-            booked_n = 0.0
-            booked_f = 0.0
-            for idx, r in enumerate(rows):
-                if idx == len(rows) - 1:
-                    n_part = round(new_total_notional - booked_n, 2)
-                    f_part = round(new_total_fee - booked_f, 2)
-                else:
-                    ratio = int(r["delta_qty"]) / total_q
-                    n_part = round(new_total_notional * ratio, 2)
-                    f_part = round(new_total_fee * ratio, 2)
-                    booked_n += n_part
-                    booked_f += f_part
-                conn.execute(
-                    "UPDATE order_fills SET fill_price = ?, notional_usd = ?, fee_usd = ? WHERE id = ?",
-                    (round(new_avg_price, 4), n_part, f_part, r["id"]),
+                raise sqlite3.IntegrityError("本機成交股數異常，未更動帳款。")
+            prefix = self.get_kv("confirmed_fill_prefix:" + order_id) if order else None
+            fee_sum = 0
+            for r, price, gross, fee in corrected_chunks(
+                rows, ledger_number(new_avg_price), new_total_notional, new_total_fee,
+                order=order, cumulative=cumulative, fee_only=fee_only, prefix=prefix,
+                prefix_value=self.get_kv("confirmed_fill_value:" + order_id) if prefix else None, confirmed=confirmed,
+            ):
+                timing = confirmed[r["id"]] if confirmed is not None else r
+                if confirmed is not None and possible_legacy_sequence(timing["deal_seq"]):
+                    conn.execute("INSERT OR REPLACE INTO kv_store(key,value,updated_at) VALUES(?,?,?)",
+                                 ("raw_deal_seq:" + r["id"], timing["deal_seq"], utc_now_iso()))
+                if confirmed is not None:
+                    conn.execute("DELETE FROM kv_store WHERE key=?", ("untimed_fill:" + r["id"],))
+                if slice_fees is not None:
+                    fee = slice_fees[r["id"]]
+                if not math.isfinite(fee) or fee < 0:
+                    raise InconsistentFill("成交手續費異常，未更動帳款。")
+                fee_sum = cents(fee_sum, fee)
+                if not valid_attribution(r) or (
+                    r["action"] == "SELL" and r["owned_qty"] is None
+                    and (gross, fee) != (r["notional_usd"], r["fee_usd"])
+                ):
+                    raise InconsistentFill("賣出明細缺少可核實的持股分攤，請核對成交紀錄。")
+                extra_gross, extra_fee = excess_amounts(gross, fee, r["excess_qty"], r["delta_qty"])
+                updated = conn.execute(
+                    "UPDATE order_fills SET fill_price=?, notional_usd=?, fee_usd=?, excess_cash_delta=?, "
+                    "created_at=?, deal_seq=? WHERE id=?",
+                    (price, gross, fee, ledger_raw(extra_gross - extra_fee),
+                     timing["created_at"], timing["deal_seq"], r["id"]),
                 )
+                if updated.rowcount != 1:
+                    raise sqlite3.IntegrityError("本機成交明細校正失敗，請核對帳款。")
+            if fee_sum != cents(new_total_fee):
+                raise InconsistentFill("逐筆手續費與委託合計不符，未更動帳款。")
+
+    def us_fee_rows(self, months):
+        """Load connected months so even an order spanning a month boundary has just one minimum."""
+        if not months:
+            return []
+        with self._tx() as conn:
+            rows = conn.execute(f"""
+                WITH RECURSIVE months(ym) AS (
+                    VALUES {','.join('(?)' for _ in months)}
+                    UNION
+                    SELECT substr(b.created_at,1,7) FROM months m
+                    JOIN order_fills a ON substr(a.created_at,1,7)=m.ym
+                    JOIN order_fills b ON a.order_id=b.order_id
+                    WHERE substr(b.created_at,1,7)<>m.ym
+                )
+                SELECT id, order_id, action, delta_qty, notional_usd, created_at, rowid AS seq, deal_seq,
+                       COALESCE((SELECT value FROM kv_store WHERE key='fill_us_fee_settings:' || f.id),
+                                (SELECT value FROM kv_store WHERE key='us_fee_settings:' || f.id),
+                                (SELECT value FROM kv_store WHERE key='order_us_fee_settings:' || f.order_id))
+                           AS fee_version, fee_usd
+                FROM order_fills f WHERE substr(created_at,1,7) IN months
+                UNION ALL
+                SELECT NULL, id, NULL, 0, notional_usd, created_at, 0, NULL, NULL, 0
+                FROM orders WHERE status IN ('filled','partially_filled')
+                  AND substr(created_at,1,7) IN months
+                  AND NOT EXISTS (SELECT 1 FROM order_fills WHERE order_id=orders.id)
+            """, tuple(months)).fetchall()
+        if any(not math.isfinite(r["fee_usd"]) or r["fee_usd"] < 0 for r in rows):
+            raise InconsistentFill("歷史成交手續費異常，未更動帳款。")
+        return sorted(rows, key=lambda r: fill_sort_key(r, r["seq"]))
 
     def get_monthly_traded_volume_usd(
         self,
@@ -2014,16 +2445,23 @@ class Database:
         with self._tx() as conn:
             rows = conn.execute(
                 """
-                SELECT order_id, action, notional_usd, fee_usd, created_at, delta_qty
-                FROM order_fills
-                WHERE created_at >= ?
-                ORDER BY created_at DESC
+                SELECT f.id AS fallback_id, f.order_id, f.symbol, f.action, f.notional_usd, f.fee_usd,
+                       f.created_at, f.delta_qty, json_extract(o.data, '$.quantity') AS order_qty,
+                       COALESCE(NULLIF(json_extract(o.data, '$.effective_et_date'), ''),
+                                json_extract(o.data, '$.submitted_et_date')) AS session_date
+                FROM order_fills f LEFT JOIN orders o ON o.id = f.order_id
+                WHERE f.created_at >= ?
+                ORDER BY f.created_at DESC
                 """,
                 (since_iso,),
             ).fetchall()
             return [
                 {
+                    "fallback_id": r["fallback_id"],
+                    "session_date": r["session_date"],
+                    "order_qty": int(r["order_qty"] or 0),
                     "order_id": str(r["order_id"]),
+                    "symbol": r["symbol"],
                     "action": str(r["action"] or "").upper(),
                     "notional_usd": float(r["notional_usd"] or 0.0),
                     "fee_usd": float(r["fee_usd"] or 0.0),
@@ -2187,7 +2625,7 @@ class Database:
                     data = excluded.data,
                     updated_at = excluded.updated_at
                 """,
-                (pos.symbol, pos.model_dump_json(), pos.updated_at),
+                (pos.symbol, pos.model_dump_json(context={"ledger": True}), pos.updated_at),
             )
         return pos
 
@@ -2222,6 +2660,123 @@ class Database:
             return round(float(row["total"] or 0.0), 2)
 
     # ---------- Off-Hours Open Compensation Queue ----------
+
+    def verify_live_account(self, broker_type, digest, *, allow_pin=True, check_conflicts=False):
+        """Only a validated live session can establish the pin. Never adopt legacy exposure."""
+        if not digest or broker_type not in LIVE_ACCOUNT_IDS or self.active_mode != broker_type:
+            return False
+        key = "broker_pinned_acct:" + broker_type
+        with self.atomic() as conn:
+            pinned = self.get_kv(key)
+            if pinned is not None:
+                if pinned != digest or not check_conflicts:
+                    return pinned == digest
+            elif not allow_pin:
+                return False
+            if conn.execute("""SELECT 1 FROM kv_store
+                    WHERE (key GLOB 'order_acct:*' OR key GLOB 'comp_acct:*' OR key GLOB 'basket_acct:*')
+                    AND value <> ? LIMIT 1""",
+                    (digest,)).fetchone():
+                return False
+            if pinned is None:
+                # Terminal rows can still receive late executions. A login cannot
+                # establish ownership of historical holdings or their ledger.
+                if conn.execute("""SELECT 1 WHERE
+                        EXISTS (SELECT 1 FROM bots) OR EXISTS (SELECT 1 FROM order_fills)
+                        OR EXISTS (SELECT 1 FROM manual_positions
+                                   WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.shares') > 0 ELSE 1 END)
+                        OR EXISTS (SELECT 1 FROM orders o WHERE NOT EXISTS
+                            (SELECT 1 FROM kv_store WHERE key='order_acct:'||o.id AND value=?))
+                        OR EXISTS (SELECT 1 FROM compensation_queue c WHERE NOT EXISTS
+                            (SELECT 1 FROM kv_store WHERE key='comp_acct:'||c.id AND value=?))""",
+                        (digest, digest)).fetchone():
+                    return False
+                etfs, corrupt = self.list_custom_etfs_safe()
+                if corrupt or any(c.shares > 0 for etf in etfs for c in etf.constituents):
+                    return False
+                self.set_kv(key, digest)
+            return True
+
+    @staticmethod
+    def comp_ancestors(comp_id):
+        while comp_id:
+            yield comp_id
+            if not comp_id.endswith(("-rem", "-retry")):
+                break
+            comp_id = comp_id.rsplit("-", 1)[0]
+
+    def comp_lineage(self, item):
+        return set(self.comp_ancestors(item.id)) | ({item.intent_id} if item.intent_id else set())
+
+    def mark_comp_cancelled(self, item):
+        for cid in self.comp_lineage(item):
+            self.set_kv("comp_rem_cancelled:" + cid, "1")
+
+    def comp_cancelled(self, item):
+        return any(self.get_kv("comp_rem_cancelled:" + cid) for cid in self.comp_lineage(item))
+
+    def cancel_comp_if_marked(self, item):
+        """Finish a cancelled lineage without detaching any in-flight broker orders."""
+        with self.atomic():
+            if not self.comp_cancelled(item):
+                return False
+            item.status = "cancelled_user"
+            item.planned_exec_qty = item.next_retry_at = None
+            item.wait_code = ""
+            item.resolution_note = "使用者已取消剩餘股數，停止補單"
+            item.resolved_at = utc_now_iso()
+            self.save_compensation_order(item)
+            return True
+
+    def comp_accounts(self, item):
+        keys = {"comp_acct:" + cid for cid in self.comp_lineage(item)}
+        keys.update("order_acct:" + oid for oid in item.rolled_order_ids)
+        if item.etf_basket_id:
+            keys.add("basket_acct:" + item.etf_basket_id)
+        if item.is_gap_fill and item.etf_basket_id:
+            basket = self.list_orders_by_etf_basket(item.etf_basket_id)
+            parents = [o for o in basket if o.symbol == item.symbol and o.action == item.action]
+            if not parents and basket and item.source == "bot" and item.bot_id and item.custom_etf_id:
+                # A prior unknown constituent may have stopped dispatch before
+                # this symbol's first order. Require proof for every sibling.
+                if all(o.bot_id == item.bot_id and o.cycle_count == item.cycle_count
+                       and o.custom_etf_id == item.custom_etf_id and o.action == item.action
+                       and self.get_kv("order_acct:" + o.id) for o in basket):
+                    parents = basket
+            keys.update("order_acct:" + o.id for o in parents)
+        if (item.intent_id or "").startswith("intent-"):
+            keys.add("order_acct:" + item.intent_id[len("intent-"):])
+        with self._tx() as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT value FROM kv_store WHERE key IN (" + ",".join("?" for _ in keys) + ")", tuple(keys))}
+
+    def _inherit_comp_account(self, item, conn):
+        """Create lineage and reservation together. Conflicts are never overwritten."""
+        if item.status not in ("queued", "resting_limit", "processing"):
+            return
+        prior = self.get_kv("comp_acct:" + item.id)
+        if prior and (not item.intent_id or self.get_kv("comp_acct:" + item.intent_id)):
+            return
+        accounts = self.comp_accounts(item)
+        if not accounts and self.active_mode in LIVE_ACCOUNT_IDS:
+            # Only a new root reservation may originate from the session pin.
+            # A continuation needs independent evidence from its own lineage.
+            if (item.id.endswith(("-rem", "-retry")) or item.rolled_order_ids
+                    or (item.intent_id or "").startswith("intent-")
+                    or (item.is_gap_fill and item.etf_basket_id)
+                    or conn.execute("SELECT 1 FROM compensation_queue WHERE id IN (?,?)",
+                                    (item.id, item.intent_id)).fetchone()
+                    or conn.execute("SELECT 1 FROM orders WHERE id IN (?,?) OR comp_id IN (?,?)",
+                                    (item.id, item.intent_id, item.id, item.intent_id)).fetchone()):
+                return
+            pinned = self.get_kv("broker_pinned_acct:" + self.active_mode)
+            if pinned:
+                accounts.add(pinned)
+        if len(accounts) == 1:
+            digest, = accounts
+            self.set_kv("comp_acct:" + item.id, digest)
+            if item.intent_id:
+                self.set_kv("comp_acct:" + item.intent_id, digest)
 
     def quarantine_corrupt_compensation_rows(self) -> list[dict[str, str]]:
         """P2-5: Quarantine any corrupt JSON rows in `compensation_queue` so startup recovery and
@@ -2297,6 +2852,27 @@ class Database:
                     )
         return quarantined
 
+    def find_compensation_by_intent(self, *intents):
+        """Include cancelled and historical rows even if the receipt cache was lost."""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT data FROM compensation_queue WHERE CASE WHEN json_valid(data) "
+                "THEN json_extract(data,'$.intent_id') END IN (" + ",".join("?" for _ in intents) + ") "
+                "ORDER BY status IN ('queued','processing','resting_limit') DESC, rowid DESC LIMIT 1",
+                intents).fetchone()
+            return QueuedCompensationOrder.model_validate_json(row[0]) if row else None
+
+    def list_compensation_orders_by_basket(self, basket_id: str) -> list[QueuedCompensationOrder]:
+        """Include all finished siblings and descendants, independent of the history display limit."""
+        if not basket_id:
+            return []
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT data FROM compensation_queue WHERE json_extract(data, '$.etf_basket_id') = ? "
+                "ORDER BY created_at, id", (basket_id,),
+            )
+            return [QueuedCompensationOrder.model_validate_json(row["data"]) for row in rows]
+
     def list_compensation_orders(
         self, status: Optional[str] = None, limit: int = 100
     ) -> list[QueuedCompensationOrder]:
@@ -2342,7 +2918,7 @@ class Database:
 
     def claim_compensation_order(self, comp_id: str, expected_status: str) -> bool:
         """Atomically claim a queued/resting compensation order (keeps column AND JSON in sync)."""
-        with self._tx() as conn:
+        with self.atomic() as conn:
             row = conn.execute(
                 "SELECT data FROM compensation_queue WHERE id = ? AND status = ?",
                 (comp_id, expected_status),
@@ -2350,6 +2926,8 @@ class Database:
             if not row:
                 return False
             item = QueuedCompensationOrder.model_validate_json(row["data"])
+            if self.cancel_comp_if_marked(item):
+                return False
             item.status = "processing"
             cur = conn.execute(
                 "UPDATE compensation_queue SET status = 'processing', data = ? WHERE id = ? AND status = ?",
@@ -2362,7 +2940,10 @@ class Database:
     ) -> QueuedCompensationOrder:
         if not item.created_at:
             item.created_at = utc_now_iso()
-        with self._tx() as conn:
+        with self.atomic() as conn:
+            self._inherit_comp_account(item, conn)
+            if item.status == "cancelled_user" and (item.source == "custom_etf" or item.custom_etf_id):
+                self.mark_comp_cancelled(item)
             conn.execute(
                 """
                 INSERT INTO compensation_queue(id, symbol, status, data, created_at)
@@ -2381,12 +2962,19 @@ class Database:
         """Conditionally update a compensation order ONLY when persisted `status == expected_status`,
         so unclaimed pre-check branches can NEVER overwrite a finalized/failed/cancelled row.
         """
-        with self._tx() as conn:
+        with self.atomic() as conn:
             cur = conn.execute(
                 "UPDATE compensation_queue SET status = ?, data = ? WHERE id = ? AND status = ?",
                 (item.status, item.model_dump_json(), item.id, expected_status),
             )
+            if cur.rowcount == 1 and item.status == "cancelled_user" and (item.source == "custom_etf" or item.custom_etf_id):
+                self.mark_comp_cancelled(item)
             return cur.rowcount == 1
+
+    def cancellable_etf_remainders(self, etf_id: str):
+        return [item for item in self.list_compensation_orders(status="failed")
+                if item.bot_id == etf_id and item.source == "custom_etf" and item.leg_type == "custom_etf"
+                and item.wait_code == "unknown_reconcile" and not self.comp_cancelled(item)]
 
     def cancel_compensation_orders_for_bot(
         self,
@@ -2399,6 +2987,11 @@ class Database:
         active = self.list_compensation_orders(status="queued") + self.list_compensation_orders(
             status="resting_limit"
         )
+        active.extend(c for c in self.list_compensation_orders(status="processing")
+                      if c.source == "custom_etf" or c.custom_etf_id)
+        if leg_type in (None, "custom_etf"):
+            # Only retire unsent work. A live child must remain reserved until reconciliation.
+            active.extend(self.cancellable_etf_remainders(bot_id))
         now = utc_now_iso()
         cnt = 0
         for item in active:
@@ -2410,6 +3003,12 @@ class Database:
                 continue
             if leg_index is not None and item.leg_index != leg_index:
                 continue
+            if item.status == "failed":
+                self.mark_comp_cancelled(item)
+                continue
+            if item.status == "processing" and self.find_orders_by_comp_id(item.id):
+                self.mark_comp_cancelled(item)
+                continue  # A dispatched child remains reserved until its own order is reconciled.
             item.status = "cancelled_user"
             item.resolution_note = note
             item.resolved_at = now
@@ -2513,7 +3112,7 @@ class Database:
         if not etf.created_at:
             etf.created_at = now
         etf.updated_at = now
-        payload = etf.model_dump_json()
+        payload = etf.model_dump_json(context={"ledger": True})
         # P0-1: Round-trip validate serialized JSON BEFORE writing to SQLite so an unloadable row can NEVER be saved!
         CustomETF.model_validate_json(payload)
         with self._tx() as conn:
@@ -2561,16 +3160,16 @@ class Database:
         with self._tx() as conn:
             rows = conn.execute(
                 """
-                SELECT f.action, f.delta_qty, f.created_at
+                SELECT f.action, f.delta_qty, f.created_at, f.deal_seq, f.order_id, f.rowid
                 FROM order_fills f
                 JOIN orders o ON o.id = f.order_id
                 WHERE o.bot_id = ?
                   AND UPPER(f.symbol) = ?
                   AND json_extract(o.data, '$.leg_type') = 'custom_etf'
-                ORDER BY f.created_at ASC, f.rowid ASC
                 """,
                 (etf_id, sym),
             ).fetchall()
+        rows.sort(key=lambda r: fill_sort_key(r, r["rowid"]))
         running_qty = 0
         open_since_iso = ""
         for r in rows:

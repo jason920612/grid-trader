@@ -129,6 +129,7 @@ TEST_SUITE("self_healing_reconcile") {
         tr.broker_order_id = "2d69c01e";
         tr.symbol = "SPCX";
         tr.action = Action::Buy;
+        tr.has_action = true;
         tr.status = broker::TradeStatus::Filled;
         tr.order_qty = sh(10);
         tr.filled_qty = sh(10);
@@ -257,7 +258,7 @@ TEST_SUITE("self_healing_reconcile") {
 
         const auto mcan_after = e.ledger->get_compensation_order(c_mcan.id);
         REQUIRE(mcan_after.has_value());
-        CHECK(mcan_after->status == CompStatus::Failed);
+        CHECK(mcan_after->status == CompStatus::CancelledUser);
         CHECK(mcan_after->wait_code == "reconciled");
         CHECK(mcan_after->resolution_note.find("未送達券商") != std::string::npos);
     }
@@ -283,6 +284,8 @@ TEST_SUITE("self_healing_reconcile") {
         unk.broker_order_id = o_t3.broker_order_id;
         unk.symbol = "NVDA";
         unk.action = Action::Sell;
+        unk.has_action = true;
+        unk.order_datetime_ms = e.clock.now_utc_ms();
         unk.status = broker::TradeStatus::Unknown;
         unk.order_qty = sh(20);
         e.mock->statuses[o_t3.broker_order_id] = unk;
@@ -291,7 +294,7 @@ TEST_SUITE("self_healing_reconcile") {
         CHECK(e.ledger->get_bot(bot.id)->tp_tiers[2].status == core::TierStatus::Unknown);
 
         // Broker confirms order is still Submitted -> auto-recovers NeedsReview -> Submitted AND Tier-3 -> Exiting!
-        e.mock->set_status(o_t3.broker_order_id, broker::TradeStatus::Submitted, 20, 0, std::nullopt, "NVDA");
+        e.mock->set_status(o_t3.broker_order_id, broker::TradeStatus::Submitted, 20, 0, std::nullopt, "NVDA", Action::Sell);
         (void)engine::sync_broker_orders(*e.ctx);
         CHECK(e.ledger->get_order_by_id(o_t3.id)->status == OrderStatus::Submitted);
         CHECK(e.ledger->get_bot(bot.id)->tp_tiers[2].status == core::TierStatus::Exiting);
@@ -330,6 +333,7 @@ TEST_SUITE("self_healing_reconcile") {
         tr_s.broker_order_id = "BRK-SPOT-NR";
         tr_s.symbol = "MSFT";
         tr_s.action = Action::Buy;
+        tr_s.has_action = true;
         tr_s.status = broker::TradeStatus::Submitted;
         tr_s.order_qty = sh(4);
         tr_s.limit_price = px("400.00");
@@ -411,6 +415,7 @@ TEST_SUITE("self_healing_reconcile") {
         tr1.broker_order_id = "BRK-NVDA-1";
         tr1.symbol = "NVDA";
         tr1.action = Action::Buy;
+        tr1.has_action = true;
         tr1.status = broker::TradeStatus::Submitted;
         tr1.order_qty = sh(10);
         tr1.limit_price = leg1_orders[0].limit_price;
@@ -438,7 +443,12 @@ TEST_SUITE("self_healing_reconcile") {
         e.mock->results.push_back(m4a::result(broker::OrderOutcome::Submitted, "BRK-AVGO-2", "ok"));
         (void)engine::etf::process_custom_etf_compensations(*e.ctx, *e.gw, false);
         CHECK(e.mock->place_calls == 3);
-        CHECK(e.ledger->get_compensation_order(leg2.id)->status == CompStatus::Executed);
+        // A bare dispatch response cannot confirm a working order, even on the last leg.
+    CHECK(e.ledger->get_compensation_order(leg2.id)->wait_code == "unknown_reconcile");
+    e.mock->set_status("BRK-AVGO-2", broker::TradeStatus::Submitted, 5, 0, std::nullopt, "AVGO", Action::Buy);
+    (void)engine::sync_broker_orders(*e.ctx);
+    CHECK(e.ledger->get_compensation_order(leg2.id)->status == CompStatus::Executed);
+    CHECK(e.mock->place_calls == 3);
     }
 
     TEST_CASE("SH-5: kRpcPlaceTimeoutMs > sidecar budget, spot execute_queued_spot unknown healing, and soft broker degraded probe") {
@@ -466,6 +476,7 @@ TEST_SUITE("self_healing_reconcile") {
             tr.broker_order_id = "BRK-TSLA-1";
             tr.symbol = "TSLA";
             tr.action = Action::Buy;
+            tr.has_action = true;
             tr.status = broker::TradeStatus::Submitted;
             tr.order_qty = sh(5);
             tr.limit_price = ords[0].limit_price;
@@ -625,6 +636,8 @@ TEST_SUITE("self_healing_reconcile") {
             fill_a.broker_order_id = parent.broker_order_id;
             fill_a.symbol = "NVDA";
             fill_a.action = Action::Buy;
+            fill_a.has_action = true;
+            fill_a.order_datetime_ms = e.clock.now_utc_ms();
             fill_a.status = broker::TradeStatus::Filled;
             fill_a.order_qty = sh(10);
             fill_a.filled_qty = sh(10);
@@ -641,6 +654,8 @@ TEST_SUITE("self_healing_reconcile") {
             live_b.broker_order_id = child.broker_order_id;
             live_b.symbol = "NVDA";
             live_b.action = Action::Buy;
+            live_b.has_action = true;
+            live_b.order_datetime_ms = e.clock.now_utc_ms();
             live_b.status = broker::TradeStatus::Submitted;
             live_b.order_qty = sh(10);
             (void)engine::process_single_order_update(*e.ctx, live_b);
@@ -663,7 +678,7 @@ TEST_SUITE("self_healing_reconcile") {
             o.user_cancel_requested = false;
             e.ledger->save_order(o);
 
-            e.mock->set_status(o.broker_order_id, broker::TradeStatus::Submitted, 10, 0, std::nullopt, "NVDA");
+            e.mock->set_status(o.broker_order_id, broker::TradeStatus::Submitted, 10, 0, std::nullopt, "NVDA", Action::Sell);
             (void)engine::sync_broker_orders(*e.ctx);
             const auto o_after = e.ledger->get_order_by_id(o.id);
             REQUIRE(o_after.has_value());
@@ -759,7 +774,7 @@ TEST_SUITE("self_healing_reconcile") {
             o.user_cancel_requested = false;
             e.ledger->save_order(o);
 
-            e.mock->set_status(o.broker_order_id, broker::TradeStatus::PartiallyFilled, 10, 4, px("116"), "NVDA");
+            e.mock->set_status(o.broker_order_id, broker::TradeStatus::PartiallyFilled, 10, 4, px("116"), "NVDA", Action::Sell);
             (void)engine::sync_broker_orders(*e.ctx);
             const auto o_after = e.ledger->get_order_by_id(o.id);
             REQUIRE(o_after.has_value());

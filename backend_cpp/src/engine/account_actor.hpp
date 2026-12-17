@@ -66,6 +66,7 @@ public:
     // M5 lock-free reads for the event dispatcher (any thread): the in-memory kill latch and the last published
     // watcher index (nullptr before start()).
     [[nodiscard]] bool kill_latched() const noexcept { return ctx_->kill().latched(); }
+    [[nodiscard]] std::uint64_t kill_epoch() const noexcept { return ctx_->kill().epoch(); }
     [[nodiscard]] std::shared_ptr<const WatcherSet> watchers() const noexcept { return ctx_->watchers().load(); }
 
     template <class F>

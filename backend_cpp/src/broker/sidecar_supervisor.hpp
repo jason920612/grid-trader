@@ -15,6 +15,7 @@
 //                   spawning THREAD on Linux).
 #pragma once
 
+#include "broker/shioaji_transport.hpp"
 #include "broker/sidecar_process.hpp"
 #include "broker/sidecar_rpc.hpp"
 #include "core/clock.hpp"
@@ -51,33 +52,37 @@ struct SupervisorOptions {
 int restart_delay_ms(const SupervisorOptions& options, int attempt, std::size_t restarts_in_window,
                      bool maintenance_window) noexcept;
 
-class SidecarSupervisor {
+class SidecarSupervisor final : public IShioajiTransport {
 public:
     SidecarSupervisor(SupervisorOptions options, const core::IClock& clock);
-    ~SidecarSupervisor();
+    ~SidecarSupervisor() override;
     SidecarSupervisor(const SidecarSupervisor&) = delete;
     SidecarSupervisor& operator=(const SidecarSupervisor&) = delete;
 
     // Spawns, connects and validates; returns the hello result (or why it refused).  Starts the watchdog.
-    tl::expected<FeedJson, std::string> start();
-    void stop();
-    RpcResult call(const std::string& method, FeedJson params, int timeout_ms = 0);
+    tl::expected<FeedJson, std::string> start() override;
+    void stop() override;
+    RpcResult call(const std::string& method, FeedJson params, int timeout_ms = 0) override;
+    RpcResult call_guarded(const std::string& method, FeedJson params, int timeout_ms,
+                           std::shared_ptr<const std::atomic<bool>> kill_abort) override;
+    void set_kill_gate(const std::string& account_kind, bool active, std::uint64_t seq = 0) noexcept override;
     // Several brokers (TW + US of one tier) share the sidecar: handlers are keyed and fanned out.
-    void add_event_handler(const std::string& key, SidecarRpc::EventHandler handler);
-    void add_restart_handler(const std::string& key, std::function<void(int generation)> handler);
-    void remove_handlers(const std::string& key);
+    void add_event_handler(const std::string& key, SidecarRpc::EventHandler handler) override;
+    void add_restart_handler(const std::string& key, std::function<void(int generation)> handler) override;
+    void remove_handlers(const std::string& key) override;
     // Test / fault hooks: kill the process tree now (the watchdog must notice and restart).
     void kill_process_for_test();
 
-    [[nodiscard]] bool ready() const;
-    [[nodiscard]] int generation() const;
+    [[nodiscard]] bool ready() const override;
+    [[nodiscard]] int generation() const override;
     [[nodiscard]] int restarts() const;
     [[nodiscard]] int restart_attempt() const;   // current back-off step (0 after a stable period)
     [[nodiscard]] bool restarts_capped() const;  // the per-hour restart cap is in force
     [[nodiscard]] std::int64_t pid() const;
     [[nodiscard]] FeedJson hello() const;
-    [[nodiscard]] SidecarTier tier() const noexcept { return opt_.process.tier; }
-    [[nodiscard]] std::string last_error() const;
+    [[nodiscard]] SidecarTier tier() const noexcept override { return opt_.process.tier; }
+    [[nodiscard]] ShioajiTransportKind kind() const noexcept override { return ShioajiTransportKind::Python; }
+    [[nodiscard]] std::string last_error() const override;
 
     static std::optional<std::string> validate_hello(SidecarTier tier, const FeedJson& hello, std::int64_t ready_pid);
 
@@ -112,6 +117,13 @@ private:
     int attempt_{0};
     bool capped_{false};
     std::int64_t pid_{0};
+    struct KillGateState {
+        std::uint64_t last_src_seq{0};
+        std::uint64_t wire_seq{0};
+        bool active{false};
+    };
+    std::uint64_t kill_seq_{0};
+    std::map<std::string, KillGateState> kill_gates_;  // R7-03: separate source seq vs supervisor wire seq
 };
 
 }  // namespace gt::broker

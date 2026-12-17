@@ -43,6 +43,10 @@ public:
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
     [[nodiscard]] bool available() const noexcept { return db_.has_value(); }
     [[nodiscard]] bool read_only() const noexcept { return mode_ == OpenMode::ReadOnly; }
+    // R9-15: non-blocking mutex probe so bounded summary readers never stall behind a held ConfigDb transaction.
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> try_lock_guard() noexcept {
+        return std::unique_lock<std::recursive_mutex>(mutex_, std::try_to_lock);
+    }
     SqliteDb& db();
     void checkpoint();
 

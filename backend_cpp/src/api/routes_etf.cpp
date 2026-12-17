@@ -317,7 +317,10 @@ HttpResponse trade(AppContext& ctx, const HttpRequest& req, const RouteParams& p
                       "核對，切勿重複送單";
             }
             if (msg.find("不明") == std::string::npos) msg = "自組 ETF 委託狀態不明：" + msg;
-            throw HttpError(400, msg, {Header{"X-Order-Outcome", "unknown"}});
+            res["detail"] = msg;
+            auto response = HttpResponse::json(400, res);
+            response.headers.push_back(Header{"X-Order-Outcome", "unknown"});
+            return response;
         }
         return ok_json(res);
     });

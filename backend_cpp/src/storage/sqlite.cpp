@@ -1,6 +1,7 @@
 // GridTrader route C - SQLite RAII wrappers (see sqlite.hpp).
 #include "storage/sqlite.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -45,7 +46,7 @@ SqliteDb SqliteDb::open(const std::filesystem::path& path, const OpenOptions& op
         sqlite3_close(db);
         throw SqliteError(rc, msg);
     }
-    SqliteDb out(db, p);
+    SqliteDb out(db, p, options.busy_timeout_ms);
     sqlite3_extended_result_codes(db, 1);
     sqlite3_busy_timeout(db, options.busy_timeout_ms);
     if (options.wal && p != ":memory:") {
@@ -75,6 +76,7 @@ SqliteDb SqliteDb::open_memory() {
 SqliteDb::SqliteDb(SqliteDb&& other) noexcept
     : db_(other.db_),
       path_(std::move(other.path_)),
+      busy_timeout_ms_(other.busy_timeout_ms_),
       tx_depth_(other.tx_depth_),
       tx_rollback_only_(other.tx_rollback_only_),
       tx_mode_(other.tx_mode_) {
@@ -88,6 +90,7 @@ SqliteDb& SqliteDb::operator=(SqliteDb&& other) noexcept {
         if (db_ != nullptr) sqlite3_close_v2(db_);
         db_ = other.db_;
         path_ = std::move(other.path_);
+        busy_timeout_ms_ = other.busy_timeout_ms_;
         tx_depth_ = other.tx_depth_;
         tx_rollback_only_ = other.tx_rollback_only_;
         tx_mode_ = other.tx_mode_;
@@ -106,7 +109,32 @@ void SqliteDb::fail(int rc, std::string_view what) const {
     throw SqliteError(rc, std::string(what) + ": " + errmsg(db_, rc));
 }
 
+thread_local ScopedReadDeadline* ScopedReadDeadline::active_ = nullptr;
+
+ScopedReadDeadline::ScopedReadDeadline(SqliteDb& db, std::int64_t deadline, std::function<std::int64_t()> now)
+    : previous_(active_), db_(db), saved_ms_(db.busy_timeout_ms()), deadline_(deadline), now_(std::move(now)) {
+    active_ = this;
+}
+
+ScopedReadDeadline::~ScopedReadDeadline() {
+    active_ = previous_;
+    db_.set_busy_timeout_ms(saved_ms_);
+}
+
+void ScopedReadDeadline::refresh(sqlite3* db) {
+    for (auto* scope = active_; scope != nullptr; scope = scope->previous_) {
+        if (scope->db_.handle() != db) continue;
+        const auto remaining = scope->deadline_ - scope->now_();
+        if (remaining <= 0) throw SqliteError(SQLITE_BUSY, "read deadline expired");
+        const auto ms = std::min(scope->saved_ms_, static_cast<int>(std::clamp<std::int64_t>(remaining, 1, 50)));
+        if (scope->db_.busy_timeout_ms() != ms) scope->db_.set_busy_timeout_ms(ms);
+        return;
+    }
+}
+
 void SqliteDb::exec(std::string_view sql) {
+    // Rollback must always be possible, even after a timed-out read transaction.
+    if (sql != "ROLLBACK") ScopedReadDeadline::refresh(db_);
     const std::string s(sql);
     char* err = nullptr;
     const int rc = sqlite3_exec(db_, s.c_str(), nullptr, nullptr, &err);
@@ -118,6 +146,7 @@ void SqliteDb::exec(std::string_view sql) {
 }
 
 SqliteStmt SqliteDb::prepare(std::string_view sql) {
+    ScopedReadDeadline::refresh(db_);
     sqlite3_stmt* st = nullptr;
     const int rc = sqlite3_prepare_v2(db_, sql.data(), static_cast<int>(sql.size()), &st, nullptr);
     if (rc != SQLITE_OK) fail(rc, "sqlite prepare");
@@ -125,6 +154,22 @@ SqliteStmt SqliteDb::prepare(std::string_view sql) {
 }
 
 std::int64_t SqliteDb::changes() const noexcept { return sqlite3_changes64(db_); }
+
+LedgerStamp SqliteDb::mutation_stamp() {
+    if (db_ == nullptr) return {};
+    const std::int64_t tc = static_cast<std::int64_t>(sqlite3_total_changes64(db_));
+    SqliteStmt dv = prepare("PRAGMA data_version");
+    const std::int64_t ver = dv.step() ? dv.col_int(0) : -1;
+    return LedgerStamp{tc, ver, ver >= 0};
+}
+
+int SqliteDb::set_busy_timeout_ms(int ms) noexcept {
+    const int prev = busy_timeout_ms_;
+    const int clamped = ms < 0 ? 0 : ms;
+    busy_timeout_ms_ = clamped;
+    if (db_ != nullptr) sqlite3_busy_timeout(db_, clamped);
+    return prev;
+}
 
 bool SqliteDb::in_transaction() const noexcept { return sqlite3_get_autocommit(db_) == 0; }
 
@@ -184,6 +229,7 @@ SqliteStmt& SqliteStmt::bind_opt_text(int index, const std::optional<std::string
 }
 
 bool SqliteStmt::step() {
+    ScopedReadDeadline::refresh(db_);
     const int rc = sqlite3_step(stmt_);
     if (rc == SQLITE_ROW) return true;
     if (rc == SQLITE_DONE) return false;
@@ -260,6 +306,30 @@ SqliteTx::SqliteTx(SqliteDb& db, TxMode mode, RetryPolicy policy) : db_(db) {
     }
 }
 
+void SqliteDb::on_after_commit(std::function<void()> fn) {
+    if (!fn) return;
+    if (tx_depth_ <= 0 && !in_transaction()) {
+        fn();
+        return;
+    }
+    after_commit_hooks_.push_back(std::move(fn));
+}
+
+bool SqliteDb::try_savepoint(const std::function<bool()>& operation) {
+    if (tx_depth_ < 1 || tx_rollback_only_ || tx_mode_ != TxMode::Immediate)
+        throw std::logic_error("savepoint requires a healthy write transaction");
+    const auto hooks = after_commit_hooks_.size();
+    exec("SAVEPOINT gt_optional_write");
+    const bool keep = operation();
+    if (!keep) {
+        exec("ROLLBACK TO gt_optional_write");
+        after_commit_hooks_.resize(hooks);
+        tx_rollback_only_ = false;
+    }
+    exec("RELEASE gt_optional_write");
+    return keep;
+}
+
 void SqliteTx::commit() {
     if (!open_) return;
     if (nested_) {  // the outermost scope commits
@@ -271,12 +341,18 @@ void SqliteTx::commit() {
         open_ = false;
         db_.tx_depth_ = 0;
         db_.tx_rollback_only_ = false;
+        db_.after_commit_hooks_.clear();
         if (db_.in_transaction()) db_.exec("ROLLBACK");
         throw SqliteError(SQLITE_ABORT, "sqlite: transaction rolled back (a nested scope ended without commit)");
     }
     db_.exec("COMMIT");  // throws on failure: the scope stays open and the destructor rolls back
     open_ = false;
     db_.tx_depth_ = 0;
+    auto hooks = std::move(db_.after_commit_hooks_);
+    db_.after_commit_hooks_.clear();
+    for (auto& fn : hooks) {
+        try { fn(); } catch (...) {}
+    }
 }
 
 SqliteTx::~SqliteTx() {
@@ -288,6 +364,7 @@ SqliteTx::~SqliteTx() {
     }
     db_.tx_depth_ = 0;
     db_.tx_rollback_only_ = false;
+    db_.after_commit_hooks_.clear();
     if (db_.in_transaction()) {
         try {
             db_.exec("ROLLBACK");

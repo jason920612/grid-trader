@@ -43,6 +43,9 @@ storage::QueuedCompensationOrder enqueue_compensation(EngineContext& ctx, const 
 storage::QueuedCompensationOrder cancel_queued_compensation(EngineContext& ctx, const std::string& comp_id);
 // status nullopt = every active row + the latest finished ones (LedgerDb::list_compensation_orders).
 std::vector<storage::QueuedCompensationOrder> list_compensation_queue(EngineContext& ctx, const std::optional<std::string>& status = {});
+std::vector<storage::QueuedCompensationOrder> queued_stock_comps(EngineContext& ctx, const std::string& symbol);
+std::optional<Px> stock_comp_open_price(EngineContext& ctx, const storage::QueuedCompensationOrder& item,
+                                        const feeds::Quote& quote, const market::MarketSessionInfo& session);
 std::vector<EngineEvent> queue_housekeeping(EngineContext& ctx, const market::MarketSessionInfo& session);
 Json queue_summary(EngineContext& ctx);
 

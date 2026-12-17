@@ -2,11 +2,32 @@
 #include "engine/reject_backoff.hpp"
 
 #include "core/civil_time.hpp"
+#include "core/text.hpp"
 #include "market/reject_classifier.hpp"
 
 #include <algorithm>
 
 namespace gt::engine {
+
+core::RejectCategory classify_order_rejection(std::string_view message, std::string_view error_code) {
+    const auto category = market::classify_rejection(message, error_code);
+    if (category != core::RejectCategory::Other) return category;
+    // A delayed report may carry the code as message text, with no structured error code.
+    const auto text = core::text::ascii_lower(std::string(error_code) + " " + std::string(message));
+    for (const auto* word : {"逾時", "超時", "網路異常", "連線異常", "連線中斷", "斷線", "timeout", "timed out",
+                             "network", "connection reset", "connection refused", "connection lost", "connection aborted",
+                            "temporarily unavailable", "無法連線", "連線失敗", "網路中斷", "system_maintenance",
+                             "systemmaintenance", "broker_unhealthy"})
+        if (text.find(word) != std::string::npos) return core::RejectCategory::SystemMaintenance;
+    for (const auto* word : {"rate_limited", "ratelimited"})
+        if (text.find(word) != std::string::npos) return core::RejectCategory::RateLimited;
+    for (const auto* word : {"market_closed", "marketclosed"})
+        if (text.find(word) != std::string::npos) return core::RejectCategory::MarketClosed;
+    for (const auto* word : {"out_of_price_band", "outofpriceband"})
+        if (text.find(word) != std::string::npos) return core::RejectCategory::OutOfPriceBand;
+    return category;
+}
+
 namespace {
 
 bool account_wide(core::RejectCategory c) noexcept {

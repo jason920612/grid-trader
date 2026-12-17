@@ -8,10 +8,15 @@
 #include "engine/classic_grid.hpp"
 #include "engine/close_out.hpp"
 #include "engine/etf/etf_bot_plan.hpp"
+#include "engine/order_cancel.hpp"
 #include "engine/order_gateway.hpp"
 #include "engine/t1_lock.hpp"
+#include "engine/tw_settlement_fills.hpp"
+#include "engine/us_fee_timeline.hpp"
+#include "market/lot.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace gt::engine {
 namespace {
@@ -68,13 +73,13 @@ BotSellReserve bot_sell_reserve(EngineContext& ctx, const std::string& bot_id, c
     const std::string today_str = tw ? tw_today(ctx) : std::string();
     std::set<std::string> tracked;
     std::set<std::int64_t> tiers_with_orders;
-    for (const auto& o : ctx.db().list_reserved_orders()) {
+    for (const auto& o : ctx.db().list_reserved_orders(/*include_unbooked=*/true)) {
         if (!o.broker_order_id.empty()) tracked.insert(o.broker_order_id);
         tracked.insert(o.id);
         const bool mine = o.bot_id.value_or("") == bot_id && o.action == core::Action::Sell;
         if (mine && o.leg_type == LegType::TpTier) tiers_with_orders.insert(o.leg_index);
         if (o.id == exclude_order_id || !mine) continue;
-        r.orders = r.orders + remaining(o);
+        r.orders = r.orders + reserved_quantity(ctx, o);
         if (track_stale && stale_exit_review_row(ctx, o)) r.stale = r.stale + remaining(o);
     }
     r.today = r.orders;
@@ -144,8 +149,12 @@ std::optional<Shares> stale_exit_cap(EngineContext& ctx, const storage::BotConfi
     const Shares others_t0 = max_shares(t0_locked(ctx, T0Owner{std::nullopt, false, std::nullopt, sym}) - bot_t0, Shares{});
     const Shares others_old = max_shares(*others - others_t0, Shares{});
     Shares fills;
-    for (const auto& f : ctx.db().list_fills_since(core::format_iso_utc(start_of_tw_day_ms(ctx)), std::string("SELL"))) {
-        if (core::text::ascii_upper(f.symbol) == sym) fills = fills + f.qty;
+    try {
+        for (const auto& f : ctx.db().list_fills_since(core::format_iso_utc(start_of_tw_day_ms(ctx)), std::string("SELL"))) {
+            if (core::text::ascii_upper(f.symbol) == sym) fills = fills + f.qty;
+        }
+    } catch (const std::exception&) {
+        return std::nullopt;  // M05: fail closed (keep stale rows reserving) on DB read error
     }
     const auto cap_with = [&](bool force) -> std::optional<Shares> {
         const auto& m = tw_yd_map(ctx, force);
@@ -165,7 +174,7 @@ std::optional<Shares> stale_exit_cap(EngineContext& ctx, const storage::BotConfi
     const std::int64_t now_m = ctx.mono_ms();
     if (cap && *cap < free_live && (!c.refetch_mono_ms || now_m - *c.refetch_mono_ms >= 60'000)) {
         c.refetch_mono_ms = now_m;  // a cap below our books may be a stale cache: re-verify once (60 s throttle, = t1_cap)
-        cap = cap_with(true);
+        if (auto refreshed = cap_with(true)) cap = refreshed;  // M05: never erase confirmed low cap on failed refresh
     }
     return cap;
 }
@@ -195,11 +204,29 @@ std::optional<Px> buy_reserve_unit_price(EngineContext& ctx, const storage::Orde
     return best;
 }
 
+Money tw_remaining_buy_reserve(EngineContext& ctx, const storage::OrderRecord& o, Px price,
+                               const storage::AppSettings& s, Money* out_gross) {
+    const auto pending = notional_2dp(price, reserved_quantity(ctx, o));
+    if (out_gross) *out_gross = pending;
+    FeeArgs fa;
+    fa.actual_lot = tw_lot_for(o.quantity);
+    // Before any execution the gateway stores the entire estimate in notional_usd.
+    const Money booked = o.filled_quantity.is_positive() ? o.notional_usd : Money{};
+    fa.gross_override = booked + pending;
+    const auto full = buy_cash_reserve_net(ctx, o.quantity, price, o.symbol, fa, s);
+    return max_money(pending, full - booked - o.booked_fee_usd);
+}
+
+Money tw_open_buy_filled_fee_overlap(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex) {
+    return ctx.profile().tw() ? buy_reservations(ctx, s, ex, true).tw_overlap.all : Money{};
+}
+
 BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex,
-                                 bool read_only) {
+                                 bool read_only, UsBuyBook* us_book) {
     BuyReservations r;
+    std::vector<PendingUsBuy> pending;
     Money running;
-    const auto open_orders = ctx.db().list_reserved_orders();
+    const auto open_orders = ctx.db().list_reserved_orders(/*include_unbooked=*/true);
     const std::int64_t now_m = ctx.mono_ms();
     auto& bal = ctx.balance();
     if (!read_only && !bal.post_snap.empty()) {  // drop stale post-snapshot entries
@@ -217,39 +244,47 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
     for (const auto& [oid, meta] : bal.post_snap) {
         if (!meta.closed_pending_drop) post_snap_ids.insert(oid);
     }
-    const std::optional<Money> monthly =
-        ctx.market() == core::Market::US ? std::optional<Money>(ctx.monthly_volume()) : std::nullopt;
-    const auto reserve_for = [&](Shares qty, Px price, const std::string& symbol, Money* out_gross) {
-        FeeArgs a;
-        a.extra_monthly_volume = running;
-        a.monthly_base = monthly;
-        return buy_cash_reserve_net(ctx, qty, price, symbol, a, s, out_gross);
-    };
     std::set<std::string> tracked;
     for (const auto& o : open_orders) {
         if (!o.broker_order_id.empty()) tracked.insert(o.broker_order_id);
         tracked.insert(o.id);
         if (!ex.order_id.empty() && (o.id == ex.order_id || o.broker_order_id == ex.order_id)) continue;
         if (o.action != core::Action::Buy) continue;
-        const Shares rem = remaining(o);
+        const Shares rem = reserved_quantity(ctx, o);
         if (!rem.is_positive()) continue;
         const std::optional<Px> unit = buy_reserve_unit_price(ctx, o);
         if (!unit) {
             ++r.unpriced_buys;  // P0-1: never reserved at 0 -> the cash gate fails closed
             continue;
         }
+        const bool post = post_snap_ids.contains(o.id);
+        const bool confirmed = !post && in(o.status, {OrderStatus::Submitted, OrderStatus::PartiallyFilled, OrderStatus::CancelPending});
+        const bool unconfirmed = post || core::is_terminal(o.status) ||
+            in(o.status, {OrderStatus::PendingSubmit, OrderStatus::Unknown, OrderStatus::NeedsReview});
+        if (!ctx.profile().tw()) {
+            PendingUsBuy buy{notional_2dp(*unit, rem), unconfirmed, confirmed};
+            if (o.filled_quantity.is_positive()) {
+                buy.booked = o.notional_usd;
+                buy.paid = o.booked_fee_usd;
+                buy.promo = booked_us_promo(ctx, o, s.monthly_fee_cap_usd);
+            }
+            pending.push_back(buy);
+            continue;
+        }
         Money gross;
-        const Money net = reserve_for(rem, *unit, o.symbol, &gross);
+        const Money net = tw_remaining_buy_reserve(ctx, o, *unit, s, &gross);
         running += gross;
         r.all += net;
-        const bool is_post_snap = post_snap_ids.count(o.id) != 0;
-        if (!is_post_snap &&
-            in(o.status, {OrderStatus::Submitted, OrderStatus::PartiallyFilled, OrderStatus::CancelPending})) {
-            r.broker_open += net;
+        Money overlap;
+        if (ctx.profile().tw() && o.filled_quantity.is_positive()) {
+            const auto statutory = tw_settlement_commission(o.quantity, o.notional_usd);
+            overlap = max_money(min_money(net, statutory - o.booked_fee_usd), Money{});
+            r.tw_overlap.all += overlap;
         }
-        if (is_post_snap ||
-            in(o.status, {OrderStatus::PendingSubmit, OrderStatus::Unknown, OrderStatus::NeedsReview})) {
+        if (confirmed) r.broker_open += net;
+        if (unconfirmed) {
             r.unconfirmed += net;
+            r.tw_overlap.unconfirmed += overlap;
         }
     }
     // V-14: fail closed if any bots row is corrupt (never silently drop a bot's buy reservations)
@@ -270,10 +305,15 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
             const Shares rem = max_shares(tr.planned_shares - tr.filled_shares, Shares{});
             if (!rem.is_positive()) continue;
             Money gross;
-            const Money net = reserve_for(rem, tr.trigger_price, b.symbol, &gross);
+            const bool local = st == core::TrancheStatus::Staged || st == core::TrancheStatus::Unknown;
+            if (!ctx.profile().tw()) {
+                pending.push_back({notional_2dp(tr.trigger_price, rem), local, false});
+                continue;
+            }
+            const Money net = buy_cash_reserve_net(ctx, rem, tr.trigger_price, b.symbol, {}, s, &gross);
             running += gross;
             r.all += net;
-            if (st == core::TrancheStatus::Staged || st == core::TrancheStatus::Unknown) r.unconfirmed += net;
+            if (local) r.unconfirmed += net;
         }
     }
     // P2-04: include legacy resting_limit comps and fail closed on unpriced active buy comps.
@@ -299,7 +339,11 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
             running += max_money(est_gross, Money{});
         } else if (c.original_trigger_price.is_positive()) {
             Money gross;
-            amt = reserve_for(c.quantity, c.original_trigger_price, c.symbol, &gross);
+            if (!ctx.profile().tw()) {
+                pending.push_back({notional_2dp(c.original_trigger_price, c.quantity), true, false});
+                continue;
+            }
+            amt = buy_cash_reserve_net(ctx, c.quantity, c.original_trigger_price, c.symbol, {}, s, &gross);
             running += gross;
         } else {
             ++r.unpriced_buys;
@@ -312,6 +356,7 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
     r.unconfirmed = r2(r.unconfirmed);
     r.broker_open = r2(r.broker_open);
     r.open_buy_gross = r2(running);
+    if (!ctx.profile().tw()) reserve_us_buys(ctx, s, pending, r, us_book);
     return r;
 }
 
@@ -331,15 +376,30 @@ bool has_unabsorbed_filled_post_snap(EngineContext& ctx) {
 
 Money buy_cash_reserve_net(EngineContext& ctx, Shares qty, Px unit_price, const std::string& symbol,
                            const FeeArgs& fa, const storage::AppSettings& s, Money* out_gross) {
-    const FeeQuote f = ctx.calc_fees(core::Action::Buy, qty, unit_price, symbol, fa, &s);
-    if (out_gross != nullptr) *out_gross = f.gross;
-    if (ctx.market() == core::Market::TW && !ctx.profile().paper && !ctx.profile().simulated_cash) {
-        storage::AppSettings s_stat = s;
-        s_stat.tw_fee_discount = Ratio::from_units(1);
-        const FeeQuote stat = ctx.calc_fees(core::Action::Buy, qty, unit_price, symbol, fa, &s_stat);
-        return r2(max_money(f.net_settlement, stat.net_settlement));
+    if (!ctx.profile().tw() || !qty.is_positive() || !unit_price.is_positive()) {
+        const auto f = ctx.calc_fees(core::Action::Buy, qty, unit_price, symbol, fa, &s);
+        if (out_gross) *out_gross = f.gross;
+        return f.net_settlement;
     }
-    return f.net_settlement;
+    Money gross, net;
+    const auto add = [&](Shares quantity, const FeeArgs& args) {
+        const auto f = ctx.calc_fees(core::Action::Buy, quantity, unit_price, symbol, args, &s);
+        gross += f.gross;
+        net += market::tw_buy_leg_reserve(quantity, f.gross, f.total_fees);
+    };
+    if (fa.actual_lot) {
+        add(qty, fa);
+    } else {
+        const auto parts = market::split_tw_common_odd(qty);
+        FeeArgs args = fa;
+        if (parts.size() > 1) args.gross_override.reset();
+        for (const auto& part : parts) {
+            args.actual_lot = part.lot;
+            add(part.quantity, args);
+        }
+    }
+    if (out_gross) *out_gross = gross;
+    return r2(net);
 }
 
 Money active_bots_waiting_reserve(EngineContext& ctx, const storage::AppSettings& s) {
@@ -347,7 +407,7 @@ Money active_bots_waiting_reserve(EngineContext& ctx, const storage::AppSettings
     if (!bots_safe.corrupt.empty()) {
         throw storage::codec::CodecError("bots 資料表存在損毀列（" + bots_safe.corrupt.front().id + "），無法安全計算運行中機器人預留資金");
     }
-    const auto orders_safe = ctx.db().list_reserved_orders_safe();
+    const auto orders_safe = ctx.db().list_reserved_orders_safe(true);
     if (!orders_safe.corrupt.empty()) {
         throw storage::codec::CodecError("orders 資料表存在損毀列（" + orders_safe.corrupt.front().id + "），無法安全計算運行中機器人預留資金");
     }
@@ -379,21 +439,37 @@ Money active_bots_waiting_reserve(EngineContext& ctx, const storage::AppSettings
         }
     }
     std::set<std::string> open_order_ids;
-    std::map<std::pair<std::string, std::int64_t>, Money> open_tranche_buy_res;
+    struct BuyCoverage {
+        Money cash;
+        Shares unbooked;
+        Money unbooked_cash;
+    };
+    std::map<std::pair<std::string, std::int64_t>, BuyCoverage> open_tranche_buy_res;
+    std::map<std::string, std::int64_t> cycles;
+    for (const auto& b : bots_safe.valid) cycles.emplace(b.id, b.cycle_count);
     for (const auto& o : orders_safe.valid) {
         if (!o.broker_order_id.empty()) open_order_ids.insert(o.broker_order_id);
         open_order_ids.insert(o.id);
         if (o.action != core::Action::Buy || !o.bot_id || o.bot_id->empty()) continue;
         if (o.leg_type != storage::LegType::Tranche) continue;
-        const Shares rem = remaining(o);
+        const auto cycle = cycles.find(*o.bot_id);
+        if (cycle == cycles.end() || (o.cycle_count && *o.cycle_count != cycle->second)) continue;
+        const Shares rem = reserved_quantity(ctx, o);
         if (!rem.is_positive()) continue;
         const auto unit = buy_reserve_unit_price(ctx, o);
         if (!unit) continue;
         FeeArgs fa;
         fa.monthly_base = monthly;
-        const Money net = buy_cash_reserve_net(ctx, rem, *unit, o.symbol, fa, s);
+        const auto gross = notional_2dp(*unit, rem);
+        const Money net = ctx.profile().tw() ? tw_remaining_buy_reserve(ctx, o, *unit, s)
+            : o.filled_quantity.is_positive() ? gross + next_fill_fee(ctx, o, rem, *unit, gross, s)
+                                             : buy_cash_reserve_net(ctx, rem, *unit, o.symbol, fa, s);
         auto& slot = open_tranche_buy_res[std::make_pair(*o.bot_id, o.leg_index)];
-        slot = r2(slot + net);
+        slot.cash = r2(slot.cash + net);
+        if (core::is_terminal(o.status)) {
+            slot.unbooked = slot.unbooked + rem;
+            slot.unbooked_cash = r2(slot.unbooked_cash + net);
+        }
     }
     Money reserve;
     for (const auto& b : bots_safe.valid) {
@@ -405,7 +481,8 @@ Money active_bots_waiting_reserve(EngineContext& ctx, const storage::AppSettings
         for (const auto& tr : b.tranches) {
             const auto key = std::make_pair(b.id, tr.index);
             const auto oit = open_tranche_buy_res.find(key);
-            const Money open_res = oit != open_tranche_buy_res.end() ? oit->second : Money{};
+            const auto covered = oit != open_tranche_buy_res.end() ? oit->second : BuyCoverage{};
+            const Money open_res = covered.cash;
             const auto cit = comp_tranche_res.find(key);
             const Money comp_res = cit != comp_tranche_res.end() ? cit->second : Money{};
             const auto dit = deferred_comp_res.find(key);
@@ -430,7 +507,7 @@ Money active_bots_waiting_reserve(EngineContext& ctx, const storage::AppSettings
                 }
                 need = max_money(r2(max_money(tr.allocated_usd - already, Money{})), def_res);
             } else if (tr.status == core::TrancheStatus::Waiting) {
-                const Shares rem = max_shares(tr.planned_shares - tr.filled_shares, Shares{});
+                const Shares rem = max_shares(tr.planned_shares - tr.filled_shares - covered.unbooked, Shares{});
                 if (!rem.is_positive() && !def_res.is_positive()) continue;
                 Money res_net;
                 if (rem.is_positive() && tr.trigger_price.is_positive()) {
@@ -438,10 +515,12 @@ Money active_bots_waiting_reserve(EngineContext& ctx, const storage::AppSettings
                     fa.monthly_base = monthly;
                     res_net = buy_cash_reserve_net(ctx, rem, tr.trigger_price, b.symbol, fa, s);
                 }
-                need = tr.filled_shares.is_positive()
-                           ? res_net
-                           : (tr.allocated_usd.is_positive() ? max_money(tr.allocated_usd, res_net) : res_net);
-                need = max_money(r2(max_money(need - open_res - comp_res, Money{})), def_res);
+                // The price of the missing shares can differ from the observed fill.
+                // Subtract its cash only from the allocation, never again from the reduced share estimate.
+                const auto working = open_res - covered.unbooked_cash;
+                need = res_net - working;
+                if (!tr.filled_shares.is_positive()) need = max_money(need, tr.allocated_usd - open_res);
+                need = max_money(r2(max_money(need - comp_res, Money{})), def_res);
             } else if (tr.status == core::TrancheStatus::Submitted && def_res.is_positive()) {
                 // Single-stock Submitted tranche with a cash_deferred comp (e.g. TW -rem odd lot): if staged_order_id
                 // is open, buy_reservations skipped this tranche AND skipped the cash_deferred comp -> cover def_res.
@@ -508,9 +587,9 @@ ManualSellReservations reserved_manual_sell_split(EngineContext& ctx, const std:
     ManualSellReservations out;
     const bool tw = ctx.market() == core::Market::TW;
     const std::string today = tw ? tw_today(ctx) : std::string();
-    for (const auto& o : ctx.db().list_reserved_orders()) {
+    for (const auto& o : ctx.db().list_reserved_orders(/*include_unbooked=*/true)) {
         if (o.symbol == symbol && o.action == core::Action::Sell && (o.leg_type == LegType::Spot || !o.bot_id)) {
-            out.today = out.today + remaining(o);
+            out.today = out.today + reserved_quantity(ctx, o);
         }
     }
     for (const auto& c : active_comps(ctx, {"queued", "resting_limit", "processing"})) {
@@ -547,27 +626,33 @@ namespace {
 
 constexpr const char* kManualT0TransferKvKey = "manual_t0_transferred_locks";
 
-Shares manual_t0_transferred_for_today(EngineContext& ctx, const std::string& today, const std::string& sym_upper) {
+Json manual_t0_locks(EngineContext& ctx, const std::string& today) {
     const auto raw = ctx.db().get_kv(kManualT0TransferKvKey);
-    if (!raw || raw->empty()) return Shares{};
-    const auto doc = nlohmann::json::parse(*raw, nullptr, false);
-    if (doc.is_discarded() || !doc.is_object()) {
+    if (!raw) return Json::object();
+    const auto corrupt = [] {
         log_event(core::LogLevel::Error, "corrupt_kv_row", {{"key", kManualT0TransferKvKey}});
-        return Shares{};
+        throw EngineError("當日轉入持股鎖定資料損毀，禁止變更或釋放持股，請核對帳本");
+    };
+    const auto doc = Json::parse(*raw, nullptr, false);
+    if (!doc.is_object() || !doc.contains("date") || !doc.at("date").is_string() ||
+        !core::parse_iso_date(doc.at("date").get<std::string>()) ||
+        !doc.contains("by_symbol") || !doc.at("by_symbol").is_object()) corrupt();
+    Json locks = Json::object();
+    for (const auto& [key, v] : doc.at("by_symbol").items()) {
+        const auto sym = core::text::ascii_upper(key);
+        if (sym.empty() || locks.contains(sym) || !v.is_number_integer() ||
+            (v.is_number_unsigned() && v.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) ||
+            v.get<std::int64_t>() < 0) corrupt();
+        locks[sym] = v;
     }
-    if (doc.value("date", std::string()) != today) return Shares{};
-    if (!doc.contains("by_symbol") || !doc["by_symbol"].is_object()) return Shares{};
-    const auto& by_sym = doc["by_symbol"];
-    if (!sym_upper.empty()) {
-        const auto it = by_sym.find(sym_upper);
-        if (it == by_sym.end() || !it->is_number_integer()) return Shares{};
-        return Shares::of(std::max<std::int64_t>(it->get<std::int64_t>(), 0));
-    }
+    return doc.at("date") == today ? locks : Json::object();
+}
+
+Shares manual_t0_transferred_for_today(EngineContext& ctx, const std::string& today, const std::string& sym_upper) {
+    const auto locks = manual_t0_locks(ctx, today);
+    if (!sym_upper.empty()) return Shares::of(locks.value(sym_upper, std::int64_t{}));
     Shares sum;
-    for (const auto& [k, v] : by_sym.items()) {
-        (void)k;
-        if (v.is_number_integer() && v.get<std::int64_t>() > 0) sum = sum + Shares::of(v.get<std::int64_t>());
-    }
+    for (const auto& qty : locks) sum = sum + Shares::of(qty.get<std::int64_t>());
     return sum;
 }
 
@@ -578,24 +663,12 @@ void record_manual_t0_transfer_lock(EngineContext& ctx, const std::string& symbo
     const std::string today = tw_today(ctx);
     const std::string sym = core::text::ascii_upper(symbol);
     if (sym.empty()) return;
-    Json by_sym = Json::object();
-    if (const auto raw = ctx.db().get_kv(kManualT0TransferKvKey); raw && !raw->empty()) {
-        const auto doc = nlohmann::json::parse(*raw, nullptr, false);
-        if (!doc.is_discarded() && doc.is_object() && doc.value("date", std::string()) == today &&
-            doc.contains("by_symbol") && doc["by_symbol"].is_object()) {
-            for (const auto& [k, v] : doc["by_symbol"].items()) {
-                if (v.is_number_integer() && v.get<std::int64_t>() > 0) {
-                    by_sym[core::text::ascii_upper(k)] = v.get<std::int64_t>();
-                }
-            }
-        }
-    }
-    const std::int64_t prev = by_sym.contains(sym) && by_sym[sym].is_number_integer() ? by_sym[sym].get<std::int64_t>() : 0;
-    by_sym[sym] = prev + qty.count();
-    Json out = Json::object();
-    out["date"] = today;
-    out["by_symbol"] = std::move(by_sym);
-    ctx.db().set_kv(kManualT0TransferKvKey, out.dump(), ctx.now_iso());
+    ctx.db().atomic([&] {
+        auto locks = manual_t0_locks(ctx, today);
+        locks[sym] = core::checked_add(locks.value(sym, std::int64_t{}), qty.count());
+        const Json doc{{"date", today}, {"by_symbol", std::move(locks)}};
+        ctx.db().set_kv(kManualT0TransferKvKey, doc.dump(), ctx.now_iso());
+    });
 }
 
 Shares t0_locked(EngineContext& ctx, const T0Owner& owner) {
@@ -625,24 +698,6 @@ Shares t0_locked(EngineContext& ctx, const T0Owner& owner) {
     }
     if (owner.manual) total = total + manual_t0_transferred_for_today(ctx, today, sym_upper);
     return total;
-}
-
-Shares t1_cap(EngineContext& ctx, Shares local_free, const std::string& symbol_in) {
-    if (ctx.market() != core::Market::TW) return max_shares(local_free, Shares{});
-    const std::string symbol = core::text::ascii_upper(symbol_in);
-    std::optional<Shares> cap = broker_sell_cap(ctx, symbol);  // t1_lock.hpp: yd - everything sold / working today
-    auto& c = ctx.yd();
-    if (cap && *cap < local_free) {
-        // a broker cap below our own books may be a stale cache: re-verify once (60 s throttle)
-        const std::int64_t now_m = ctx.mono_ms();
-        if (!c.refetch_mono_ms || now_m - *c.refetch_mono_ms >= 60'000) {
-            c.refetch_mono_ms = now_m;
-            cap = broker_sell_cap(ctx, symbol, true);
-        }
-    }
-    // red-team P2-6: yd = 0 on a pure odd-lot holding with no buy today = Unit.Share truncation, not a T+0 lock
-    if (cap && !cap->is_positive() && odd_lot_yd_truncation_suspect(ctx, symbol, local_free)) cap.reset();
-    return max_shares(cap ? min_shares(local_free, *cap) : local_free, Shares{});
 }
 
 Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSettings& s,

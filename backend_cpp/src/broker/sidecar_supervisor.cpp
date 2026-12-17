@@ -61,14 +61,91 @@ tl::expected<FeedJson, std::string> SidecarSupervisor::spawn_once() {
     }
     // V-P1-6: notify brokers immediately on unexpected sidecar disconnect and wake watchdog without waiting ping_interval_ms.
     rpc->set_disconnect_handler([this](const std::string&) { notify_sidecar_exit(); });
-    const std::lock_guard<std::mutex> lock(mutex_);
-    proc_ = std::move(proc);
-    rpc_ = std::move(rpc);
-    hello_ = *hello;
-    pid_ = ep->pid;
-    ready_ = true;
-    disconnected_ = false;
-    ++generation_;
+    // P1-01 + M01 + R7-03 + R8-11 + R8-13: replay ALL kill gates synchronously, strictly verify ACK payload,
+    // and NEVER call rpc->close() while holding mutex_ (deadlock-free teardown)!
+    const auto ack_matches = [](const RpcResult& kr, const std::string& acct, std::uint64_t seq, bool active) {
+        if (!kr || !kr->is_object()) return false;
+        const FeedJson& j = *kr;
+        return j.contains("ok") && j["ok"].is_boolean() && j["ok"].get<bool>() &&
+               j.contains("account") && j["account"].is_string() && j["account"].get<std::string>() == acct &&
+               j.contains("active") && j["active"].is_boolean() && j["active"].get<bool>() == active &&
+               j.contains("seq") && j["seq"].is_number_integer() &&
+               j["seq"].get<std::int64_t>() >= static_cast<std::int64_t>(seq);
+    };
+    std::map<std::string, std::pair<std::uint64_t, bool>> synced_gates;
+    for (int pass = 0; pass < 8; ++pass) {
+        std::map<std::string, std::pair<std::uint64_t, bool>> to_send;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [acct, st] : kill_gates_) {
+                const auto it = synced_gates.find(acct);
+                if (it == synced_gates.end() || it->second.first != st.wire_seq || it->second.second != st.active) {
+                    if (st.active || it != synced_gates.end()) to_send.emplace(acct, std::make_pair(st.wire_seq, st.active));
+                }
+            }
+            if (to_send.empty()) {
+                proc_ = std::move(proc);
+                rpc_ = rpc;
+                hello_ = *hello;
+                pid_ = ep->pid;
+                ready_ = true;
+                disconnected_ = false;
+                ++generation_;
+                return *hello;
+            }
+        }
+        for (const auto& [acct, st] : to_send) {
+            FeedJson kp = FeedJson{{"account", acct}, {"active", st.second}, {"seq", st.first}};
+            const auto kr = rpc->call("sys.kill_gate", std::move(kp), 2'000);
+            if (!ack_matches(kr, acct, st.first, st.second)) {
+                if (st.second) {
+                    rpc->set_disconnect_handler({});
+                    rpc->close();
+                    proc->kill_now();
+                    return tl::unexpected("failed to verify active kill gate ACK on restarted sidecar: " +
+                                          (!kr ? kr.error().message : std::string("mismatched ACK payload")));
+                }
+                continue;
+            }
+            synced_gates[acct] = st;
+        }
+    }
+    // R7-03 + R8-11: NEVER publish ready_=true if ANY active kill gate remains unacknowledged; release mutex_ BEFORE close()!
+    std::map<std::string, std::pair<std::uint64_t, bool>> tail_inactive;
+    bool abort_unacked = false;
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& [acct, st] : kill_gates_) {
+            const auto it = synced_gates.find(acct);
+            const bool synced = (it != synced_gates.end() && it->second.first == st.wire_seq && it->second.second == st.active);
+            if (!synced) {
+                if (st.active) {
+                    abort_unacked = true;
+                    break;
+                }
+                tail_inactive.emplace(acct, std::make_pair(st.wire_seq, st.active));
+            }
+        }
+        if (!abort_unacked) {
+            proc_ = std::move(proc);
+            rpc_ = rpc;
+            hello_ = *hello;
+            pid_ = ep->pid;
+            ready_ = true;
+            disconnected_ = false;
+            ++generation_;
+        }
+    }
+    if (abort_unacked) {
+        rpc->set_disconnect_handler({});
+        rpc->close();
+        proc->kill_now();
+        return tl::unexpected("active kill gate changed concurrently during sidecar spawn; refusing unacked ready");
+    }
+    for (const auto& [acct, st] : tail_inactive) {
+        FeedJson kp = FeedJson{{"account", acct}, {"active", st.second}, {"seq", st.first}};
+        rpc->call_async("sys.kill_gate", std::move(kp), 2'000, {});
+    }
     return *hello;
 }
 
@@ -270,6 +347,23 @@ void SidecarSupervisor::stop() {
 }
 
 RpcResult SidecarSupervisor::call(const std::string& method, FeedJson params, int timeout_ms) {
+    return call_guarded(method, std::move(params), timeout_ms, {});
+}
+
+RpcResult SidecarSupervisor::call_guarded(const std::string& method, FeedJson params, int timeout_ms,
+                                          std::shared_ptr<const std::atomic<bool>> kill_abort) {
+    if (kill_abort && kill_abort->load(std::memory_order_acquire)) {
+        RpcError e;
+        e.code = -32026;
+        e.method = method;
+        e.message = "全域急停（Kill Switch）已啟動，已於送出前攔截";
+        e.data = FeedJson{{"outcome_unknown", false},
+                          {"exc_type", "KillSwitchError"},
+                          {"exc_mro", FeedJson::array({"KillSwitchError"})},
+                          {"retryable", false}};
+        if (method == "order.cancel") e.data["cancel_dispatched"] = false;
+        return tl::unexpected(std::move(e));
+    }
     std::shared_ptr<SidecarRpc> rpc;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -281,10 +375,39 @@ RpcResult SidecarSupervisor::call(const std::string& method, FeedJson params, in
         e.message = "sidecar is not running";
         e.data = FeedJson::object();
         e.data["outcome_unknown"] = false;  // V-P1-6: never written to any socket
+        if (method == "order.cancel") e.data["cancel_dispatched"] = false;
         e.method = method;
         return tl::unexpected(e);
     }
-    return rpc->call(method, std::move(params), timeout_ms);
+    return rpc->call_guarded(method, std::move(params), timeout_ms, std::move(kill_abort));
+}
+
+void SidecarSupervisor::set_kill_gate(const std::string& account_kind, bool active, std::uint64_t src_seq) noexcept {
+    try {
+        std::shared_ptr<SidecarRpc> rpc;
+        std::uint64_t wire_seq = 0;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            KillGateState& st = kill_gates_[account_kind];
+            // R7-03 + AG-P0-1: separate per-account KillSwitch source seq from supervisor monotonic wire_seq!
+            if (src_seq > 0) {
+                if (src_seq <= st.last_src_seq) return;  // strictly monotonic; same seq never flips state
+                st.last_src_seq = src_seq;
+            } else {
+                if (st.last_src_seq > 0) return;  // unsequenced init never overrides sequenced transitions
+                if (st.wire_seq > 0 && st.active == active) return;
+            }
+            st.active = active;
+            st.wire_seq = ++kill_seq_;
+            wire_seq = st.wire_seq;
+            rpc = rpc_;
+        }
+        if (rpc) {
+            FeedJson kp = FeedJson{{"account", account_kind}, {"active", active}, {"seq", wire_seq}};
+            rpc->call_async("sys.kill_gate", std::move(kp), 2'000, {});
+        }
+    } catch (...) {
+    }
 }
 
 SidecarRpc::EventHandler SidecarSupervisor::fanout() {

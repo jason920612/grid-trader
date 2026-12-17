@@ -7,7 +7,8 @@
 #include "engine/close_out.hpp"
 #include "engine/order_cancel.hpp"
 #include "engine/order_guards.hpp"
-#include "engine/order_updates.hpp"
+#include "engine/sync_slices.hpp"
+#include "engine/tentative_price.hpp"
 #include "market/tick_size.hpp"
 
 #include <algorithm>
@@ -73,7 +74,8 @@ void record_manual_unknown_freeze_key(EngineContext& ctx, const storage::OrderRe
     ctx.db().set_kv(kFreezeKv, storage::codec::python_json_dumps(arr), ctx.now_iso());
 }
 
-std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw_on_trade_error, bool* out_had_errors) {
+std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw_on_trade_error,
+                                                  bool* out_had_errors, RecoveredReports* deferred) {
     // V-P0-02: strand re-entrancy guard — never re-enter while an outer pairing loop is active!
     if (ctx.runtime().in_reconcile_unknown) return {};
     struct ReentryGuard {
@@ -103,20 +105,40 @@ std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw
         if (throw_on_trade_error) throw;
         return evs;
     }
+    if (ctx.broker().has_incomplete_batch()) {
+        if (out_had_errors) *out_had_errors = true;
+        return evs;  // uniqueness of an unbound candidate depends on the whole list
+    }
     if (trades.empty()) return evs;
-    // P1-03: full-table indexed lookup via get_order_by_broker_id (never truncated at 300 rows).
+    // P1-03 + R9-07: allow cross-day recycled broker_order_id ONLY when every prior owner is terminal on a proven
+    // different trading day (never blindly blocked by yesterday's settled row, and never double-bound on same day!).
+    const bool is_tw = ctx.market() == core::Market::TW;
+    const auto trade_date_iso = [&](const broker::BrokerTradeStatus& tr) -> std::string {
+        if (tr.order_datetime_ms) {
+            const auto civil = is_tw ? core::to_taipei(*tr.order_datetime_ms).local.date
+                                     : core::to_new_york(*tr.order_datetime_ms).local.date;
+            return core::to_iso(civil);
+        }
+        // NEW-R12-P3-3: align trade_date_ymd fallback with R11-04 when order_datetime_ms is absent!
+        if (tr.trade_date_ymd.size() == 10 && tr.trade_date_ymd[4] == '-' && tr.trade_date_ymd[7] == '-') {
+            return tr.trade_date_ymd;
+        }
+        return {};
+    };
     std::vector<broker::BrokerTradeStatus> free_trades;
     for (auto& t : trades) {
-        if (t.broker_order_id.empty()) continue;
-        bool known_already = false;
+        if (t.broker_order_id.empty() || t.identity_conflict || t.deal_conflict) continue;
+        bool known_conflict = false;
         try {
-            known_already = ctx.db().get_order_by_broker_id(t.broker_order_id).has_value();
+            known_conflict = has_conflicting_broker_id_owner(ctx, t.broker_order_id, {}, trade_date_iso(t));
         } catch (const std::exception&) {
-            known_already = true;  // corrupt existing row with this broker_order_id -> fail-closed, never double-bind
+            known_conflict = true;  // corrupt existing row with this broker_order_id -> fail-closed, never double-bind
+            // R8-20: propagate DB read error so outer sync_broker_orders NEVER acks a clean recovery watermark!
+            if (out_had_errors != nullptr) *out_had_errors = true;
+            if (throw_on_trade_error) throw;
         }
-        if (!known_already) free_trades.push_back(std::move(t));
+        if (!known_conflict) free_trades.push_back(std::move(t));
     }
-    const bool is_tw = ctx.market() == core::Market::TW;
     const std::string today = ctx.session().et_date_str;
     std::vector<Pair> pairs;
     std::map<std::size_t, std::vector<std::pair<Px, std::size_t>>> by_order, by_trade;
@@ -132,6 +154,7 @@ std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw
         for (std::size_t ti = 0; ti < free_trades.size(); ++ti) {
             const auto& t = free_trades[ti];
             if (t.symbol != o.symbol || t.action != o.action || t.order_qty != o.quantity) continue;
+            if (!ctx.profile().paper && !broker_trade_affirmatively_owns_order(ctx, o, t)) continue;
             // P1-03: enforce order_type & tif compatibility when broker reports them
             if (t.order_type && *t.order_type != o.order_type) continue;
             if (t.tif) {
@@ -179,7 +202,8 @@ std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw
         return a.diff < b.diff;
     });
     std::set<std::size_t> used_o, used_t;
-    std::vector<std::string> deferred_cancel_ids;
+    RecoveredReports local;
+    auto& bound = deferred ? *deferred : local;
     const Px cent = Px::from_raw(100);
     for (const Pair& p : pairs) {
         if (used_o.count(p.order_idx) != 0 || used_t.count(p.trade_idx) != 0) continue;
@@ -198,18 +222,20 @@ std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw
         const auto& t = free_trades[p.trade_idx];
         // V-P0-02: reload fresh DB row inside atomic() so stale snapshots can NEVER overwrite settled fills!
         std::optional<storage::OrderRecord> bound_row;
+        const std::string t_date = trade_date_iso(t);
         ctx.db().atomic([&] {
             auto cur = ctx.db().get_order_by_id(oid);
             if (!cur || !cur->broker_order_id.empty()) return;
             const bool ok_st = cur->status == OrderStatus::PendingSubmit || cur->status == OrderStatus::Unknown ||
                                cur->status == OrderStatus::NeedsReview;
             if (!ok_st) return;
+            if (has_conflicting_broker_id_owner(ctx, t.broker_order_id, cur->id, t_date)) return;
             cur->broker_order_id = t.broker_order_id;
-            set_status(*cur, OrderStatus::Submitted);
             cur->updated_at = ctx.now_iso();
             cur->note += " | 自動對帳綁定券商單號 " + t.broker_order_id;
             ctx.db().save_order(*cur);
-            set_bot_leg_status(ctx, *cur, LegStatus::Submitted, t.broker_order_id);
+            // Binding establishes identity only. The status update below must prove acceptance.
+            set_bot_leg_status(ctx, *cur, LegStatus::Unknown, t.broker_order_id);
             bound_row = std::move(*cur);
         });
         if (!bound_row) continue;
@@ -219,22 +245,40 @@ std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw
         bp["broker_order_id"] = t.broker_order_id;
         bp["order_id"] = bound_row->id;
         bp["symbol"] = bound_row->symbol;
-        bp["message"] = "不明委託已自動對帳確認並綁定券商單號 " + t.broker_order_id + "（目前狀態：" +
-                        core::text::order_status_zh(core::to_string(bound_row->status)) + "），無需人工操作";
+        bp["message"] = "已綁定券商單號 " + t.broker_order_id + "，正在核對委託狀態。";
         evs.push_back(make_event("unknown_order_bound", std::move(bp)));
         ctx.emit(evs.back());
         // Already dispatched cleanly by ctx.emit (critical recovery kind -> Telegram); prevent caller ctx.notify(evs) duplicate.
         evs.back().payload["_notified"] = true;
-        try {
-            if (auto ev = process_single_order_update(ctx, t)) evs.push_back(*ev);
-        } catch (const std::exception& e) {
-            if (out_had_errors != nullptr) *out_had_errors = true;
-            log_event(core::LogLevel::Error, "unknown_order_settle_failed", {{"broker_order_id", t.broker_order_id}, {"error", std::string(e.what())}});
-        }
-        deferred_cancel_ids.push_back(oid);
+        bound.emplace(oid, t);
     }
-    // V-P0-02 + V-P1-03: run deferred kill/user-cancel sweeps AFTER all pairs are bound, persisting user_cancel_requested first!
-    for (const std::string& cid : deferred_cancel_ids) {
+    if (!deferred) {
+        std::vector<const broker::BrokerTradeStatus*> batch;
+        for (const auto& [id, update] : bound) batch.push_back(&update);
+        if (!apply_sync_batch(ctx, batch, evs) && out_had_errors) *out_had_errors = true;
+        finish_recovered_orders(ctx, bound, evs, out_had_errors);
+    }
+    return evs;
+}
+
+void finish_recovered_orders(EngineContext& ctx, const RecoveredReports& bound, std::vector<EngineEvent>& evs,
+                             bool* out_had_errors) {
+    // Keep one notification for working orders. Never suppress fill or review events.
+    if (bound.empty()) return;
+    for (const auto& [cid, report] : bound) {
+        auto binding = std::find_if(evs.begin(), evs.end(), [&](const auto& ev) {
+            return ev.type == "unknown_order_bound" && ev.payload.at("order_id") == cid;
+        });
+        if (binding != evs.end()) {
+            const auto reconciled = std::find_if(binding + 1, evs.end(), [&](const auto& ev) {
+                return ev.type == "order_reconciled" && ev.payload.at("order").at("id") == cid;
+            });
+            if (reconciled != evs.end()) {
+                binding->payload["order"] = reconciled->payload.at("order");
+                evs.erase(reconciled);
+            }
+        }
+        // Kill/user cancel sweeps may poll recursively. Run them only after settlement.
         auto fresh = ctx.db().get_order_by_id(cid);
         if (!fresh || core::is_terminal(fresh->status) || fresh->broker_order_id.empty()) continue;
         bool kill_active = ctx.kill().latched();
@@ -263,7 +307,6 @@ std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw
             }
         }
     }
-    return evs;
 }
 
 }  // namespace gt::engine

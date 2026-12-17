@@ -1,4 +1,5 @@
 // GridTrader route C - M4-C1 custom-ETF rebasing and valuation (see etf_rebase.hpp).
+#include "engine/etf/etf_replay.hpp"
 #include "engine/etf/etf_rebase.hpp"
 
 #include "core/civil_time.hpp"
@@ -27,7 +28,7 @@ std::string join(std::vector<std::string> v, const char* sep, bool sort) {
 
 bool usable(EngineContext& ctx, const QuoteMap& quotes, const std::string& sym) {
     const auto it = quotes.find(sym);
-    return it != quotes.end() && quote_usable_for_valuation(ctx, it->second);
+    return it != quotes.end() && usable_nav_quote(ctx, it->second);
 }
 
 struct ValQuote {
@@ -135,7 +136,7 @@ bool rebase_nav(EngineContext& ctx, storage::CustomEtf& etf, const QuoteMap& quo
         std::map<std::string, std::string> bpd, bps;
         for (const auto& c : target) {
             const auto it = quotes.find(c.symbol);
-            if (it == quotes.end() || (only_usable && !quote_usable_for_valuation(ctx, it->second))) continue;
+            if (it == quotes.end() || (only_usable && !usable_nav_quote(ctx, it->second))) continue;
             bp[c.symbol] = it->second.price;
             bpd[c.symbol] = quote_effective_date(ctx, &it->second, eff);
             bps[c.symbol] = classify_base_source(&it->second);
@@ -191,6 +192,7 @@ bool rebase_nav(EngineContext& ctx, storage::CustomEtf& etf, const QuoteMap& quo
 EtfValuation value_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes) {
     EtfValuation v;
     const auto open = reserved_orders(ctx, etf.id);
+    v.has_unclear_orders = has_unclear_orders(ctx, etf.id, open);
     std::map<std::string, std::int64_t> open_by_sym;
     for (const auto& o : open) {
         ++open_by_sym[upper_strip(o.symbol)];
@@ -330,6 +332,9 @@ Json enrich_custom_etf(EngineContext& ctx, const storage::CustomEtf& etf, const 
     out["max_abs_drift_pct"] = ratio_json(v.max_abs_drift_pct);
     out["open_orders_count"] = v.open_orders;
     out["needs_review_count"] = v.needs_review;
+    out["has_pending_resume"] = ctx.db().get_kv("etf_resume:" + etf.id).has_value();
+    out["has_cancellable_remainder"] = cancellable_remainders(ctx, etf.id) > 0;
+    out["has_unclear_orders"] = v.has_unclear_orders;
     out["queued_comps_count"] = v.queued_comps;
     out["valuation_uses_cost_fallback"] = v.uses_cost_fallback;
     out["valuation_stale"] = v.valuation_stale;

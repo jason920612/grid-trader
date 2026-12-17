@@ -39,6 +39,8 @@ import {
   isTwAccount,
 } from '../utils/format'
 import { stockSymbolsOfBots } from '../utils/botInstrument'
+import { reconciliationPending, type DashboardRefresh } from '../utils/reconcileStatus'
+import { orderNotice } from '../utils/orderNotice'
 import {
   isTwT0UnconfirmedError,
   resolveEffectiveFreeCash,
@@ -76,7 +78,7 @@ interface MobileHomeViewProps {
   deletingCustomEtfId?: string | null
   onGoWallet: () => void
   onOpenSettings: () => void
-  onRefresh?: () => Promise<void>
+  onRefresh?: DashboardRefresh
   onNotify: (msg: string) => void
 }
 
@@ -142,7 +144,8 @@ export function MobileHomeView({
 
   const dialog = useAppDialog()
   const reconCash = dashboard.reconciliation?.cash
-  const liveBankCash = resolveVerifiedBrokerNetCash(reconCash)
+  const pending = reconciliationPending(dashboard.reconciliation)
+  const liveBankCash = resolveVerifiedBrokerNetCash(reconCash, dashboard.reconciliation)
   const effectiveFreeCash = resolveEffectiveFreeCash({
     brokerCashUsd: summary.available_broker_cash_usd,
     stagedBuyReservedUsd: summary.staged_buy_reserved_usd ?? 0,
@@ -170,11 +173,11 @@ export function MobileHomeView({
     let triggerT0Prompt = false
     try {
       const res = await api.syncBrokerBalance(currentAccountId, confirmTwT0Settled)
-      await onRefresh?.()
+      await onRefresh?.(res.reconciliation ?? null)
       onNotify(res.message || '已同步永豐銀行交割戶餘額')
     } catch (e) {
-      const msg = (e as Error).message
-      await onRefresh?.().catch(() => {})
+      const msg = orderNotice(e)
+      await onRefresh?.(null).catch(() => {})
       if (!confirmTwT0Settled && isTw && isTwT0UnconfirmedError(msg)) {
         triggerT0Prompt = true
       } else {
@@ -657,7 +660,7 @@ export function MobileHomeView({
             )}
             {liveSummary.degraded && liveNetWorthUsd !== null && liveSummary.degraded_reason && (
               <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">
-                ⚠️ {liveSummary.degraded_reason}
+                ⚠️ {orderNotice(liveSummary.degraded_reason)}
               </span>
             )}
           </div>
@@ -679,15 +682,17 @@ export function MobileHomeView({
                   type="button"
                   disabled={syncingBank}
                   onClick={() => void handleSyncBankCash(false)}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#00B578]/40 bg-[#00B578]/12 px-3 py-1 font-mono-num text-[11px] text-[#00B578] hover:bg-[#00B578]/20 disabled:opacity-50"
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono-num text-[11px] disabled:opacity-50 ${pending
+                    ? 'border-amber-500/45 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                    : 'border-[#00B578]/40 bg-[#00B578]/12 text-[#00B578] hover:bg-[#00B578]/20'}`}
                 >
                   <RefreshCw className={`h-3 w-3 ${syncingBank ? 'animate-spin' : ''}`} />
                   {syncingBank
                     ? '同步永豐銀行中...'
                     : liveBankCash != null
                     ? `券商交割淨總額 ${hideBalance ? '••••' : fmtMoney(liveBankCash, ccy)} · 同步`
-                    : reconCash?.status === 'unverified'
-                    ? '交割明細待驗證 · 點擊同步'
+                    : pending
+                    ? '對帳待確認 · 同步銀行餘額'
                     : '同步永豐銀行交割戶餘額'}
                 </button>
                 {shouldShowTwT0ConfirmAction(isTw, reconCash) && (

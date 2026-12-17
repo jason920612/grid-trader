@@ -464,7 +464,7 @@ TEST_CASE("CRO-P2-02: TW odd-lot yd_quantity truncation recovers verified yester
     CHECK_FALSE(engine::tw_verified_odd_lot_yd_override(*tw.ctx, "2317", Shares::of(1000)).has_value());
 }
 
-TEST_CASE("CRO-P2-04: TW odd-lot, mixed-lot, and closing-auction MKT spot orders convert cleanly to protective LMT+ROD") {
+TEST_CASE("CRO-P2-04 / R20-13: TW odd and mixed lots use protective limits, closing auction blocks anchored MKT") {
     {
         m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-14", 10, 0), false);
         tw.settings.strict_live_balance_check = false;
@@ -515,10 +515,9 @@ TEST_CASE("CRO-P2-04: TW odd-lot, mixed-lot, and closing-auction MKT spot orders
         close_sell.quantity = Shares::of(1000);
         const auto r_cls = engine::place_spot_order(*tw.ctx, *tw.gw, close_sell);
         CHECK_FALSE(r_cls.value("queued", false));
-        REQUIRE(tw.mock->placed.size() == 1);
-        CHECK(tw.mock->placed[0].order_type == core::OrderType::Lmt);
-        CHECK(tw.mock->placed[0].tif == broker::TifType::Rod);
-        CHECK(tw.mock->placed[0].limit_or_zero() < px("100.00"));
+        CHECK(r_cls.value("definitely_unsent", false));
+        CHECK(tw.mock->placed.empty());
+        CHECK(tw.ctx->db().list_orders(10).empty());
     }
 }
 
@@ -666,13 +665,16 @@ TEST_CASE("D12-P1-06: Settlement fallback tolerates post-close Expired DAY Submi
         o.updated_at = created;
         return o;
     };
-    auto mk_tr = [](const std::string& bid, broker::TradeStatus st, int filled) {
+    auto mk_tr = [](const std::string& bid, broker::TradeStatus st, int filled, int oq = 10) {
         broker::BrokerTradeStatus t;
         t.broker_order_id = bid;
         t.symbol = "SPCX";
         t.action = Action::Buy;
+        t.has_action = true;
         t.status = st;
+        t.order_qty = Shares::of(oq);
         t.filled_qty = Shares::of(filled);
+        t.order_datetime_ms = ny("2026-12-14", 9, 32);
         return t;
     };
     auto mk_502 = [](const char* avail, const char* tot) {
@@ -707,7 +709,7 @@ TEST_CASE("D12-P1-06: Settlement fallback tolerates post-close Expired DAY Submi
 
     e.ledger->save_order(mk_exp("ord-exp-1", "33cf3352", OrderStatus::Expired, storage::TifType::Day, 24, 0,
                                 "2026-12-14T14:32:01Z"));
-    e.mock->all_trades = {mk_tr("33cf3352", broker::TradeStatus::Submitted, 0)};
+    e.mock->all_trades = {mk_tr("33cf3352", broker::TradeStatus::Submitted, 0, 24)};
     e.mock->balance = mk_502("22937.67", "22937.67");
     CHECK(engine::evaluate_settlement_fallback(*e.ctx, *e.mock->balance, {true, true, std::nullopt, 0}).allowed);
     const auto r1 = engine::reconcile_positions(*e.ctx);

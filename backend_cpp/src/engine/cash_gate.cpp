@@ -156,7 +156,7 @@ std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std:
         if (act == core::Action::Buy) {
             buy_net += r.notional_usd + r.fee_usd;
         } else {
-            sell_net += mmax(r.notional_usd - r.fee_usd, Money{});
+            sell_net += ctx.market() == core::Market::TW ? r.notional_usd - r.fee_usd : mmax(r.notional_usd - r.fee_usd, Money{});
         }
     }
     return {r2(buy_net), r2(sell_net)};
@@ -317,7 +317,7 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               std::optional<Money> prefunded_receivable_override,
                                               Money prefunded_t0_receivable,
                                               Money prefunded_future_payable,
-                                              Money prefunded_future_local_buy) {
+                                              Money prefunded_future_local_buy, TwFeeOverlap tw_overlap) {
     LiveBalanceBounds o;
     const Money raw_avail = b.available_cash;
     o.broker_available = r2(mmax(raw_avail, Money{}));
@@ -327,8 +327,11 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
     const Money receivable = r2(mmax(b.pending_receivable, mmax(o.pending_settlement, Money{})));
     o.effective_receivable = receivable;
     const Money unposted_sell_credit =
+        tw_payable ? tw_payable->unposted_sell_only :
         unposted_sell_override ? r2(mmax(*unposted_sell_override, Money{})) : mmax(recent_sell_fills - receivable, Money{});
     const bool use_tw_union = !b.buy_settlements_prefunded && tw_payable.has_value();
+    // Only the bank bounds already include the filled statutory fee. Keep local cash and reconciliation unchanged.
+    const Money tw_unconfirmed = mmax(unconf_res - tw_overlap.unconfirmed, Money{});
     Money for_mismatch;
     if (b.total_cash) {
         const Money raw_tot = *b.total_cash;
@@ -349,9 +352,9 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                            : r2(raw_tot + receivable - safe_statutory);
             o.effective_payable = safe_statutory;
             const Money payable_for_avail = r2(mmax(safe_statutory - unexplained_hold, Money{}));
-            const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - payable_for_avail, Money{}));
+            const Money avail_bound = r2(mmax(raw_avail - skimmed - tw_unconfirmed - payable_for_avail, Money{}));
             const Money tot_settled = r2(raw_tot - skimmed - o.effective_payable);
-            const Money tot_bound = r2(mmax(tot_settled - all_res, Money{}));
+            const Money tot_bound = r2(mmax(tot_settled - mmax(all_res - tw_overlap.all, Money{}), Money{}));
             o.effective_free = mmin(local_free, mmin(avail_bound, tot_bound));
             for_mismatch = tw_payable->has_reconcile_net
                                ? r2(raw_tot + tw_payable->net_for_reconcile)
@@ -398,7 +401,7 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
         const Money safe_statutory = r2(mmax(tw_bp, tw_payable->statutory));
         const Money safe_recorded = r2(mmax(tw_bp, tw_payable->recorded));
         o.effective_payable = safe_statutory;
-        const Money avail_bound = r2(mmax(raw_avail - skimmed - unconf_res - safe_statutory, Money{}));
+        const Money avail_bound = r2(mmax(raw_avail - skimmed - tw_unconfirmed - safe_statutory, Money{}));
         o.effective_free = mmin(local_free, avail_bound);
         o.effective_broker_total = tw_payable->has_reconcile_net
                                        ? r2(raw_avail + confirmed_res + tw_payable->net_for_reconcile)
@@ -522,6 +525,9 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             return unavailable("防違約安全閘門：目前無法即時向券商 API 驗證" + ccy_zh +
                                "可用餘額，為防止違約交割已暫停買進（待餘額查詢恢復後自動解除，賣出與停利不受影響）");
         }
+        const Money gap = tw_local_fee_gap(ctx, s, opt.ex.order_id);
+        local_free = mmax(local_free - gap, Money{});
+        prot_local = mmax(local_free - bot_res, Money{});
         CashGateResult g = base_result(req_net, eff_required, buf, prot_local);
         g.effective_free = prot_local;
         g.active_bots_waiting = bot_wait;
@@ -529,7 +535,7 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
         g.balance_source = "local_only";
         g.allowed = prot_local >= eff_required;
         const bool only_bot = bot_res > kCent && local_free >= eff_required;
-        if (!g.allowed) return block(g, BlockCode::InsufficientCash, local_reason(res.all, prot_local), only_bot);
+        if (!g.allowed) return block(g, BlockCode::InsufficientCash, local_reason(res.all + gap, prot_local), only_bot);
         return g;
     }
     bool using_settlement_fallback = false;
@@ -587,7 +593,7 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     LiveBalanceBounds bnd = compute_live_balance_bounds(
         *bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
         us_pf ? us_pf->unposted_sell : std::nullopt, bp_headroom, res.broker_open, pf_pay, stale_bp, pf_recv,
-        pf_t0_recv, pf_fut_pay, pf_fut_loc);
+        pf_t0_recv, pf_fut_pay, pf_fut_loc, res.tw_overlap);
     const Money vpay = pf_pay ? *pf_pay : bnd.effective_payable;
     if (const auto err = validate_balance_maintenance_or_fallback_hold(
             ctx, s, *bal, local_expected_total, vpay, bnd.effective_payable, unp, opt.ex, res, tol, using_settlement_fallback, opt.read_only)) {
@@ -644,7 +650,7 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
                                               f_buy, recent.second, tw_p, us_pf ? us_pf->unposted_sell : std::nullopt,
                                               fresh_bp, res.broker_open, f_pay, fresh_stale, f_recv, f_t0_recv,
-                                              f_fut_pay, f_fut_loc);
+                                              f_fut_pay, f_fut_loc, res.tw_overlap);
             const Money vpay2 = f_pay ? *f_pay : bnd.effective_payable;
             if (const auto err = validate_balance_maintenance_or_fallback_hold(
                     ctx, s, *bal, local_expected_total, vpay2, bnd.effective_payable, unp2, opt.ex, res, tol, using_settlement_fallback, false)) {

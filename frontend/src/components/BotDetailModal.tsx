@@ -16,15 +16,9 @@ import { useAppDialog } from './AppDialogProvider'
 import { EtfBadge, EtfBasketLegs } from './EtfBasketLegs'
 import { ClassicGridEditPanel } from './ClassicGridEditPanel'
 import { ExtractGridProfitModal } from './ExtractGridProfitModal'
-import {
-  api,
-  clearPendingOrderKey,
-  getOrCreatePendingOrderKey,
-  isAmbiguousOrderError,
-  isDefiniteRejectionError,
-  markPendingOrderUnknown,
-} from '../api'
-import type { BotItem, BrokerType, ColorScheme, KBar } from '../types'
+import { api } from '../api'
+import { cancelEtfBotBuy, etfBotBuyQueue, hasActiveEtfQueue, isBatchQueued, manualOrderNotice, submitManualBotOrder } from '../utils/manualBotOrder'
+import type { BotItem, BrokerType, ColorScheme, KBar, QueuedCompensationOrder } from '../types'
 import {
   accountCurrency,
   fmtBotPrice,
@@ -36,10 +30,9 @@ import {
   isLiveAccount,
   isTwAccount,
 } from '../utils/format'
-import { accountShortLabel, nextExecutionFallback, orderCheckPlace } from '../utils/marketCopy'
+import { accountShortLabel } from '../utils/marketCopy'
 import { corporateActionBadge, getCorporateActionResumeConfirm, getTogglePauseConfirm } from '../utils/botControls'
-import { queueHintText } from '../utils/compStatus'
-import { estimateTrancheRemainingCost } from '../utils/botInstrument'
+import { estimateTrancheRemainingCost, trancheStatusLabel } from '../utils/botInstrument'
 import { isCustomEtfRequestable } from '../utils/liveCustomEtfs'
 import { GridChart, type ClassicGridChartOverlay } from './GridChart'
 
@@ -48,6 +41,7 @@ type BasketOrderSize = { sell_ratio_pct?: number; budget_usd?: number }
 
 interface BotDetailModalProps {
   bot: BotItem
+  compensationQueue?: QueuedCompensationOrder[]
   accountId: BrokerType
   isPaperMode: boolean
   colorScheme: ColorScheme
@@ -58,6 +52,7 @@ interface BotDetailModalProps {
 
 export function BotDetailModal({
   bot,
+  compensationQueue,
   accountId,
   isPaperMode,
   colorScheme,
@@ -74,6 +69,14 @@ export function BotDetailModal({
   const [simPrice, setSimPrice] = useState<number>(bot.current_price ?? bot.avg_cost ?? 0)
   const [busy, setBusy] = useState(false)
   const actionInFlightRef = useRef(false)
+  const [queuedBatch, setQueuedBatch] = useState<{
+    snapshot?: QueuedCompensationOrder[]; ids: string[]; notice: string
+  } | null>(null)
+  const [cancellingId, setCancellingId] = useState<string | null>(null)
+  const nextTranche = bot.tranches.find(t => t.status === 'waiting' && (!etfId || !t.etf_fired_date))
+  const queuedBuys = etfBotBuyQueue(bot, compensationQueue ?? [], queuedBatch?.ids)
+  const awaitingQueue = queuedBatch && queuedBatch.snapshot === compensationQueue
+  const batchQueued = awaitingQueue || isBatchQueued(nextTranche, queuedBuys)
   const [editing, setEditing] = useState(false)
   const [editBusy, setEditBusy] = useState(false)
   const [editPreviewOverlay, setEditPreviewOverlay] = useState<ClassicGridChartOverlay | null>(null)
@@ -184,8 +187,19 @@ export function BotDetailModal({
     await handleManualOrder('BUY', { budget_usd: budget })
   }
 
+  const cancelQueuedBuy = async (comp: QueuedCompensationOrder) => {
+    if (cancellingId || comp.status !== 'queued') return
+    setCancellingId(comp.id)
+    try {
+      await cancelEtfBotBuy(comp, accountId, onRefresh, onNotify)
+    } finally {
+      setCancellingId(null)
+    }
+  }
+
   const handleManualOrder = async (action: 'BUY' | 'SELL', basket?: BasketOrderSize) => {
     if (busy || actionInFlightRef.current) return
+    if (batchQueued && action === 'BUY' && !basket) return
     actionInFlightRef.current = true
     try {
       await _handleManualOrderInner(action, basket)
@@ -205,7 +219,6 @@ export function BotDetailModal({
         : isPaperMode
         ? '【模擬盤 Paper】'
         : `【${accountShortLabel(accountId)}】`
-    const nextTranche = bot.tranches.find((t) => t.status === 'waiting')
     const remShares = nextTranche
       ? Math.max(nextTranche.planned_shares - nextTranche.filled_shares, 1)
       : null
@@ -249,86 +262,17 @@ export function BotDetailModal({
     if (!okManual) {
       return
     }
-    const sig = `${accountId}:${bot.id}:${action}:${bot.total_shares}${
-      basket ? `:${JSON.stringify(basket)}` : ''
-    }`
-    const summaryLabel = `${bot.symbol} ${action === 'BUY' ? '手動加碼' : '手動賣出'}`
-    const idemKey = getOrCreatePendingOrderKey('manual_bot', accountId, sig, 'man', summaryLabel)
     setBusy(true)
     try {
-      const res = await api.manualOrder(bot.id, action, undefined, accountId, idemKey, basket)
-      const ordStatus = res.order?.status
-      const isUnknown =
-        Boolean(res.unknown) ||
-        res.event === 'order_unknown' ||
-        ordStatus === 'unknown' ||
-        ordStatus === 'needs_review'
-      if (isUnknown) {
-        markPendingOrderUnknown(
-          'manual_bot',
-          accountId,
-          sig,
-          summaryLabel,
-          String(res.message || `委託結果不明，請檢查${orderCheckPlace(accountId)}`),
-          idemKey
-        )
-        await onRefresh()
-        onNotify(`⚠️ ${String(res.message || `${bot.symbol} 委託結果不明，請先檢查${orderCheckPlace(accountId)}，切勿重複送單！`)}`)
-      } else {
-        clearPendingOrderKey('manual_bot', accountId, sig)
-        await onRefresh()
-        const queuedRes = res as typeof res & {
-          queued?: boolean
-          compensation?: { scheduled_open_tw?: string; wait_code?: string | null; resolution_note?: string }
-        }
-        // P2-05: Classic Grid manual exit uses its native exit state machine (never WideGrid 30-day comp copy).
-        if (
-          res.event === 'classic_grid_exit_armed' ||
-          res.event === 'classic_grid_manual_exit' ||
-          (isClassicGrid && res.message)
-        ) {
-          onNotify(String(res.message || `已送出 ${bot.symbol} 普通網格清倉指令`))
-        } else if (queuedRes.queued) {
-          const comp = queuedRes.compensation
-          // Red-team P2-21: the backend's own reason / wait code first (never a hardcoded open time)
-          onNotify(
-            comp?.wait_code === 't1_locked'
-              ? `${bot.symbol} 今日買進股數需待次一交易日 08:30 起賣出，已排入 ${comp?.scheduled_open_tw || '次一交易日 08:30'} 出場（未成交每日續掛，最長 30 個交易日）`
-              : `${bot.symbol} 已排隊：${queueHintText(comp, nextExecutionFallback(isTwAccount(accountId) ? 'TW' : 'US'), isTwAccount(accountId) ? 'TW' : 'US')}（未成交每日續掛，最長 30 個交易日）`
-          )
-        } else if (res.etf_basket) {
-          onNotify(
-            `${res.partial_failure ? '⚠️ ' : ''}${
-              res.message || `已送出 ${bot.symbol} ${res.legs?.length ?? 0} 檔成分股委託，請檢查歷史委託`
-            }`
-          )
-        } else if (res.partial_failure) {
-          onNotify(
-            `⚠️ ${String(
-              res.message ||
-                `${bot.symbol} ${isTwAccount(accountId) ? '台股拆單部分送出' : '委託部分送出'}（預計 ${res.requested_quantity ?? '—'} 股，已送 ${res.sent_quantity ?? '—'} 股，未送 ${res.failed_quantity ?? '—'} 股），請至歷史委託核對`
-            )}`
-          )
-        } else if (ordStatus === 'filled') {
-          onNotify(action === 'BUY' ? `${bot.symbol} 手動加碼已成交` : `${bot.symbol} 手動賣出已成交`)
-        } else if (ordStatus === 'submitted' || ordStatus === 'partially_filled') {
-          onNotify(action === 'BUY' ? `已送出 ${bot.symbol} 手動加碼委託（等待成交）` : `已送出 ${bot.symbol} 手動賣出委託（等待成交）`)
-        } else {
-          onNotify(`已送出 ${bot.symbol} 手動委託請求（狀態：${ordStatus || '待確認'}），請檢查歷史委託`)
-        }
+      const { result: res, message } = await submitManualBotOrder(bot, action, accountId, basket)
+      const notice = res ? manualOrderNotice(res, bot, action, accountId) : message
+      if (res?.etf_basket && action === 'BUY' && !basket) {
+        setQueuedBatch(hasActiveEtfQueue(res) ? { snapshot: compensationQueue, ids: res.queued_comp_ids ?? [], notice } : null)
       }
-    } catch (e) {
-      if (isDefiniteRejectionError(e)) {
-        clearPendingOrderKey('manual_bot', accountId, sig)
-        onNotify(`下單失敗：${(e as Error).message}`)
-      } else {
-        markPendingOrderUnknown('manual_bot', accountId, sig, summaryLabel, (e as Error).message, idemKey)
-        onNotify(
-          isAmbiguousOrderError(e)
-            ? `⚠️ ${(e as Error).message}`
-            : `⚠️ 委託結果不明（${(e as Error).message}），請檢查${orderCheckPlace(accountId)}，切勿重複送單`
-        )
-      }
+      onNotify(notice)
+      await onRefresh().catch(() => {
+        if (res) onNotify(`${notice} 委託紀錄尚未更新，請重新整理後核對。`)
+      })
     } finally {
       setBusy(false)
     }
@@ -914,19 +858,7 @@ export function BotDetailModal({
                               : 'text-slate-500'
                           }`}
                         >
-                          {tr.status === 'filled'
-                            ? '已成交'
-                            : tr.status === 'staged'
-                            ? '逼近預掛中'
-                            : tr.status === 'submitted'
-                            ? (isPaperMode ? '模擬委託中' : '券商委託中')
-                            : tr.status === 'cancel_pending'
-                            ? '撤單確認中'
-                            : tr.status === 'unknown'
-                            ? '狀態不明(待查)'
-                            : tr.status === 'skipped'
-                            ? '已略過'
-                            : bot.buy_paused
+                          {trancheStatusLabel(tr, isPaperMode) ?? (bot.buy_paused
                             ? '已停止加碼'
                             : bot.disposition_buy_hold
                             ? '處置股暫停買進 · 解除後自動恢復'
@@ -936,7 +868,7 @@ export function BotDetailModal({
                             ? '部分成交 · 缺口補單中'
                             : holdActive(tr.user_hold_date)
                             ? `已手動撤單 · ${tr.user_hold_date} 後恢復`
-                            : '待機盯盤'}
+                            : '待機盯盤')}
                         </span>
                       </div>
                     </div>
@@ -1260,15 +1192,32 @@ export function BotDetailModal({
               </button>
             </div>
 
+            {(awaitingQueue || queuedBuys.length > 0) && (
+              <div className="space-y-2 rounded-xl border border-amber-500/40 p-3 text-xs text-amber-100" aria-live="polite">
+                {awaitingQueue ? queuedBatch.notice : '已排入自動補買，請勿重複買進。取消後不會於次一交易日自動重買，已送出的委託仍保留。'}
+                {queuedBuys.map(c => (
+                  <div key={c.id} className="flex items-center justify-between gap-2">
+                    <span>{c.symbol} · {c.quantity.toLocaleString('zh-TW')} 股</span>
+                    {c.status === 'queued' ? (
+                      <button type="button" disabled={busy || !!cancellingId}
+                        className="rounded border border-amber-500/40 px-2 py-1 disabled:opacity-50"
+                        onClick={() => cancelQueuedBuy(c)}>
+                        {cancellingId === c.id ? '取消中…' : '永久取消補買預約'}
+                      </button>
+                    ) : <span>{c.status === 'processing' ? '送單中' : '等待限價'}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="flex flex-wrap gap-2">
               {bot.strategy_type !== 'classic_grid' && (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || batchQueued}
                   onClick={() => handleManualOrder('BUY')}
                   className="rounded-xl bg-emerald-500/20 px-3 py-2 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30 disabled:opacity-40"
                 >
-                  手動買下一批
+                  {batchQueued ? '本批已排隊補買' : '手動買下一批'}
                 </button>
               )}
               {etfId && (

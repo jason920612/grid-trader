@@ -1,6 +1,7 @@
 // GridTrader route C - M4-A pre-submit order guards (see order_guards.hpp).
 #include "engine/order_guards.hpp"
 
+#include "broker/quote_safety.hpp"
 #include "core/text.hpp"
 #include "engine/bot_rules.hpp"
 #include "market/lot.hpp"
@@ -14,6 +15,8 @@ using storage::OrderKind;
 using storage::TifType;
 
 [[noreturn]] void refuse(BlockCode code, const std::string& msg) { throw GateBlocked(code, msg); }
+
+constexpr const char* kUnsupportedUsTif = "美股不支援 IOC / FOK 委託（僅支援 DAY 或 ATC），系統不會自動改單，請改選支援的時效條件";
 
 std::string_view tif_name(TifType t) { return storage::enum_name(t); }
 
@@ -102,9 +105,9 @@ TifType normalize_tif_for_market(core::Market market, TifType tif) {
     switch (tif) {
         case TifType::Day:
         case TifType::Atc: return tif;
-        case TifType::Rod:
+        case TifType::Rod: return TifType::Day;
         case TifType::Ioc:
-        case TifType::Fok: return TifType::Day;
+        case TifType::Fok: throw EngineError(kUnsupportedUsTif);
     }
     return TifType::Day;
 }
@@ -216,6 +219,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
         if (req.action == core::Action::Buy && !lmt) {
             refuse(BlockCode::InvalidOrder, "永豐美股複委託不支援買進市價單（MKT 僅限賣出），請改用限價單 LMT");
         }
+        if (req.tif == TifType::Ioc || req.tif == TifType::Fok) refuse(BlockCode::InvalidOrder, kUnsupportedUsTif);
         if (req.tif == TifType::Atc && !lmt) refuse(BlockCode::InvalidOrder, "永豐美股收盤價委託（ATC）僅支援限價單 LMT");
     }
     if (!prof.paper) {
@@ -242,6 +246,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
                                   (q.rth_session_ready && q.ts_utc_ms > 0 &&
                                    (session.et_date_str.empty() || quote_market_date(ctx, q.ts_utc_ms) == session.et_date_str));
         const bool source_ok = us_shioaji ? (q.source == feeds::QuoteSource::ShioajiUs &&
+                                             (!session.is_rth || q.rth_session_ready) &&
                                              q.extended_session == feeds::ExtendedSession::None &&
                                              feeds::origin_trigger_grade(q.origin))
                                           : (feeds::is_tradable_source(q.source) && yahoo_rth_ok);
@@ -249,15 +254,15 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
         const bool ts_fresh = q.ts_utc_ms > 0 &&
                               (us_shioaji ? (now_utc - q.ts_utc_ms <= 60'000 && q.ts_utc_ms - now_utc <= 60'000)
                                           : (now_utc - q.ts_utc_ms <= 900'000 && q.ts_utc_ms - now_utc <= 60'000));
-        Px bbo_mid;
-        try {
-            if (const auto bba = ctx.broker().get_best_bid_ask(req.symbol);
-                bba && bba->bid1 && bba->bid1->is_positive() && bba->ask1 && bba->ask1->is_positive() &&
-                bba->book_age_ms.value_or(0) <= 60'000) {
-                bbo_mid = Px::from_raw((bba->bid1->raw() + bba->ask1->raw()) / 2);
-            }
-        } catch (const std::exception&) {
-        }
+        const auto fresh_mid = [&]() -> Px {
+            try {
+                const auto book = ctx.broker().get_best_bid_ask(req.symbol);
+                if (book && book->book_age_ms.value_or(0) <= 60'000 && book->book_age_ms.value_or(0) >= 0)
+                    return broker::trading_mid(book->bid1, book->ask1);
+            } catch (const std::exception&) {}
+            return {};
+        };
+        Px bbo_mid = fresh_mid();
         Px indep_ref = bbo_mid;
         // CRO-P1-03: decouple US channel liveness from per-symbol last-trade timestamp (thin US stocks > 60s between
         // prints remain tradable up to 15 min when broker quote_liveness or fresh L1 BBO confirms channel health).
@@ -287,10 +292,12 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
         const auto cross_check_snapshot = [&]() -> bool {
             try {
                 const auto snap = ctx.broker().verify_live_snapshot_quote(req.symbol);
-                if (!snap || !snap->price.is_positive() || snap->is_stale || snap->display_only || snap->is_simtrade) return false;
+                if (!snap) return false;
                 if (snap->is_halted) {
                     refuse(BlockCode::InvalidOrder, req.symbol + " 目前暫停交易，下單閘道已攔截委託（待恢復交易後自動解除）");
                 }
+                if (!snap->price.is_positive() || snap->is_stale || snap->display_only || snap->is_simtrade ||
+                    (us_shioaji && session.is_rth && !snap->rth_session_ready)) return false;
                 const bool snap_yahoo_ok =
                     snap->source != feeds::QuoteSource::Yahoo || !session.is_rth ||
                     (snap->rth_session_ready && snap->ts_utc_ms > 0 &&
@@ -306,11 +313,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
                 const std::int64_t sd =
                     q.price.raw() >= snap->price.raw() ? q.price.raw() - snap->price.raw() : snap->price.raw() - q.price.raw();
                 indep_ref = snap->price;
-                if (const auto bba = ctx.broker().get_best_bid_ask(req.symbol);
-                    bba && bba->bid1 && bba->bid1->is_positive() && bba->ask1 && bba->ask1->is_positive() &&
-                    bba->book_age_ms.value_or(0) <= 60'000) {
-                    bbo_mid = Px::from_raw((bba->bid1->raw() + bba->ask1->raw()) / 2);
-                }
+                bbo_mid = fresh_mid();
                 return core::checked_mul(sd, 100) <= core::checked_mul(snap->price.raw(), 8);
             } catch (const GateBlocked&) {
                 throw;
@@ -343,7 +346,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
             if (bbo_mid.is_positive() && collar_ref.is_positive()) {
                 const std::int64_t d = collar_ref.raw() >= bbo_mid.raw() ? collar_ref.raw() - bbo_mid.raw() : bbo_mid.raw() - collar_ref.raw();
                 if (core::checked_mul(d, 10) > bbo_mid.raw()) collar_ref = bbo_mid;
-            } else if (!bbo_mid.is_positive() && q.origin == feeds::QuoteOrigin::StreamTick && indep_ref.is_positive() &&
+            } else if (!bbo_mid.is_positive() && feeds::origin_trigger_grade(q.origin) && indep_ref.is_positive() &&
                        collar_ref == q.price) {
                 const std::int64_t d = q.price.raw() >= indep_ref.raw() ? q.price.raw() - indep_ref.raw() : indep_ref.raw() - q.price.raw();
                 if (core::checked_mul(d, 4) > indep_ref.raw() && !cross_check_snapshot()) {
@@ -368,7 +371,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
                            req.symbol + " 即時成交價 " + cur + fmt2(q.price) + " 異常低於最佳買賣中價 " + cur + fmt2(bbo_mid) +
                                " 逾 8%（疑似插針），市價賣單已攔截（未送出）");
                 }
-                if (!bbo_mid.is_positive() && q.origin == feeds::QuoteOrigin::StreamTick && indep_ref.is_positive() &&
+                if (!bbo_mid.is_positive() && feeds::origin_trigger_grade(q.origin) && indep_ref.is_positive() &&
                     core::checked_mul(q.price.raw(), 100) < core::checked_mul(indep_ref.raw(), 80)) {
                     if (!cross_check_snapshot()) {
                         refuse(BlockCode::PriceBand,
@@ -390,9 +393,9 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
 }
 
 std::optional<broker::BrokerOrderResult> closing_auction_block(EngineContext& ctx, OrderKind order_type, TifType tif,
-                                                               const market::MarketSessionInfo& session) {
+                                                               const market::MarketSessionInfo& session, bool market_reprice) {
     if (ctx.market() != core::Market::TW || !session.is_closing_auction) return std::nullopt;
-    if (order_type != OrderKind::Mkt && tif != TifType::Ioc && tif != TifType::Fok) return std::nullopt;
+    if (order_type != OrderKind::Mkt && !market_reprice && !immediate_tif(tif)) return std::nullopt;
     broker::BrokerOrderResult r;
     r.status = broker::OrderOutcome::Rejected;
     r.message = "台股 13:25–13:30 收盤集合競價期間禁止市價／IOC／FOK 委託（未送出），請改用 ROD 限價";

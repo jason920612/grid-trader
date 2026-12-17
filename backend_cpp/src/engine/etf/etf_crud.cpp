@@ -10,6 +10,7 @@
 #include "engine/order_guards.hpp"
 #include "engine/order_sync.hpp"
 #include "engine/reservations.hpp"
+#include "engine/tentative_price.hpp"
 #include "storage/idempotency.hpp"
 
 #include <algorithm>
@@ -122,7 +123,7 @@ Json create_custom_etf(EngineContext& ctx, const CreateEtfRequest& req) {
     std::string min_d;
     for (const auto& c : items) {
         const feeds::Quote& q = quotes.at(c.symbol);
-        if (quote_usable_for_valuation(ctx, q)) {
+        if (usable_nav_quote(ctx, q)) {
             etf.base_prices[c.symbol] = q.price;
             const std::string d = quote_effective_date(ctx, &q, eff);
             etf.base_prices_dates[c.symbol] = d;
@@ -248,35 +249,54 @@ bool delete_custom_etf(EngineContext& ctx, const std::string& etf_id, bool trans
     storage::CustomEtf etf = std::move(*found);
     assert_etf_deletable(ctx, etf);
     sync_broker_orders(ctx);
-    for (const auto& o : ctx.db().list_open_orders()) {
-        if (o.bot_id.value_or("") == etf_id && o.leg_type == storage::LegType::CustomEtf) {
-            request_cancel_order(ctx, o.id, "刪除自組 ETF " + etf.ticker + " 自動撤單");
-        }
-    }
     const auto join_ids = [](const std::vector<storage::OrderRecord>& v) {
         std::string s;
         for (std::size_t i = 0; i < v.size(); ++i) s += (i > 0 ? ", " : "") + (v[i].broker_order_id.empty() ? v[i].id : v[i].broker_order_id);
         return s;
     };
+    const auto check_etf_pending_guards = [&](const storage::CustomEtf& cur) {
+        if (const auto tent = tentative_orders(ctx, etf_id); !tent.empty()) {
+            throw EngineError("自組 ETF " + cur.ticker + " 仍有 " + std::to_string(tent.size()) + " 筆待確認最終成交均價之委託（" +
+                              join_ids(tent) + "），請待券商明細確認後再刪除！");
+        }
+        assert_no_pending_price_finalization(ctx, etf_id, {}, true, "自組 ETF " + cur.ticker + " ");
+        std::vector<storage::EtfConstituent> held_now;
+        for (const auto& c : cur.constituents) {
+            if (c.shares.is_positive()) held_now.push_back(c);
+        }
+        // R8-27 + AG-R8-P2-1: block BEFORE cancelling live orders if ETF still holds shares without transfer_shares_to_manual!
+        if (!held_now.empty() && !transfer_shares_to_manual) {
+            std::string d;
+            for (std::size_t i = 0; i < held_now.size(); ++i) {
+                d += (i > 0 ? "、" : "") + held_now[i].symbol + " " + std::to_string(held_now[i].shares.count()) + " 股";
+            }
+            throw EngineError("自組 ETF " + cur.ticker + " 尚持有成分股（" + d + "），請先賣出或勾選「轉入手動現股持倉」後再刪除");
+        }
+        if (transfer_shares_to_manual) {
+            for (const auto& c : held_now) {
+                assert_no_pending_price_finalization(ctx, std::nullopt, c.symbol, false, "目標手動現股 " + c.symbol + " ");
+            }
+        }
+    };
+    // R7-32 + R7-11 + R8-27: fail BEFORE cancelling live orders on holdings or pending price finalization!
+    etf = get_etf(ctx, etf_id).value_or(etf);
+    check_etf_pending_guards(etf);
+    for (const auto& o : ctx.db().list_open_orders()) {
+        if (o.bot_id.value_or("") == etf_id && o.leg_type == storage::LegType::CustomEtf) {
+            request_cancel_order(ctx, o.id, "刪除自組 ETF " + etf.ticker + " 自動撤單");
+        }
+    }
     if (const auto left = reserved_orders(ctx, etf_id); !left.empty()) {
         throw EngineError("自組 ETF " + etf.ticker + " 仍有 " + std::to_string(left.size()) + " 筆未確認撤銷／待核對委託（" + join_ids(left) + "），禁止刪除！");
-    }
-    if (const auto tent = tentative_orders(ctx, etf_id); !tent.empty()) {
-        throw EngineError("自組 ETF " + etf.ticker + " 仍有 " + std::to_string(tent.size()) + " 筆待確認最終成交均價之委託（" + join_ids(tent) +
-                          "），請待券商明細確認後再刪除！");
     }
     std::size_t processing = 0;
     for (const auto& c : active_comps(ctx, etf_id)) processing += c.status == core::CompStatus::Processing ? 1 : 0;
     if (processing > 0) throw EngineError("自組 ETF " + etf.ticker + " 有 " + std::to_string(processing) + " 筆開盤補償單正在送單處理中，請稍後再刪除！");
     etf = get_etf(ctx, etf_id).value_or(etf);
+    check_etf_pending_guards(etf);  // Re-check after cancel settles!
     std::vector<storage::EtfConstituent> held;
     for (const auto& c : etf.constituents) {
         if (c.shares.is_positive()) held.push_back(c);
-    }
-    if (!held.empty() && !transfer_shares_to_manual) {
-        std::string d;
-        for (std::size_t i = 0; i < held.size(); ++i) d += (i > 0 ? "、" : "") + held[i].symbol + " " + std::to_string(held[i].shares.count()) + " 股";
-        throw EngineError("自組 ETF " + etf.ticker + " 尚持有成分股（" + d + "），請先賣出或勾選「轉入手動現股持倉」後再刪除");
     }
     std::int64_t cancelled_comps = 0;
     ctx.db().atomic([&] {
@@ -287,9 +307,13 @@ bool delete_custom_etf(EngineContext& ctx, const std::string& etf_id, bool trans
             const Shares prev = pos ? pos->shares : Shares{};
             p.shares = prev + c.shares;
             p.total_cost_basis = r2((pos ? pos->total_cost_basis : Money{}) + c.total_cost_basis);
-            p.avg_cost = per_share_2dp(core::notional(pos ? pos->avg_cost : Px{}, prev) + core::notional(c.avg_cost, c.shares), p.shares.count());
+            const Money combined_gross = r2((pos ? held_gross(*pos) : Money{}) + held_gross(c));
+            p.pure_cost = combined_gross;
+            p.avg_cost = per_share_2dp(combined_gross, p.shares.count());
             p.realized_pnl_usd = pos ? pos->realized_pnl_usd : Money{};
             ctx.db().save_manual_position(p, ctx.now_iso());
+            // R12-11: persist reconstructible opening-share & cost-basis checkpoint for dual HalfEven buy replay!
+            record_manual_transfer_checkpoint(ctx, c.symbol, p.shares, p.total_cost_basis, combined_gross);
             if (ctx.market() == core::Market::TW) {
                 // V-P1-01: carry today's TW T+0 buy lock on custom-ETF shares transferred into manual_positions
                 const Shares moved_t0 = min_shares(c.shares, t0_locked(ctx, T0Owner{std::nullopt, false, etf_id, c.symbol}));

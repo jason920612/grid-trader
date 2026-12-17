@@ -53,10 +53,13 @@ broker::BrokerTradeStatus trade(const storage::OrderRecord& o, broker::TradeStat
     t.broker_order_id = o.broker_order_id;
     t.symbol = o.symbol;
     t.action = o.action;
+    t.has_action = true;
+    t.trade_date_ymd = o.effective_et_date.value_or(o.submitted_et_date.value_or("2026-12-08"));
     t.status = st;
     t.order_qty = o.quantity;
     t.filled_qty = Shares::of(filled);
     t.avg_fill_price = avg;
+    if (avg) t.exact_avg_fill_price = core::Ratio::from_raw(core::checked_mul(avg->raw(), core::Ratio::kScale / core::Px::kScale));
     return t;
 }
 
@@ -152,6 +155,51 @@ TEST_SUITE("m4fix1.p0_1_mkt_reservation") {
         CHECK(booked.fill_price == std::optional<Px>(px("1005")));
         CHECK_FALSE(booked.tentative_fill_price);
         CHECK(e.ctx->pools().broker_cash_usd > cash_tentative + money("90000"));  // 95,000 gross back (less fee delta)
+    }
+
+    TEST_CASE("an unfilled reservation without fill rows cannot be repriced for a refund") {
+        Env e(core::BrokerType::ShioajiTwLive, tpe("2026-12-08", 10), false);
+        auto o = saved_order(e, "ord-reserved", Action::Buy, 1000, storage::OrderKind::Lmt, "1000", OrderStatus::Submitted);
+        o.notional_usd = money("1000000");
+        o.fee_usd = money("1425");
+        e.ledger->save_order(o);
+        const auto cash = e.ctx->pools().broker_cash_usd;
+        CHECK_THROWS_AS(engine::apply_tentative_price_correction(*e.ctx, o, px("990")), engine::UnreconstructiblePriceCorrRollback);
+        CHECK(e.ctx->pools().broker_cash_usd == cash);
+        CHECK(e.ledger->get_order_by_id(o.id).value().notional_usd == money("1000000"));
+    }
+
+    TEST_CASE("a fee estimate cannot fund a price correction or validate an unbooked fill fee") {
+        Env e(core::BrokerType::ShioajiTwLive, tpe("2026-12-08", 10), false);
+        e.set_cash(money("5000000"));
+        auto o = saved_order(e, "ord-zero-fee", Action::Buy, 1000, storage::OrderKind::Lmt, "1000", OrderStatus::Submitted);
+        auto first = trade(o, broker::TradeStatus::Filled, 1000, px("1000"));
+        first.price_is_tentative = true;
+        REQUIRE(engine::process_single_order_update(*e.ctx, first, Money{}));
+        o = e.ledger->get_order_by_id(o.id).value();
+        const auto rows = e.ledger->list_order_fills(o.id);
+        REQUIRE(rows.size() == 1);
+        REQUIRE(rows.front().fee_usd == Money{});
+        REQUIRE(o.booked_fee_usd == Money{});
+        o.fee_usd = money("17");
+        e.ledger->save_order(o);
+        const auto cash = e.ctx->pools().broker_cash_usd;
+        const auto official = trade(o, broker::TradeStatus::Filled, 1000, px("990"));
+        SUBCASE("only the gross difference is refunded") {
+            REQUIRE(engine::process_single_order_update(*e.ctx, official, Money{}));
+            CHECK(e.ctx->pools().broker_cash_usd == cash + money("10000"));
+            CHECK(e.ledger->get_order_by_id(o.id).value().fee_usd == Money{});
+        }
+        SUBCASE("a forged fee matching the estimate is quarantined") {
+            const auto& f = rows.front();
+            REQUIRE(e.ledger->update_order_fill_amounts(f.id, f.fill_price, f.notional_usd, o.fee_usd));
+            (void)engine::process_single_order_update(*e.ctx, official, Money{});
+            const auto after = e.ledger->get_order_by_id(o.id).value();
+            CHECK(after.status == OrderStatus::NeedsReview);
+            CHECK(after.tentative_fill_price);
+            CHECK(e.ctx->pools().broker_cash_usd == cash);
+            CHECK(e.ledger->list_order_fills(o.id).at(0).fee_usd == o.fee_usd);
+        }
     }
 
     TEST_CASE("an off-hours TW MKT BUY is queued with its budget at the gap-chase bound, not the bare quote") {
@@ -251,6 +299,7 @@ TEST_SUITE("m4fix1.p1_12_etf_tentative") {
         o.bot_id = etf.id;
         o.filled_quantity = Shares::of(1000);
         o.fill_price = px("1000");
+        o.legacy_without_fills = true;  // Pre-ledger ETF holding.
         o.tentative_fill_price = true;
         o.notional_usd = money("1000000");
         o.fee_usd = money("1425");
@@ -299,6 +348,7 @@ TEST_SUITE("m4fix1.p1_12_etf_tentative") {
         o.bot_id = b.id;
         o.filled_quantity = Shares::of(1000);
         o.fill_price = px("1000");
+        o.legacy_without_fills = true;  // Pre-ledger ETF holding.
         o.tentative_fill_price = true;
         const auto of = fees_of(e, o, Action::Sell, 1000, "1000");
         o.notional_usd = of.gross;
@@ -310,7 +360,19 @@ TEST_SUITE("m4fix1.p1_12_etf_tentative") {
         const auto nf = fees_of(e, o, Action::Sell, 1000, "1010");
         const Money cash_delta = engine::r2(engine::r2(nf.gross - nf.total_fees) - engine::r2(of.gross - of.total_fees));
         const Money skim = engine::r2(engine::pct_of_2dp(money("10000") + cash_delta, Ratio::from_units(50)) - money("5000"));
-        const auto ev = engine::apply_tentative_price_correction(*e.ctx, o, px("1010"));
+        // Realized P&L alone does not establish how many shares were owned before a legacy sale.
+    CHECK_FALSE(engine::apply_tentative_price_correction(*e.ctx, o, px("1010")));
+    CHECK(e.ctx->pools().broker_cash_usd == money("5000000"));
+    CHECK(e.ctx->pools().skimmed_cash_pool_usd == money("20000"));
+    CHECK(e.ledger->get_order_by_id(o.id)->tentative_fill_price);
+    // With the historical constituent allocation verified, all 1,000 shares qualify for P&L and skim.
+    storage::OrderFill opening{"", o.id, o.broker_order_id, o.symbol, "SELL", o.filled_quantity,
+                               o.filled_quantity, *o.fill_price, of.gross, of.total_fees, o.created_at};
+    opening.owned_qty = o.filled_quantity;
+    REQUIRE(e.ledger->record_order_fill(opening));
+    o.legacy_without_fills = false;
+    o = e.ledger->save_order(o);
+    const auto ev = engine::apply_tentative_price_correction(*e.ctx, o, px("1010"));
         REQUIRE(ev);
         CHECK(cash_delta.is_positive());
         CHECK(skim.is_positive());

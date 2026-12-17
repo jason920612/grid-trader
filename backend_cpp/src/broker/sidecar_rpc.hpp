@@ -81,7 +81,11 @@ public:
     tl::expected<FeedJson, std::string> connect(const SidecarEndpoint& endpoint, const std::string& client_name,
                                                 int timeout_ms = 10'000);
     RpcResult call(const std::string& method, FeedJson params, int timeout_ms = 0);  // 0 -> rpc_timeout_ms(method)
-    void call_async(const std::string& method, FeedJson params, int timeout_ms, std::function<void(RpcResult)> done);
+    // P1-01: re-checks kill_abort on caller thread AND on the net thread immediately before queueing on socket.
+    RpcResult call_guarded(const std::string& method, FeedJson params, int timeout_ms,
+                           std::shared_ptr<const std::atomic<bool>> kill_abort);
+    void call_async(const std::string& method, FeedJson params, int timeout_ms, std::function<void(RpcResult)> done,
+                    std::shared_ptr<const std::atomic<bool>> kill_abort = {});
     void set_event_handler(EventHandler handler);
     void set_disconnect_handler(DisconnectHandler handler);
     void close();

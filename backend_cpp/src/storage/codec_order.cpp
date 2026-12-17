@@ -31,6 +31,11 @@ OrderRecord decode_order(const Json& j) {
     o.limit_price = r.dec<Px>("limit_price");
     o.fill_price = r.opt_dec<Px>("fill_price");
     o.tentative_fill_price = r.boolean("tentative_fill_price", false);
+    o.pricing_requires_deals = r.boolean("pricing_requires_deals", false);
+    o.review_kind = r.str("review_kind", "");
+    o.reject_category = r.opt_en<core::RejectCategory>("reject_category");
+    o.fee_manually_verified = r.boolean("fee_manually_verified", false);
+    o.legacy_without_fills = r.boolean("legacy_without_fills", false);
     o.manually_filled = r.boolean("manually_filled", false);
     o.manual_fill_reversed = r.boolean("manual_fill_reversed", false);
     o.manual_fill_snapshot_json = r.opt_str("manual_fill_snapshot_json");
@@ -71,6 +76,11 @@ Json encode_order(const OrderRecord& o) {
     w.dec("booked_fee_usd", o.booked_fee_usd).dec("booked_realized_profit_usd", o.booked_realized_profit_usd);
     w.dec("booked_skimmed_profit_usd", o.booked_skimmed_profit_usd).dec("limit_price", o.limit_price);
     w.opt_dec("fill_price", o.fill_price).boolean("tentative_fill_price", o.tentative_fill_price);
+    if (o.pricing_requires_deals) w.boolean("pricing_requires_deals", true);
+    if (!o.review_kind.empty() && o.status == core::OrderStatus::NeedsReview) w.str("review_kind", o.review_kind);
+    if (o.reject_category) w.en("reject_category", *o.reject_category);
+    if (o.fee_manually_verified) w.boolean("fee_manually_verified", true);
+    if (o.legacy_without_fills) w.boolean("legacy_without_fills", true);
     w.boolean("manually_filled", o.manually_filled).boolean("manual_fill_reversed", o.manual_fill_reversed);
     w.opt_str("manual_fill_snapshot_json", o.manual_fill_snapshot_json).dec("notional_usd", o.notional_usd);
     w.dec("fee_usd", o.fee_usd).en("status", o.status).opt_str("submitted_et_date", o.submitted_et_date);
@@ -130,6 +140,7 @@ ManualPosition decode_manual_position(const Json& j) {
     p.shares = r.shares("shares");
     p.avg_cost = r.dec<Px>("avg_cost");
     p.total_cost_basis = r.dec<Money>("total_cost_basis");
+    p.pure_cost = r.opt_dec<Money>("pure_cost");
     p.realized_pnl_usd = r.dec<Money>("realized_pnl_usd", Money{});
     p.updated_at = r.str("updated_at", "");
     return p;

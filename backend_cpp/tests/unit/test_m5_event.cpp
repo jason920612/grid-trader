@@ -225,7 +225,7 @@ TEST_SUITE("m5.event") {
         REQUIRE(planned.is_positive());
         {
             const std::lock_guard<std::mutex> lock(mock->mu);
-            mock->results.push_back(result(broker::OrderOutcome::Filled, "MOCK-BURST-1", "filled", broker::BrokerErrorCode::None, px("94.9")));
+            mock->results.push_back(m4a::filled_result("MOCK-BURST-1", "SMH", core::Action::Buy, planned, px("94.5"), rig.now()));
         }
         const auto cash = [&rig] {
             return rig.on(BrokerType::ShioajiLive, [](engine::EngineContext& ctx, engine::OrderGateway&) { return ctx.pools().broker_cash_usd; });
@@ -277,7 +277,7 @@ TEST_SUITE("m5.event") {
         const auto& o = orders.front();
         CHECK(o.status == core::OrderStatus::Filled);
         CHECK(o.filled_quantity == planned);
-        CHECK(o.fill_price == std::optional<Px>(px("94.9")));
+        CHECK(o.fill_price == std::optional<Px>(px("94.5")));
         const auto fills = rig.on(BrokerType::ShioajiLive, [&o](engine::EngineContext& ctx, engine::OrderGateway&) { return ctx.db().list_order_fills(o.id); });
         CHECK(fills.size() == 1);
         const auto b1 = *rig.bot(BrokerType::ShioajiLive, bot.id);

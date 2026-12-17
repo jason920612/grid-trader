@@ -23,8 +23,8 @@ const std::map<int, DateSet>& static_holidays_table() {
                            {4, 4}, {5, 1}, {5, 30}, {9, 29}, {10, 6}, {10, 10}, {10, 24}, {12, 25}})},
         {2026, make(2026, {{1, 1}, {2, 12}, {2, 13}, {2, 16}, {2, 17}, {2, 18}, {2, 19}, {2, 20}, {2, 27}, {4, 3},
                            {4, 6}, {5, 1}, {6, 19}, {9, 25}, {9, 28}, {10, 9}, {10, 26}, {12, 25}})},
-        {2027, make(2027, {{1, 1}, {2, 2}, {2, 3}, {2, 4}, {2, 5}, {2, 8}, {2, 9}, {2, 10}, {3, 1}, {4, 5}, {4, 30},
-                           {6, 9}, {9, 15}, {9, 28}, {10, 11}, {10, 25}, {12, 24}})},
+        {2027, make(2027, {{1, 1}, {2, 2}, {2, 3}, {2, 4}, {2, 5}, {2, 8}, {2, 9}, {2, 10}, {3, 1}, {4, 5}, {4, 6}, {4, 30},
+                           {6, 9}, {9, 15}, {9, 28}, {10, 11}, {10, 25}, {12, 24}, {12, 31}})},
     };
     return table;
 }
@@ -190,10 +190,34 @@ std::pair<DateSet, DateSet> parse_twse_holiday_schedule(const nlohmann::ordered_
     };
     std::vector<Row> rows;
     if (payload.is_object()) {
+        // P1-05: locate columns dynamically from TWSE `fields` header when present (fallback to 0, 1, 3).
+        std::size_t idx_name = 0;
+        std::size_t idx_date = 1;
+        std::size_t idx_desc = 3;
+        const auto& fields = pyjson::get(payload, "fields");
+        if (fields.is_array()) {
+            bool found_name = false, found_date = false, found_desc = false;
+            for (std::size_t i = 0; i < fields.size(); ++i) {
+                const std::string f = pyjson::py_str(fields[i]);
+                if (!found_name && (core::text::contains(f, "名稱") || core::text::ascii_lower(f) == "name")) {
+                    idx_name = i;
+                    found_name = true;
+                } else if (!found_date && (core::text::contains(f, "日期") || core::text::ascii_lower(f) == "date")) {
+                    idx_date = i;
+                    found_date = true;
+                } else if (!found_desc && (core::text::contains(f, "說明") || core::text::ascii_lower(f) == "description")) {
+                    idx_desc = i;
+                    found_desc = true;
+                }
+            }
+        }
         const auto& data = pyjson::get(payload, "data");
         if (data.is_array()) {
             for (const auto& r : data) {
-                if (r.is_array() && r.size() >= 2) rows.push_back(Row{pyjson::py_str(r[0]), &r[1], r.size() > 3 ? pyjson::py_str(r[3]) : ""});
+                if (r.is_array() && idx_date < r.size()) {
+                    rows.push_back(Row{idx_name < r.size() ? pyjson::py_str(r[idx_name]) : "", &r[idx_date],
+                                       idx_desc < r.size() ? pyjson::py_str(r[idx_desc]) : ""});
+                }
             }
         }
     } else if (payload.is_array()) {

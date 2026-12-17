@@ -64,9 +64,11 @@ Json fallback_summary(storage::DataStore& store, BrokerType aid, BrokerType acti
         persisted.reset();
     }
     const bool latched = storage::kill_marker_present(store.data_dir(), aid);
-    const bool kill_on = persisted ? (*persisted || latched) : latched;
+    const bool unknown = !persisted.has_value();
+    // R9-17: fail-closed when persisted kill flag is unreadable (aligns with degraded_busy_summary & snapshot summary).
+    const bool kill_on = persisted ? (*persisted || latched) : true;
     const bool mem_only = persisted ? (latched && !*persisted) : latched;
-    const std::string state = mem_only ? "on_memory_only" : (persisted ? (kill_on ? "on" : "off") : "unknown");
+    const std::string state = unknown ? "unknown" : (mem_only ? "on_memory_only" : (kill_on ? "on" : "off"));
     Json a = Json::object();
     a["account_id"] = std::string(core::to_string(aid));
     a["label"] = std::string(default_account_label(aid));
@@ -82,7 +84,7 @@ Json fallback_summary(storage::DataStore& store, BrokerType aid, BrokerType acti
     a["kill_switch"] = kill_on;
     a["kill_switch_in_memory_only"] = mem_only;
     a["kill_switch_state"] = state;
-    a["kill_switch_unknown"] = !persisted && !latched;
+    a["kill_switch_unknown"] = unknown;
     a["has_credentials"] = false;
     a["connected"] = false;
     a["broker_healthy"] = false;
@@ -115,21 +117,34 @@ Json fallback_summary(storage::DataStore& store, BrokerType aid, BrokerType acti
 
 }  // namespace
 
-Json account_summary(storage::DataStore& store, BrokerType aid, BrokerType active, const std::string& now_iso,
-                     std::int64_t fx_raw) {
+Json account_summary_with_ledger(storage::DataStore& store, storage::LedgerDb& ledger, BrokerType aid, BrokerType active,
+                                 const std::string& now_iso, std::int64_t fx_raw, const storage::AppSettings& s,
+                                 bool nonblocking_fallback, storage::LedgerStamp* out_stamp = nullptr) {
     try {
-        storage::LedgerDb& ledger = store.ledger(aid);
-        const storage::AppSettings s = store.settings_for(aid);
-        const storage::PortfolioSnapshot snap = ledger.portfolio_snapshot(now_iso);
+        // R11-21 + R11-22: non-blocking HTTP reads use one read-only DEFERRED MVCC snapshot (zero BEGIN IMMEDIATE write
+        // lock, zero retry sleep) and verify the SQLite mutation stamp did not shift across the locked summary read!
+        const storage::LedgerStamp stamp_before =
+            (nonblocking_fallback && out_stamp != nullptr) ? ledger.mutation_stamp() : storage::LedgerStamp{};
+        const storage::PortfolioSnapshot snap =
+            nonblocking_fallback ? ledger.portfolio_snapshot_readonly(now_iso) : ledger.portfolio_snapshot(now_iso);
         if (!snap.bots.corrupt.empty() || !snap.manual_positions.corrupt.empty()) {  // fail_on_corrupt_bot_or_manual
             const auto& c = !snap.bots.corrupt.empty() ? snap.bots.corrupt.front() : snap.manual_positions.corrupt.front();
-            return fallback_summary(store, aid, active, "Corrupt row in " + c.table + " id=" + c.id + ": " + c.error);
+            const std::string msg = "Corrupt row in " + c.table + " id=" + c.id + ": " + c.error;
+            if (nonblocking_fallback) {
+                const bool k = s.kill_switch || storage::kill_marker_present(store.data_dir(), aid);
+                return degraded_busy_summary(store, aid, active, msg, false, k, false, s.account_label);
+            }
+            return fallback_summary(store, aid, active, msg);
         }
         const auto open_orders = ledger.list_open_orders();
         const auto needs_review = ledger.list_needs_review_orders();
         std::int64_t queued = 0;
         for (const auto& c : ledger.list_compensation_orders_safe().valid) {
             queued += (c.status == core::CompStatus::Queued || c.status == core::CompStatus::RestingLimit) ? 1 : 0;
+        }
+        if (nonblocking_fallback && out_stamp != nullptr) {
+            const storage::LedgerStamp stamp_after = ledger.mutation_stamp();
+            *out_stamp = (stamp_before.valid && stamp_after.valid && stamp_before == stamp_after) ? stamp_after : storage::LedgerStamp{};
         }
         std::int64_t active_bots = 0;
         std::int64_t positions = 0;
@@ -225,9 +240,203 @@ Json account_summary(storage::DataStore& store, BrokerType aid, BrokerType activ
         a["reconciliation_status"] = is_paper_account(aid) ? "paper_simulated" : "unavailable";
         a["db_file"] = storage::utf8_path(store.ledger_path(aid).filename());
         return a;
+    } catch (const storage::SqliteError& e) {
+        if (nonblocking_fallback && e.busy()) throw;  // R11-22: let try_account_summary_nonblocking fall back cleanly!
+        if (nonblocking_fallback) return degraded_busy_summary(store, aid, active, e.what(), false, true, true, s.account_label);
+        return fallback_summary(store, aid, active, e.what());
+    } catch (const std::exception& e) {
+        if (nonblocking_fallback) return degraded_busy_summary(store, aid, active, e.what(), false, true, true, s.account_label);
+        return fallback_summary(store, aid, active, e.what());
+    }
+}
+
+Json account_summary_with_settings(storage::DataStore& store, BrokerType aid, BrokerType active,
+                                   const std::string& now_iso, std::int64_t fx_raw, const storage::AppSettings& s) {
+    try {
+        return account_summary_with_ledger(store, store.ledger(aid), aid, active, now_iso, fx_raw, s, false);
     } catch (const std::exception& e) {
         return fallback_summary(store, aid, active, e.what());
     }
+}
+
+Json account_summary(storage::DataStore& store, BrokerType aid, BrokerType active, const std::string& now_iso,
+                     std::int64_t fx_raw) {
+    try {
+        const storage::AppSettings s = store.settings_for(aid);
+        return account_summary_with_settings(store, aid, active, now_iso, fx_raw, s);
+    } catch (const std::exception& e) {
+        return fallback_summary(store, aid, active, e.what());
+    }
+}
+
+std::optional<Json> try_account_summary_nonblocking(storage::DataStore& store, BrokerType aid, BrokerType active,
+                                                    const std::string& now_iso, std::int64_t fx_raw,
+                                                    int busy_timeout_ms, storage::LedgerStamp* out_stamp) {
+    // R8-25 + R9-15 + R10-14 + R11-21 + R11-22: single-shot lifetime-safe non-blocking acquisition with bounded SQLite
+    // busy_timeout (<= 50 ms) and read-only DEFERRED snapshot, returning nullopt on mutex OR SQLite busy contention!
+    if (out_stamp != nullptr) *out_stamp = {};
+    try {
+        auto h = store.try_acquire_nonblocking(aid, busy_timeout_ms);
+        if (!h) return std::nullopt;
+        const storage::AppSettings s = store.settings_for_acquired(aid, *h->ledger, *h->config, *h->secrets);
+        return account_summary_with_ledger(store, *h->ledger, aid, active, now_iso, fx_raw, s, true, out_stamp);
+    } catch (const storage::SqliteError& e) {
+        if (e.busy()) return std::nullopt;
+        return degraded_busy_summary(store, aid, active, e.what(), false, true, true, {});
+    } catch (const std::exception& e) {
+        return degraded_busy_summary(store, aid, active, e.what(), false, true, true, {});
+    }
+}
+
+Json degraded_busy_summary(storage::DataStore& store, BrokerType aid, BrokerType active, const std::string& err,
+                           bool kill_latched, bool kill_active, bool kill_unknown, const std::string& label) {
+    const bool latched = kill_latched || storage::kill_marker_present(store.data_dir(), aid);
+    const bool kill_on = latched || kill_active || kill_unknown;
+    const bool mem_only = latched && !kill_unknown && !kill_active;
+    Json a = Json::object();
+    a["account_id"] = std::string(core::to_string(aid));
+    a["label"] = label.empty() ? std::string(default_account_label(aid)) : label;
+    a["default_label"] = std::string(default_account_label(aid));
+    a["broker_type"] = std::string(core::to_string(aid));
+    a["market"] = std::string(core::to_string(core::market_of(aid)));
+    a["currency"] = std::string(currency_of(aid));
+    a["is_active"] = aid == active;
+    a["is_live"] = is_live_account(aid);
+    a["is_paper"] = is_paper_account(aid);
+    a["is_simulation"] = storage::codec::is_simulation_account(aid);
+    a["is_monitored_in_background"] = aid != active && !is_paper_account(aid);
+    a["kill_switch"] = kill_on;
+    a["kill_switch_in_memory_only"] = mem_only;
+    a["kill_switch_state"] = kill_unknown ? "unknown" : (mem_only ? "on_memory_only" : (kill_on ? "on" : "off"));
+    a["kill_switch_unknown"] = kill_unknown;
+    a["has_credentials"] = false;
+    a["connected"] = false;
+    a["broker_healthy"] = false;
+    a["broker_account_id"] = "";
+    a["broker_message"] = kill_unknown ? "急停狀態待確認，暫停新委託" : err;
+    a["subscribed_count"] = 0;
+    a["subscription_limit"] = 150;
+    for (const char* k : {"usage_bytes", "usage_limit_bytes", "usage_remaining_bytes"}) a[k] = nullptr;
+    for (const char* k : {"broker_cash_native", "emergency_cash_native", "skimmed_cash_pool_native", "sgov_parked_native"}) a[k] = 0.0;
+    a["holdings_value_native"] = nullptr;
+    a["net_worth_native"] = nullptr;
+    for (const char* k : {"broker_cash_usd", "emergency_cash_usd", "skimmed_cash_pool_usd", "sgov_parked_usd"}) a[k] = 0.0;
+    a["holdings_value_usd"] = nullptr;
+    a["net_worth_usd"] = nullptr;
+    a["valuation_uses_cost_fallback"] = false;
+    a["valuation_stale"] = true;
+    a["valuation_as_of"] = nullptr;
+    a["balance_unconfirmed"] = false;
+    a["corrupt_etfs_count"] = 0;
+    a["valuation_incomplete"] = true;
+    for (const char* k : {"bots_count", "active_bots_count", "custom_etfs_count", "positions_count", "open_orders_count",
+                          "needs_review_count", "pending_signals_count", "queued_compensation_count"}) {
+        a[k] = 0;
+    }
+    a["reconciliation_status"] = "unavailable";
+    a["db_file"] = storage::utf8_path(store.ledger_path(aid).filename());
+    a["summary_error"] = err;
+    return a;
+}
+
+Json account_summary_from_snapshot(storage::DataStore& store, BrokerType aid, BrokerType active,
+                                   const AccountSummarySnapshotInput& in, std::int64_t fx_raw) {
+    std::int64_t active_bots = 0;
+    std::int64_t positions = 0;
+    Money holdings;
+    bool cost_fallback = false;
+    const auto value_at_cost = [&](core::Shares shares, Px avg, Money tcb) {
+        if (!shares.is_positive()) return;
+        cost_fallback = true;
+        if (tcb.is_positive()) holdings += round2(tcb);
+        else if (avg.is_positive()) holdings += cost_value(shares, avg);
+    };
+    if (in.bots != nullptr) {
+        for (const auto& b : *in.bots) {
+            if (!b.is_paused && b.status != core::BotStatus::Paused) ++active_bots;
+            if (b.total_shares.is_positive()) ++positions;
+            if (b.custom_etf_id) {
+                for (const auto& c : b.etf_constituents) value_at_cost(c.shares, c.avg_cost, c.total_cost_basis);
+            } else if (b.total_shares.is_positive()) {
+                value_at_cost(b.total_shares, b.avg_cost, Money{});
+            }
+        }
+    }
+    if (in.manual_positions != nullptr) {
+        for (const auto& m : *in.manual_positions) {
+            if (m.shares.is_positive()) {
+                ++positions;
+                value_at_cost(m.shares, m.avg_cost, Money{});
+            }
+        }
+    }
+    if (in.custom_etfs != nullptr) {
+        for (const auto& e : *in.custom_etfs) {
+            for (const auto& c : e.constituents) {
+                if (c.shares.is_positive()) ++positions;
+                value_at_cost(c.shares, c.avg_cost, c.total_cost_basis);
+            }
+        }
+    }
+    holdings = round2(holdings);
+    const auto& p = in.pools;
+    const Money net = round2(p.emergency_cash_usd + p.broker_cash_usd + p.sgov_parked_usd + p.skimmed_cash_pool_usd + holdings);
+    // R8-28: fail-closed when kill_flag_unknown or kill_switch_active is true (never render kill_switch=false on read err!).
+    const bool kill_on = in.kill_switch_active || in.kill_switch_persisted || in.kill_latched || in.kill_flag_unknown;
+    const bool mem_only = in.kill_latched && !in.kill_switch_persisted && !in.kill_flag_unknown;
+    Json a = Json::object();
+    a["account_id"] = std::string(core::to_string(aid));
+    a["label"] = in.label.empty() ? std::string(default_account_label(aid)) : in.label;
+    a["default_label"] = std::string(default_account_label(aid));
+    a["broker_type"] = std::string(core::to_string(aid));
+    a["market"] = std::string(core::to_string(core::market_of(aid)));
+    a["currency"] = std::string(currency_of(aid));
+    a["is_active"] = aid == active;
+    a["is_live"] = is_live_account(aid);
+    a["is_paper"] = is_paper_account(aid);
+    a["is_simulation"] = storage::codec::is_simulation_account(aid);
+    a["is_monitored_in_background"] = false;
+    a["kill_switch"] = kill_on;
+    a["kill_switch_in_memory_only"] = mem_only;
+    a["kill_switch_state"] = in.kill_flag_unknown ? "unknown" : (mem_only ? "on_memory_only" : (kill_on ? "on" : "off"));
+    a["kill_switch_unknown"] = in.kill_flag_unknown;
+    a["has_credentials"] = is_paper_account(aid) || in.connected;
+    a["connected"] = in.connected;
+    a["broker_healthy"] = in.broker_healthy;
+    a["broker_account_id"] = "";
+    a["broker_message"] = in.kill_flag_unknown ? "急停狀態待確認，暫停新委託" : "";
+    a["subscribed_count"] = 0;
+    a["subscription_limit"] = 150;
+    for (const char* k : {"usage_bytes", "usage_limit_bytes", "usage_remaining_bytes"}) a[k] = nullptr;
+    a["broker_cash_native"] = money2(p.broker_cash_usd);
+    a["emergency_cash_native"] = money2(p.emergency_cash_usd);
+    a["skimmed_cash_pool_native"] = money2(p.skimmed_cash_pool_usd);
+    a["sgov_parked_native"] = money2(p.sgov_parked_usd);
+    a["holdings_value_native"] = money(holdings);
+    a["net_worth_native"] = money(net);
+    a["broker_cash_usd"] = money2(to_usd(p.broker_cash_usd, aid, fx_raw));
+    a["emergency_cash_usd"] = money2(to_usd(p.emergency_cash_usd, aid, fx_raw));
+    a["skimmed_cash_pool_usd"] = money2(to_usd(p.skimmed_cash_pool_usd, aid, fx_raw));
+    a["sgov_parked_usd"] = money2(to_usd(p.sgov_parked_usd, aid, fx_raw));
+    a["holdings_value_usd"] = money2(to_usd(holdings, aid, fx_raw));
+    a["net_worth_usd"] = money2(to_usd(net, aid, fx_raw));
+    a["valuation_uses_cost_fallback"] = cost_fallback;
+    a["valuation_stale"] = in.valuation_stale;
+    a["valuation_as_of"] = nullptr;
+    a["balance_unconfirmed"] = storage::codec::is_pools_unconfirmed(p, storage::codec::is_simulation_account(aid));
+    a["corrupt_etfs_count"] = 0;
+    a["valuation_incomplete"] = false;
+    a["bots_count"] = in.bots != nullptr ? in.bots->size() : 0U;
+    a["active_bots_count"] = active_bots;
+    a["custom_etfs_count"] = in.custom_etfs != nullptr ? in.custom_etfs->size() : 0U;
+    a["positions_count"] = positions;
+    a["open_orders_count"] = in.open_orders_count;
+    a["needs_review_count"] = in.needs_review_count;
+    a["pending_signals_count"] = 0;
+    a["queued_compensation_count"] = in.queued_compensation_count;
+    a["reconciliation_status"] = is_paper_account(aid) ? "paper_simulated" : "unavailable";
+    a["db_file"] = storage::utf8_path(store.ledger_path(aid).filename());
+    return a;
 }
 
 // --------------------------------------------------------------------------------------- global live summary

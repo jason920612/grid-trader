@@ -12,9 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import main as main_mod
+from backend.tests.live_identity import SyntheticBrokerAdapter
 from backend.brokers.base import (
     BrokerAccountBalance,
-    BrokerAdapter,
     BrokerConnectionStatus,
     BrokerOrderRequest,
     BrokerOrderResult,
@@ -41,7 +41,7 @@ from backend.models import (
 from backend.notifier import format_event_telegram_html
 
 
-class FakeLiveAsyncBroker(BrokerAdapter):
+class FakeLiveAsyncBroker(SyntheticBrokerAdapter):
     """Deterministic non-paper async broker for testing Custom ETF live fills, unknown outcomes, and reconciliation."""
 
     broker_type = "shioaji_live"
@@ -115,6 +115,7 @@ class FakeLiveAsyncBroker(BrokerAdapter):
         bid = f"SJ-{len(self.submitted_orders) + 1:04d}"
         self.submitted_orders.append((bid, req))
         self.statuses[bid] = BrokerOrderUpdate(
+            account_identity=self.order_account_identity(),
             broker_order_id=bid,
             symbol=req.symbol,
             action=req.action,
@@ -137,7 +138,8 @@ class FakeLiveAsyncBroker(BrokerAdapter):
     def cancel_order(self, broker_order_id: str) -> tuple[bool, str]:
         self.cancelled_ids.append(broker_order_id)
         if broker_order_id in self.statuses:
-            self.statuses[broker_order_id].status = "cancelled"
+            cancelled = self.statuses[broker_order_id]
+            cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
         return True, "Cancelled"
 
     def get_order_status(self, broker_order_id: str) -> BrokerOrderUpdate | None:
@@ -175,7 +177,7 @@ def _make_live_engine(
     eng = StrategyEngine(db, md, auto_connect=False)
     broker = FakeLiveAsyncBroker(quotes)
     broker.cash_balance = cash
-    eng.broker = broker
+    broker.attach(eng)
     # Bypass RTH clock check so tests run deterministically 24/7
     eng._must_queue_for_rth = lambda session=None: False  # type: ignore[method-assign]
     return eng, broker
@@ -452,7 +454,7 @@ def test_live_async_fills_rebalance_cash_guard_reconcile_and_manual_resolve_reve
         updated_at="2026-12-03T12:00:00+00:00",
     )
     eng.db.save_order(unk_ord)
-    eng.resolve_review_order(
+    marked = eng.resolve_review_order(
         "ord-etf-unk",
         action="mark_filled",
         fill_price=120.0,
@@ -465,7 +467,7 @@ def test_live_async_fills_rebalance_cash_guard_reconcile_and_manual_resolve_reve
     assert eng.db.get_pools().broker_cash_usd == pytest.approx(10_000.0 - 361.0, abs=0.05)
 
     # Reverse the manual fill -> restores exact shares & cash, returns order to needs_review!
-    eng.reverse_manual_fill("ord-etf-unk", note="mistake")
+    eng.reverse_manual_fill("ord-etf-unk", note="mistake", expected_revision=marked["order"]["review_revision"])
     nvda_rev = next(c.shares for c in eng.db.get_custom_etf(etf["id"]).constituents if c.symbol == "NVDA")
     assert nvda_rev == nvda_before
     assert eng.db.get_pools().broker_cash_usd == pytest.approx(10_000.0, abs=0.05)
@@ -591,7 +593,7 @@ def test_mid_basket_unknown_kill_timeout_and_idempotent_replay(tmp_path: Path) -
 
     # Cross-ETF reuse of same idempotency key is rejected!
     etf2 = eng.create_custom_etf(_chips_create_req("USCHIPS2"), idempotency_key="abort-create-002")
-    with pytest.raises(ValueError, match="X-Idempotency-Key"):
+    with pytest.raises(ValueError, match="此下單請求識別碼已被其他自組 ETF 或委託使用"):
         eng.trade_custom_etf(
             etf2["id"],
             TradeCustomETFRequest(action="BUY", budget_usd=4_000.0),
@@ -861,7 +863,7 @@ def test_r1_p1_2_aborted_basket_reports_all_unattempted_legs_and_replay_preserve
     # P3-2: Spot order MUST reject key already used by Custom ETF trade!
     from backend.models import SpotOrderRequest
 
-    with pytest.raises(ValueError, match="X-Idempotency-Key"):
+    with pytest.raises(ValueError, match="此下單請求識別碼已被其他操作或自組 ETF 使用，請重新發起下單"):
         eng.place_spot_order(
             SpotOrderRequest(symbol="NVDA", action="BUY", order_type="LMT", limit_price=100.0, quantity=1),
             idempotency_key="basket01",
@@ -1015,7 +1017,8 @@ def test_r1_p2_2_p2_3_p2_4_p2_5_p2_8_p2_9_nav_pnl_tentative_budget_and_lock(
     broker_l.statuses[bid0].filled_qty = qty0
     broker_l.statuses[bid0].avg_fill_price = 305.0
     broker_l.statuses[bid0].price_is_tentative = True
-    broker_l.statuses[bid1].status = "cancelled"
+    cancelled = broker_l.statuses[bid1]
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     eng_l.sync_broker_orders()
     with pytest.raises(ValueError, match="成交均價"):
         eng_l.delete_custom_etf(etf_l["id"], transfer_shares_to_manual=True)
@@ -1139,7 +1142,7 @@ def test_r2_closed_market_nav_weight_edit_lazy_seed_rebase_and_tentative_rollove
     assert tr3["etf"]["nav_verified"] is True
     assert tr3["etf"]["base_prices"] == {"NVDA": 200.0, "AVGO": 150.0}
 
-    # --- R2-4: Prior-day tentative order no longer listed by broker auto-finalizes & unblocks delete! ---
+    # --- R2-4: Missing details keep the prior-day price tentative and deletion blocked. ---
     eng4, broker4 = _make_live_engine(tmp_path / "r2_tent", {"NVDA": 100.0, "AVGO": 100.0}, cash=20_000.0)
     etf4 = eng4.create_custom_etf(
         CreateCustomETFRequest(
@@ -1181,12 +1184,12 @@ def test_r2_closed_market_nav_weight_edit_lazy_seed_rebase_and_tentative_rollove
         updated_at="2025-01-10T15:00:00+00:00",
     )
     eng4.db.save_order(old_tent)
-    # Broker no longer lists SJ-OLD-99 -> sync_broker_orders auto-finalizes it & delete succeeds!
     evs4 = eng4.sync_broker_orders()
-    assert any(e.get("event") == "order_tentative_finalized" for e in evs4)
+    assert any(e.get("event") == "order_needs_review" for e in evs4)
     refreshed_old = eng4.db.get_order_by_id("ord-old-tent")
-    assert refreshed_old is not None and refreshed_old.tentative_fill_price is False
-    assert eng4.delete_custom_etf(etf4["id"]) is True
+    assert refreshed_old is not None and refreshed_old.tentative_fill_price
+    with pytest.raises(ValueError, match="待確認最終成交均價"):
+        eng4.delete_custom_etf(etf4["id"])
 
     # --- R2 P3-2: BUY tentative price correction after shares were already sold updates realized PnL! ---
     eng5, broker5 = _make_live_engine(tmp_path / "r2_buycorr", {"NVDA": 100.0, "AVGO": 100.0}, cash=20_000.0)
@@ -1212,7 +1215,8 @@ def test_r2_closed_market_nav_weight_edit_lazy_seed_rebase_and_tentative_rollove
     broker5.statuses[bid_nvda].filled_qty = qty_nvda
     broker5.statuses[bid_nvda].avg_fill_price = 100.0
     broker5.statuses[bid_nvda].price_is_tentative = True
-    broker5.statuses[bid_avgo].status = "cancelled"
+    cancelled = broker5.statuses[bid_avgo]
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     eng5.sync_broker_orders()
     # Now sell all NVDA shares BEFORE BUY price finalizes!
     tr5_sell = eng5.trade_custom_etf(
@@ -1510,7 +1514,7 @@ def test_custom_etf_kbars_live_mode_never_fabricates_and_partial_constituent_ren
     assert any("TSM" in w for w in res_part["warnings"])
 
 
-def test_custom_etf_theme_kbars_preview_and_http_endpoints(tmp_path: Path) -> None:
+def test_custom_etf_theme_kbars_preview_and_http_endpoints(tmp_path: Path, monkeypatch) -> None:
     """Verify preset bipartisan theme K-line preview (base 100 at display start), offline paper simulated
     fallback, and FastAPI endpoints (`/api/custom-etfs/themes/{id}/kbars` & `/api/custom-etfs/{id}/kbars`)!
     """
@@ -1529,7 +1533,8 @@ def test_custom_etf_theme_kbars_preview_and_http_endpoints(tmp_path: Path) -> No
     assert theme_res["stats"]["max_drawdown_pct"] <= 0.0
     assert eng.get_bipartisan_theme_kbars("nonexistent_theme", days=30) is None
 
-    # HTTP route checks via FastAPI TestClient
+    # Exercise the same offline ledger through HTTP, independent of the machine's market-data settings.
+    monkeypatch.setattr(main_mod, "_resolve_account", lambda request: (eng.db, eng, eng.market_data))
     client = TestClient(main_mod.app)
     r404_theme = client.get("/api/custom-etfs/themes/does-not-exist/kbars?days=30")
     assert r404_theme.status_code == 404
@@ -2190,7 +2195,7 @@ def test_phase6_r3_p2_persistent_splits_restart_rebase_guard_legacy_migration_an
     broker_leg = FakeLiveAsyncBroker(
         {"NVDA": 120.0, "AVGO": 100.0}, default_timestamp="2027-02-10T16:00:00+00:00"
     )
-    eng_leg.broker = broker_leg
+    broker_leg.attach(eng_leg)
     pools_leg = db_leg.get_pools()
     pools_leg.broker_cash_usd = 50_000.0
     db_leg.save_pools(pools_leg)
@@ -3776,8 +3781,8 @@ def test_custom_etf_offhours_audit_r1_regressions(tmp_path, monkeypatch):
     assert b1_comps[0] is not None and b1_comps[0].status == "executed"
     assert b1_comps[1] is not None and b1_comps[1].status == "failed"
     for c_rem in b1_comps[2:]:
-        assert c_rem is not None and c_rem.status == "failed"
-        assert "狀態不明" in (c_rem.resolution_note or "")
+        assert c_rem is not None and c_rem.status == "queued" and c_rem.wait_code == "basket_reconcile"
+        assert "對帳中" in (c_rem.resolution_note or "")
     # Basket 2 BUY legs remain held in queued (not sent while unknown order exists!)
     b2_comps = [db4.get_compensation_order(lg["compensation_id"]) for lg in q4_b2["legs"]]
     assert all(c is not None and c.status == "queued" for c in b2_comps)
@@ -3877,11 +3882,8 @@ def test_custom_etf_offhours_audit_r1_regressions(tmp_path, monkeypatch):
     assert eng6._get_staged_buy_reserved_usd() == 0.0
 
 
-def test_custom_etf_offhours_audit_r2_exception_abort_never_resurrected(tmp_path):
-    """Opus 5.5 Round 2 P3-1 regression: when leg 2 fails via exception during `place_order` OR
-    post-submit `save_order` (both RuntimeError and sqlite3.OperationalError), legs 3..5 MUST
-    permanently stay `failed` and NEVER be overwritten back to `queued` or sent on a subsequent tick!
-    """
+def test_custom_etf_offhours_audit_r2_exception_pause_requires_broker_proof(tmp_path):
+    """After a send exception, a local status edit alone must not release the paused siblings."""
     import sqlite3
 
     syms5 = ["NVDA", "AVGO", "TSM", "TXN", "MSFT"]
@@ -3949,14 +3951,14 @@ def test_custom_etf_offhours_audit_r2_exception_abort_never_resurrected(tmp_path
         eng_x.get_market_session = lambda: _frozen_session("rth_open", "2026-12-04")  # type: ignore[method-assign]
         eng_x.process_compensation_queue(force_simulate_open=True)
 
-        # Immediately after the fault: ONLY NVDA & AVGO hit place_order; legs 3..5 MUST be `failed` (NOT `queued`)!
+        # Only NVDA and AVGO should reach the broker.
         assert sent_syms == ["NVDA", "AVGO"], f"{name}: unexpected sent_syms={sent_syms}"
         comps_after = [db_x.get_compensation_order(lg["compensation_id"]) for lg in q_x["legs"]]
         assert comps_after[0] is not None and comps_after[0].status == "executed", f"{name}: leg 1"
         assert comps_after[1] is not None and comps_after[1].status == "failed", f"{name}: leg 2"
         for idx_rem, c_rem in enumerate(comps_after[2:], start=3):
-            assert c_rem is not None and c_rem.status == "failed", (
-                f"{name}: leg {idx_rem} resurrected to {c_rem.status if c_rem else None}"
+            assert c_rem is not None and c_rem.status == "queued" and c_rem.wait_code == "basket_reconcile", (
+                f"{name}: leg {idx_rem} expected pause, found {c_rem.status if c_rem else None}"
             )
 
         # Now resolve AVGO's pending_submit order (e.g. operator marks cancelled) and run ANOTHER tick!
@@ -3966,10 +3968,10 @@ def test_custom_etf_offhours_audit_r2_exception_abort_never_resurrected(tmp_path
                 db_x.save_order(ord_r)
 
         eng_x.process_compensation_queue(force_simulate_open=True)
-        # Legs 3..5 MUST STILL NEVER be sent and MUST STILL be `failed`!
+        # A status edit without broker evidence cannot release the basket.
         assert sent_syms == ["NVDA", "AVGO"], f"{name}: resurrected and sent on next tick: {sent_syms}"
         for idx_rem, c_rem in enumerate([db_x.get_compensation_order(lg["compensation_id"]) for lg in q_x["legs"][2:]], start=3):
-            assert c_rem is not None and c_rem.status == "failed", f"{name}: leg {idx_rem} changed after next tick"
+            assert c_rem is not None and c_rem.status == "queued" and c_rem.wait_code == "basket_reconcile", f"{name}: leg {idx_rem} changed after next tick"
 
 
 def test_custom_etf_offhours_audit_r3_resting_sell_abort_save_fails(tmp_path):
@@ -4052,17 +4054,16 @@ def test_custom_etf_offhours_audit_r3_resting_sell_abort_save_fails(tmp_path):
 
         db_r.save_compensation_order = _flaky_save_comp  # type: ignore[method-assign]
 
-        # Tick 1: ONLY leg 1 (NVDA) reaches place_order; remaining 4 legs are stopped by in-memory aborted_etf_baskets!
+        # Tick 1: ONLY leg 1 (NVDA) reaches place_order; remaining 4 legs are stopped by in-memory paused_etf_baskets!
         eng_r.process_compensation_queue(force_simulate_open=True)
         assert sent_syms == ["NVDA"], f"{name}: tick 1 sent extra resting legs: {sent_syms}"
 
-        # Tick 2 (DB lock cleared): _recover_stuck_processing_compensations repairs leg 1 & aborts legs 2..5 in DB!
+        # Tick 2 (DB lock cleared): _recover_stuck_processing_compensations repairs leg 1 and pauses legs 2..5 in the DB.
         eng_r.process_compensation_queue(force_simulate_open=True)
         assert sent_syms == ["NVDA"], f"{name}: tick 2 sent extra resting legs: {sent_syms}"
         comps_final = [db_r.get_compensation_order(lg["compensation_id"]) for lg in q_sell["legs"]]
-        assert all(c is not None and c.status == "failed" for c in comps_final), (
-            f"{name}: expected all failed, got {[c.status if c else None for c in comps_final]}"
-        )
+        assert comps_final[0].status == "failed" and comps_final[0].wait_code == "unknown_reconcile"
+        assert all(c.status == "queued" and c.wait_code == "basket_reconcile" for c in comps_final[1:])
 
 
 def test_custom_etf_offhours_audit_r4_double_save_failure_both_loops(tmp_path):
@@ -4176,7 +4177,7 @@ def test_custom_etf_offhours_audit_r4_double_save_failure_both_loops(tmp_path):
                 f"{loop_kind}/{exc_name} tick 2 leaked legs: {sent_syms}"
             )
 
-            # Tick 3: DB lock cleared -> recovery finalizes leg 2 & marks legs 3..5 `failed`, zero extra sends!
+            # Recovery finalizes leg 2 and pauses legs 3..5.
             run_tick()
             assert [s for s in sent_syms if s in syms5] == ["NVDA", "AVGO"], (
                 f"{loop_kind}/{exc_name} tick 3 leaked legs: {sent_syms}"
@@ -4184,7 +4185,7 @@ def test_custom_etf_offhours_audit_r4_double_save_failure_both_loops(tmp_path):
             comps_a = [db_r.get_compensation_order(lg["compensation_id"]) for lg in q_a["legs"]]
             assert comps_a[0] is not None and comps_a[0].status == "executed"
             for idx_f, cf in enumerate(comps_a[1:], start=2):
-                assert cf is not None and cf.status == "failed", (
+                assert cf is not None and cf.status == ("failed" if idx_f == 2 else "queued"), (
                     f"{loop_kind}/{exc_name} leg {idx_f}: {cf.status if cf else None}"
                 )
             comps_b = [db_r.get_compensation_order(lg["compensation_id"]) for lg in q_b["legs"]]

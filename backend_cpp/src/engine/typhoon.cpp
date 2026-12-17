@@ -1,4 +1,5 @@
 // GridTrader route C - M4-B Taiwan typhoon / unexpected exchange closure guard (see typhoon.hpp).
+#include "engine/tw_schedule.hpp"
 #include "engine/typhoon.hpp"
 
 #include "engine/close_out.hpp"
@@ -12,11 +13,6 @@ namespace gt::engine {
 namespace {
 
 using market::TwOpenState;
-
-std::string mmdd(const core::CivilDate& d) {
-    const std::string iso = core::to_iso(d);
-    return iso.substr(5, 2) + "/" + iso.substr(8, 2);
-}
 
 Json kv_json(EngineContext& ctx, const std::string& key) {
     std::optional<std::string> raw;
@@ -289,7 +285,8 @@ std::pair<std::int64_t, std::string> roll_forward_queued_reservations(EngineCont
             r["scheduled"] = c.scheduled_open_tw;
             rolled.push_back(std::move(r));
             c.target_et_date = nxt_s;
-            c.scheduled_open_tw = mmdd(nxt) + " 08:30（休市順延）";
+            c.scheduled_open_tw = tw_scheduled_open_for_date(core::to_taipei(ctx.now_ms()).local.date, nxt_s,
+                                                              tw_comp_open_time(c)) + "（休市順延）";
             if (c.rested_et_date && *c.rested_et_date <= closed_s) {
                 c.rested_et_date.reset();
                 c.rested_during_real_rth = false;
@@ -332,7 +329,7 @@ std::int64_t restore_reservations_rolled_by_closure(EngineContext& ctx, const co
             if (!c || (c->status != core::CompStatus::Queued && c->status != core::CompStatus::RestingLimit)) continue;
             if (!nxt.empty() && c->target_et_date.value_or("") != nxt) continue;  // moved since: never touched
             c->target_et_date = core::to_iso(day);
-            c->scheduled_open_tw = mmdd(day) + " 盤中（撤銷誤判休市，今日恢復執行）";
+            c->scheduled_open_tw = scheduled_open(*c, true, ctx.now_ms(), {}) + "（撤銷誤判休市，今日恢復執行）";
             ctx.db().save_compensation_order(*c, ctx.now_iso());
             ++restored;
         }

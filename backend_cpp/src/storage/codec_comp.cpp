@@ -33,6 +33,7 @@ QueuedCompensationOrder decode_comp(const Json& j) {
     c.quantity = r.shares("quantity");
     c.planned_exec_qty = r.opt_shares("planned_exec_qty");
     c.budget_cap_usd = r.dec<Money>("budget_cap_usd", Money{});
+    c.basket_budget_usd = r.opt_dec<Money>("basket_budget_usd");
     c.original_trigger_price = r.dec<Px>("original_trigger_price");
     c.max_chase_pct = r.dec<Ratio>("max_chase_pct", c.max_chase_pct);
     c.max_drop_pct = r.dec<Ratio>("max_drop_pct", c.max_drop_pct);
@@ -74,6 +75,7 @@ Json encode_comp(const QueuedCompensationOrder& c) {
     w.boolean("is_gap_fill", c.is_gap_fill).integer("retry_count", c.retry_count);
     w.opt_str("next_retry_at", c.next_retry_at).boolean("is_trailing_stop", c.is_trailing_stop);
     w.shares("quantity", c.quantity).opt_shares("planned_exec_qty", c.planned_exec_qty);
+    if (c.basket_budget_usd) w.dec("basket_budget_usd", *c.basket_budget_usd);
     w.dec("budget_cap_usd", c.budget_cap_usd).dec("original_trigger_price", c.original_trigger_price);
     w.dec("max_chase_pct", c.max_chase_pct).dec("max_drop_pct", c.max_drop_pct);
     w.opt_dec("max_buy_limit_price", c.max_buy_limit_price).opt_dec("min_sell_floor_price", c.min_sell_floor_price);

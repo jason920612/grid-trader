@@ -11,8 +11,8 @@
 //   restore    a row is put back to `queued` ONLY when zero orders exist for it (else finalized: no duplicate send).
 //   waiting    a pre-submit block (quote not ready, band, same-day lock, broker reconnecting, disposition reserve
 //              failed ...) never kills the intent: re-queued with a retry time, notified once then every 30 minutes.
-//   rejected   a definite broker rejection ends the intent only for an unexplained (`other`) category; temporary ones
-//              re-queue after 60-300 s with the rejected rows detached (comp_id cleared, idempotency key marked).
+//   rejected   allow at most three retries for transient refusals. Permanent refusals stop the remaining
+//              split. If every child was rejected, detach the rows and requeue the same item atomically.
 //   recovery   a `processing` row left by an interrupted run is repaired (finalized or re-queued) - never re-sent.
 #pragma once
 
@@ -26,6 +26,10 @@
 namespace gt::engine {
 
 enum class RestoreOutcome : std::uint8_t { Restored, Finalized, FinalizedUnknown, Error };
+
+// Re-read the row and its cancellation lineage together. A retired intent cannot be claimed or requeued.
+bool claim_active_compensation(EngineContext& ctx, const std::string& id);
+bool check_processing_compensation(EngineContext& ctx, const std::string& id);
 
 std::vector<storage::OrderRecord> orders_for_comp(EngineContext& ctx, const std::string& comp_id);
 // The first order linked to the row that is not a deferred unsent rollback.
@@ -41,6 +45,9 @@ RestoreOutcome restore_or_finalize(EngineContext& ctx, storage::QueuedCompensati
 RestoreOutcome requeue_waiting(EngineContext& ctx, storage::QueuedCompensationOrder& item, const std::string& note, std::int64_t delay_sec,
                                const std::optional<std::string>& wait_code = std::nullopt);
 std::optional<EngineEvent> notify_waiting_throttled(EngineContext& ctx, const storage::QueuedCompensationOrder& item, const std::string& why);
+std::optional<std::int64_t> rejection_retry_delay(const storage::QueuedCompensationOrder& item,
+                                                   core::RejectCategory category, bool protective = false);
+bool rejection_cooling_down(EngineContext& ctx, const storage::QueuedCompensationOrder& item);
 bool requeue_after_broker_reject(EngineContext& ctx, storage::QueuedCompensationOrder& item, const std::string& message, core::Action side,
                                  core::RejectCategory category, bool allow_counting_retry = false);
 std::vector<EngineEvent> recover_stuck_processing(EngineContext& ctx, bool* out_had_errors = nullptr);

@@ -6,7 +6,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace gt::feeds {
 namespace {
@@ -26,10 +28,22 @@ public:
     }
     bool string(FeedJson::string_t& v) { return dom_.string(v); }
     bool binary(FeedJson::binary_t& v) { return dom_.binary(v); }
-    bool start_object(std::size_t n) { return ++depth_ <= max_depth_ && dom_.start_object(n); }
-    bool key(FeedJson::string_t& k) { return dom_.key(k); }
+    bool start_object(std::size_t n) {
+        if (++depth_ > max_depth_) return false;
+        obj_keys_.emplace_back();
+        return dom_.start_object(n);
+    }
+    bool key(FeedJson::string_t& k) {
+        // P1-14: reject duplicate JSON object keys (ambiguous wire fields fail closed instead of last-wins).
+        if (!obj_keys_.empty() && !obj_keys_.back().insert(k).second) {
+            error_ = "duplicate JSON key: " + k;
+            return false;
+        }
+        return dom_.key(k);
+    }
     bool end_object() {
         --depth_;
+        if (!obj_keys_.empty()) obj_keys_.pop_back();
         return dom_.end_object();
     }
     bool start_array(std::size_t n) { return ++depth_ <= max_depth_ && dom_.start_array(n); }
@@ -48,6 +62,7 @@ private:
     Dom dom_;
     int max_depth_;
     int depth_{0};
+    std::vector<std::set<std::string>> obj_keys_;
     std::string error_;
 };
 

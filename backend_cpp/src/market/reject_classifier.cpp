@@ -25,7 +25,8 @@ const std::array<KeywordRule, 8>& rules() {
         {RC::CaExpired, {"憑證過期", "憑證已過期", "ca expired", "certificate expired", "caexpired"}},
         {RC::SystemMaintenance, {"系統維護", "維護中", "maintenance", "http 503"}},
         {RC::RateLimited,
-         {"過於頻繁", "頻率限制", "流量限制", "too many requests", "rate limit", "throttl", "http 429"}},
+         {"過於頻繁", "頻率限制", "流量限制", "too many requests", "rate limit", "throttl", "http 429",
+          "覆蓋同步", "同步降級", "連線降級", "重連對帳", "尚未就緒", "尚未完成連線", "連線已中斷"}},
         {RC::DispositionPrepayRequired, {"處置", "預收", "全額交割", "prepay", "disposition"}},
         {RC::InsufficientSellableQty,
          {"庫存不足", "可賣股數不足", "股數不足", "餘股不足", "現股不足", "賣出股數超過", "insufficient position",
@@ -37,8 +38,8 @@ const std::array<KeywordRule, 8>& rules() {
          {"漲跌停", "漲停", "跌停", "超出價格", "價格超出", "price limit", "price band", "limit up", "limit down",
           "out of price range"}},
         {RC::MarketClosed,
-         {"非交易時間", "非交易時段", "未開盤", "已收盤", "休市", "市場關閉", "暫停交易", "停止交易", "market closed",
-          "market is closed", "not in trading", "outside trading"}},
+         {"非交易時間", "非交易時段", "未開盤", "已收盤", "休市", "市場關閉", "暫停交易", "停止交易", "停牌", "halt",
+          "market closed", "market is closed", "not in trading", "outside trading"}},
     }};
     return kRules;
 }
@@ -70,7 +71,7 @@ RejectCategory classify_rejection(std::string_view message, std::string_view err
     const std::string code = core::text::ascii_lower(core::text::py_strip(error_code));
     if (code == "system_maintenance") return RC::SystemMaintenance;
     if (code == "ca_expired") return RC::CaExpired;
-    if (code == "rate_limited") return RC::RateLimited;
+    if (code == "rate_limited" || code == "broker_unhealthy") return RC::RateLimited;
     if (code == "closing_auction_restricted" || code == "market_closed") return RC::MarketClosed;
     const std::string txt = core::text::ascii_lower(core::text::py_strip(message));
     if (txt.empty()) return RC::Other;

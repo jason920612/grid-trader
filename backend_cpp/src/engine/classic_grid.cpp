@@ -11,6 +11,7 @@
 #include "engine/order_cancel.hpp"
 #include "engine/order_guards.hpp"
 #include "engine/reservations.hpp"
+#include "engine/tentative_price.hpp"
 #include "market/tick_size.hpp"
 #include "storage/codec_bot.hpp"
 #include "storage/codec_common.hpp"
@@ -499,6 +500,7 @@ Json extract_classic_grid_profit(EngineContext& ctx, const std::string& bot_id,
     if (bot->strategy_type != storage::StrategyType::ClassicGrid || !bot->classic_grid) {
         throw EngineError("僅普通網格（Classic Grid）支援提取網格套利資金");
     }
+    assert_no_pending_price_finalization(ctx, bot_id, {}, false, "普通網格機器人");
     const auto& cg = *bot->classic_grid;
     const Money bot_withdrawable = r2(max_money(cg.realized_grid_profit_usd - cg.extracted_profit_usd, Money{}));
     if (!bot_withdrawable.is_positive()) {
@@ -654,7 +656,7 @@ Money classic_grid_waiting_buy_reserve(EngineContext& ctx, const storage::AppSet
     if (bot.strategy_type != storage::StrategyType::ClassicGrid || !bot.classic_grid) return Money{};
     const auto& cg = *bot.classic_grid;
     if (cg.exit_active || !cg.per_grid_shares.is_positive()) return Money{};
-    const auto safe_orders = ctx.db().list_reserved_orders_safe();
+    const auto safe_orders = ctx.db().list_reserved_orders_safe(true);
     if (!safe_orders.corrupt.empty()) {
         throw storage::codec::CodecError("orders 資料表存在損毀列（" + safe_orders.corrupt.front().id + "），無法安全計算普通網格預留資金");
     }
@@ -666,7 +668,7 @@ Money classic_grid_waiting_buy_reserve(EngineContext& ctx, const storage::AppSet
     for (const auto& o : safe_orders.valid) {
         if (o.bot_id.value_or("") != bot.id || o.action != core::Action::Buy) continue;
         if (o.leg_type == storage::LegType::Tranche) open_buy_levels.insert(o.leg_index);
-        const Shares rem = remaining(o);
+        const Shares rem = reserved_quantity(ctx, o);
         if (!rem.is_positive()) continue;
         if (const auto unit = buy_reserve_unit_price(ctx, o)) {
             FeeArgs fa;

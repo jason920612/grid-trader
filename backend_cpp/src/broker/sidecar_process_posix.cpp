@@ -10,6 +10,7 @@
 #include "broker/sidecar_process.hpp"
 
 #include "broker/sidecar_process_internal.hpp"
+#include "broker/sidecar_environment.hpp"
 #include "core/crypto.hpp"
 
 #include <cerrno>
@@ -129,9 +130,9 @@ tl::expected<SidecarEndpoint, std::string> SidecarProcess::start() {
     argv.push_back(nullptr);
     std::vector<std::string> env_s;
     for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
-        const std::string kv(*e);
-        if (kv.rfind("MALLOC_ARENA_MAX=", 0) == 0 || kv.rfind("SJ_LOG_PATH=", 0) == 0) continue;
-        env_s.push_back(kv);
+        const std::string_view kv(*e);
+        const auto sep = kv.find('=');
+        if (sep != kv.npos && detail::allowed_sidecar_variable(kv.substr(0, sep))) env_s.emplace_back(kv);
     }
     env_s.emplace_back("MALLOC_ARENA_MAX=1");
     env_s.emplace_back("PYTHONUNBUFFERED=1");

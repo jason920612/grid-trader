@@ -59,6 +59,10 @@ public:
     // touching any SQLite DB.  Updates last_decrypt_failed_ and returns true iff intact (or absent).
     bool verify_integrity();
     [[nodiscard]] bool last_decrypt_failed() const noexcept { return last_decrypt_failed_.load(std::memory_order_acquire); }
+    // R9-15: non-blocking mutex probe so bounded summary readers never stall behind a held SecretsStore lock.
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> try_lock_guard() noexcept {
+        return std::unique_lock<std::recursive_mutex>(mutex_, std::try_to_lock);
+    }
     [[nodiscard]] const std::filesystem::path& key_path() const noexcept { return key_path_; }
     [[nodiscard]] const std::filesystem::path& enc_path() const noexcept { return enc_path_; }
 
@@ -92,7 +96,7 @@ private:
     std::filesystem::path key_path_;
     std::filesystem::path enc_path_;
     EnvLookup env_;
-    std::mutex mutex_;
+    std::recursive_mutex mutex_;
     std::optional<std::string> session_key_;
     std::atomic<bool> session_key_ephemeral_{false};
     std::atomic<bool> last_decrypt_failed_{false};

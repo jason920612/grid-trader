@@ -12,6 +12,7 @@
 #include "market/calendar_twse.hpp"
 #include "market/feeds/market_data_provider.hpp"
 #include "market/feeds/tpex_openapi.hpp"
+#include "market/feeds/twse_openapi.hpp"
 #include "market/quote_board.hpp"
 #include "notify/format.hpp"
 #include "notify/telegram_notifier.hpp"
@@ -74,6 +75,8 @@ AppServer::AppServer(AppServerConfig cfg) : cfg_(std::move(cfg)), instance_lock_
     broker::BrokerFactoryConfig bf;
     bf.python = cfg_.python_bin;
     bf.sidecar_script = cfg_.sidecar_dir / "sidecar.py";
+    bf.shioaji_transport = cfg_.shioaji_transport;
+    bf.shioaji_bin = cfg_.shioaji_bin;
     bf.runtime_dir = cfg_.data_dir / "sidecar_runtime";
     bf.log_dir = cfg_.data_dir / "logs";
     bf.offline_market_data = cfg_.offline;
@@ -245,6 +248,47 @@ void AppServer::refresh_telegram_credentials() {
     tg_chat_ = std::move(chat);
 }
 
+// P1-05: non-blocking background sync of official TWSE holidaySchedule for current + next year (refreshes every 12h).
+void AppServer::start_calendar_sync() {
+    if (cfg_.offline || !market_http_ || !calendar_) return;
+    {
+        const std::lock_guard<std::mutex> lk(cal_mu_);
+        if (cal_thread_.joinable() || cal_stop_) return;
+    }
+    auto http = market_http_;
+    cal_thread_ = std::thread([this, http = std::move(http)] {
+        while (true) {
+            const int cur_year = core::to_taipei(clock_->now_utc_ms()).local.date.year;
+            for (const int y : {cur_year, cur_year + 1}) {
+                {
+                    const std::lock_guard<std::mutex> lk(cal_mu_);
+                    if (cal_stop_) return;
+                }
+                try {
+                    if (const auto sched = feeds::fetch_twse_holiday_schedule(*http, y, 5000)) {
+                        feeds::apply_twse_holiday_schedule(*calendar_, *sched);
+                    }
+                } catch (const std::exception& ex) {
+                    engine::log_event(core::LogLevel::Warn, "twse_calendar_sync_failed",
+                                      {{"year", std::to_string(y)}, {"error", std::string(ex.what())}});
+                }
+            }
+            std::unique_lock<std::mutex> lk(cal_mu_);
+            cal_cv_.wait_for(lk, std::chrono::hours(12), [this] { return cal_stop_; });
+            if (cal_stop_) return;
+        }
+    });
+}
+
+void AppServer::stop_calendar_sync() {
+    {
+        const std::lock_guard<std::mutex> lk(cal_mu_);
+        cal_stop_ = true;
+    }
+    cal_cv_.notify_all();
+    if (cal_thread_.joinable()) cal_thread_.join();
+}
+
 void AppServer::on_engine_event(const engine::EngineEvent& e) {
     const std::string aid = e.payload.value("account_id", std::string());
     if (const auto id = core::parse_enum<BrokerType>(aid); id && dashboards_) dashboards_->invalidate(*id);
@@ -315,6 +359,7 @@ void AppServer::start() {
     }
     // M4 P1-1: log in every Shioaji account with saved keys now (async on its strand: an offline / slow broker never
     // blocks startup; the monitor's ensure_connected keeps retrying with the broker back-off)
+    start_calendar_sync();
     if (cfg_.sidecars || cfg_.broker_override) (void)manager_->connect_configured_brokers();
     if (screener_) screener_->start();
     if (cfg_.monitor) {
@@ -340,6 +385,7 @@ void AppServer::stop() {
     const std::lock_guard<std::mutex> lock(stop_mu_);
     if (stopped_.exchange(true)) return;
     live_http_.store(nullptr);
+    stop_calendar_sync();
     if (screener_) screener_->stop();    // stop daily screener background refresher cleanly
     if (book_hub_) book_hub_->stop();    // 0a. stop & join WS orderbook pusher before HTTP / brokers tear down
     if (quote_hub_) quote_hub_->stop();  // 0b. stop & join WS quote pusher before HTTP / brokers tear down

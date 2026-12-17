@@ -182,6 +182,8 @@ inline void report_status(Env& e, const storage::OrderRecord& o, broker::TradeSt
     u.broker_order_id = o.broker_order_id;
     u.symbol = o.symbol;
     u.action = o.action;
+    u.has_action = true;
+    u.order_datetime_ms = e.clock.now_utc_ms();
     u.status = st;
     u.order_qty = o.quantity;
     e.mock->set_status(o.broker_order_id, st, o.quantity.count(), 0, std::nullopt, o.symbol, o.action);

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
 
+from backend.tests.live_identity import SyntheticBrokerAdapter
 from backend.brokers.base import (
     BrokerAccountBalance,
-    BrokerAdapter,
     BrokerConnectionStatus,
     BrokerOrderRequest,
     BrokerOrderResult,
@@ -34,7 +35,7 @@ from backend.models import (
 from backend.notifier import format_event_telegram_html
 
 
-class StrictLiveBroker(BrokerAdapter):
+class StrictLiveBroker(SyntheticBrokerAdapter):
     """Live broker mock supporting strict USD balance checks, T+1 pending settlement, and outage simulation."""
 
     broker_type = "shioaji_live"
@@ -106,6 +107,7 @@ class StrictLiveBroker(BrokerAdapter):
         oid = f"SLIVE-{self._seq:04d}"
         self.placed_orders.append(req)
         self.order_updates[oid] = BrokerOrderUpdate(
+            account_identity=self.order_account_identity(),
             broker_order_id=oid,
             symbol=req.symbol,
             action=req.action,
@@ -129,6 +131,7 @@ class StrictLiveBroker(BrokerAdapter):
         upd = self.order_updates.get(broker_order_id)
         if upd:
             upd.status = "cancelled"
+            upd.cancel_quantity = upd.order_qty - upd.filled_qty
         return True, "已撤單"
 
     def get_order_status(self, broker_order_id: str) -> Optional[BrokerOrderUpdate]:
@@ -190,7 +193,7 @@ def _make_strict_live_engine(
     broker = StrictLiveBroker(quotes, balance=bal, supports_balance=True)
     md = MarketDataProvider(enable_live_yahoo=False, allow_overrides=False)
     eng = StrategyEngine(db, md)
-    eng.broker = broker
+    broker.attach(eng)
     eng._must_queue_for_rth = lambda _s=None: False  # type: ignore[method-assign]
     return db, broker, eng
 
@@ -215,6 +218,8 @@ def test_external_withdrawal_blocks_all_buy_paths_never_blocks_sell_and_auto_rec
         broker_total=2_000.0,
         block_mismatch=False,  # Test pure conservative available cash bound ($2,000 < $5,000)
     )
+    # Isolate the broker balance bound from the separate waiting-grid reserve.
+    db.save_settings(db.get_settings().model_copy(update={"protect_active_bot_reserve": False}))
     notifications: list[dict[str, Any]] = []
     eng.on_notify_events = lambda evs: notifications.extend(evs)
 
@@ -709,10 +714,10 @@ def _make_real_shioaji_engine(
         )
     )
     md = MarketDataProvider()
-    broker = ShioajiUSBroker(s, md)
+    broker = ShioajiUSBroker(s, md, ledger=db)
     fake_api = _FakeShioajiAPI()
     broker._api = fake_api
-    broker._us_account = object()
+    broker._us_account = SimpleNamespace(account_type="H", broker_id="fixture", account_id="synthetic", signed=True)
     broker._connected = True
     broker._degraded = False
     broker.get_quote = lambda sym: Quote(  # type: ignore[method-assign]
@@ -739,10 +744,14 @@ def _make_real_shioaji_engine(
             message="submitted",
         )
     )
-    broker.sync_open_orders = lambda ids: {  # type: ignore[method-assign]
-        oid: u for oid in ids if (u := broker.get_order_status(oid)) is not None
-    }
-    eng = StrategyEngine(db, md)
+    def sync(ids, **kwargs):
+        updates = {oid: u for oid in ids if (u := broker.get_order_status(oid)) is not None}
+        for update in updates.values():
+            update.account_identity = broker.order_account_identity()
+        return updates
+
+    broker.sync_open_orders = sync
+    eng = StrategyEngine(db, md, auto_connect=False)
     eng.broker = broker
     eng._must_queue_for_rth = lambda _s=None: False  # type: ignore[method-assign]
     return db, broker, fake_api, eng
@@ -1857,7 +1866,8 @@ def test_r3_p2_4_p3_1_p3_2_unverified_fail_cache_dashboard_parity_and_expiry_rec
 
     # Reconcile MUST report `unverified` (NOT `mismatch`!), zero `account_mismatch`, no active deficit lock!
     recon = eng.reconcile_positions()
-    assert recon["status"] == "matched"
+    assert recon["positions_verified"] is True
+    assert recon["status"] == "unverified"
     assert recon["cash"]["status"] == "unverified"
     assert eng._has_active_cash_deficit_mismatch() is False
 

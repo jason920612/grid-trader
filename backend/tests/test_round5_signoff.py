@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 import types
 
@@ -26,6 +27,11 @@ from backend.models import (
 )
 from backend.tests.test_round4_convergence import _setup_armed_tier3
 from backend.tests.test_strategy_engine import make_engine, make_live_engine
+
+
+def _reverse_current(eng, order_id, note=""):
+    revision = eng.db.get_order_by_id(order_id).review_revision()
+    return eng.reverse_manual_fill(order_id, note=note, expected_revision=revision)
 
 
 # ---------------------------------------------------------------------------
@@ -69,7 +75,7 @@ def test_r5_p1_1_reverse_then_reenter_and_reverse_then_broker_sync_fill(tmp_path
     assert abs(db.get_monthly_traded_volume_usd() - 900.0) < 0.02
 
     # 2) Reverse mistaken manual fill
-    eng.reverse_manual_fill(ord_a.id, note="輸入錯誤改沖銷")
+    _reverse_current(eng, ord_a.id, note="輸入錯誤改沖銷")
     rev_o = db.get_order_by_id(ord_a.id)
     assert rev_o.status == "needs_review"
     assert rev_o.filled_quantity == 0
@@ -82,7 +88,9 @@ def test_r5_p1_1_reverse_then_reenter_and_reverse_then_broker_sync_fill(tmp_path
     assert abs(db.get_monthly_traded_volume_usd() - 0.0) < 0.02
 
     # 3) Re-enter CORRECT manual fill @ $99 -> MUST SUCCEED with exact volume ($990, NOT $1890)!
-    eng.resolve_review_order(ord_a.id, action="mark_filled", fill_price=99.0, filled_quantity=10)
+    eng.resolve_review_order(ord_a.id, action="mark_filled", fill_price=99.0, filled_quantity=10,
+                             expected_revision=db.get_order_by_id(ord_a.id).review_revision(),
+                             idempotency_key="remark-85")
     pos = db.get_manual_position("SMH")
     assert pos is not None and pos.shares == 10
     assert abs(db.get_monthly_traded_volume_usd() - 990.0) < 0.02
@@ -116,11 +124,12 @@ def test_r5_p1_1_reverse_then_reenter_and_reverse_then_broker_sync_fill(tmp_path
     )
     db2.save_order(ord_b)
     eng2.resolve_review_order(ord_b.id, action="mark_filled", fill_price=90.0, filled_quantity=10)
-    eng2.reverse_manual_fill(ord_b.id)
+    _reverse_current(eng2, ord_b.id)
     assert db2.get_order_by_id(ord_b.id).filled_quantity == 0
 
     # Real broker fill arrives later @ $98
     live2.order_updates["REAL-SYNC-99"] = BrokerOrderUpdate(
+        account_identity=live2.order_account_identity(),
         broker_order_id="REAL-SYNC-99",
         symbol="SMH",
         action="BUY",
@@ -130,6 +139,8 @@ def test_r5_p1_1_reverse_then_reenter_and_reverse_then_broker_sync_fill(tmp_path
         avg_fill_price=98.0,
         limit_price=100.0,
         deals_qty=10,
+        exact_cum_gross=Decimal("980.00"),
+        trade_date_ymd=ord_b.submitted_et_date,
     )
     evs = eng2.sync_broker_orders()
     assert any(e.get("event") == "order_filled" for e in evs)
@@ -185,7 +196,7 @@ def test_r5_p1_2_reverse_manual_fill_preserves_prior_broker_partial_fill(tmp_pat
     assert db.get_bot(bot.id).total_shares == full_qty
 
     # 3) Operator reverses mistaken manual fill -> ONLY the manual delta is reversed; 10 broker shares intact!
-    res = eng.reverse_manual_fill(o.id, note="剩餘14股其實未成交")
+    res = _reverse_current(eng, o.id, note="剩餘14股其實未成交")
     assert res["ok"] is True
     bot_rev = db.get_bot(bot.id)
     assert bot_rev.total_shares == 10
@@ -265,7 +276,7 @@ def test_r5_p1_3_reverse_sell_all_restores_cycle_and_tp_tiers_and_fallback(tmp_p
     assert all(t.planned_shares == 0 for t in bot_c2.tp_tiers)
 
     # Reverse -> MUST restore Cycle 1, sh shares, non-zero tp_tiers, status="holding", and exact cash+skimmed!
-    rev = eng.reverse_manual_fill(sell_ord.id, note="未成交賣出誤補登")
+    rev = _reverse_current(eng, sell_ord.id, note="未成交賣出誤補登")
     assert rev["ok"] is True
     bot_restored = db.get_bot(bot.id)
     assert bot_restored.cycle_count == 1
@@ -278,7 +289,9 @@ def test_r5_p1_3_reverse_sell_all_restores_cycle_and_tp_tiers_and_fallback(tmp_p
     assert abs(sum(c.realized_profit_usd for c in db.list_ledger())) < 0.02
 
     # Scenario B (R4 strict scope): If a later Cycle 2 trade occurred after mark_filled, reversal MUST be refused!
-    eng.resolve_review_order(sell_ord.id, action="mark_filled", fill_price=120.0, filled_quantity=sh)
+    eng.resolve_review_order(sell_ord.id, action="mark_filled", fill_price=120.0, filled_quantity=sh,
+                             expected_revision=db.get_order_by_id(sell_ord.id).review_revision(),
+                             idempotency_key="remark-281")
     assert db.get_bot(bot.id).cycle_count == 2
     pools_c2 = db.get_pools()
     settled_c2 = round(pools_c2.broker_cash_usd + pools_c2.skimmed_cash_pool_usd, 2)
@@ -297,7 +310,7 @@ def test_r5_p1_3_reverse_sell_all_restores_cycle_and_tp_tiers_and_fallback(tmp_p
     assert db.get_bot(bot.id).total_shares == 6
 
     with pytest.raises(ValueError, match="後續異動|後續委託|禁止自動沖銷"):
-        eng.reverse_manual_fill(sell_ord.id, note="已開新倉後沖銷")
+        _reverse_current(eng, sell_ord.id, note="已開新倉後沖銷")
     assert db.get_bot(bot.id).total_shares == 6
 
 
@@ -354,7 +367,7 @@ def test_r5_p2_1_and_p2_2_reverse_t1_anchor_and_spot_sell_exact_pnl(tmp_path: Pa
     assert bot_filled.trailing_high_price == 92.0
     assert bot_filled.tranches[1].trigger_price != orig_t2_trigger
 
-    eng.reverse_manual_fill(t1_ord.id)
+    _reverse_current(eng, t1_ord.id)
     bot_rev = db.get_bot(bot.id)
     assert bot_rev.total_shares == 0
     assert bot_rev.t1_anchor_price is None
@@ -405,7 +418,7 @@ def test_r5_p2_1_and_p2_2_reverse_t1_anchor_and_spot_sell_exact_pnl(tmp_path: Pa
     assert db2.get_manual_position("SMH") is None
     assert db2.get_total_manual_realized_pnl_usd() > 490.0
 
-    eng2.reverse_manual_fill(spot_sell.id, note="現股賣出誤補登")
+    _reverse_current(eng2, spot_sell.id, note="現股賣出誤補登")
     pos_restored = db2.get_manual_position("SMH")
     assert pos_restored is not None and pos_restored.shares == 10
     assert abs(pos_restored.avg_cost - pos_before.avg_cost) < 0.02
@@ -421,11 +434,12 @@ def test_r5_p2_1_and_p2_2_reverse_t1_anchor_and_spot_sell_exact_pnl(tmp_path: Pa
 # ---------------------------------------------------------------------------
 
 
-def test_r5_p1_4_broker_offline_no_empty_queue_spam_single_alert_and_recovery(tmp_path: Path):
+def test_r5_p1_4_broker_offline_no_empty_queue_spam_single_alert_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import backend.main as main_mod
 
     pushed: list[dict] = []
     db, md, live, eng = make_live_engine(tmp_path)
+    monkeypatch.setattr(eng, "_in_broker_maintenance_window", lambda: False)
     eng.on_notify_events = lambda evs: pushed.extend(evs)
 
     # Broker goes offline
@@ -851,7 +865,7 @@ def test_r5_opus_r4_p1_1_partial_manual_then_broker_fill_blocks_reversal(tmp_pat
 
     # Reversal MUST be refused because broker already reported subsequent fills on this order!
     with pytest.raises(ValueError, match="後續成交|禁止自動沖銷"):
-        eng.reverse_manual_fill(o.id)
+        _reverse_current(eng, o.id)
     assert db.get_bot(bot.id).total_shares == full_qty
     assert db.get_order_by_id(o.id).filled_quantity == full_qty
 
@@ -923,7 +937,7 @@ def test_r5_opus_r4_p1_2_and_p2_1_reversal_preserves_user_config_and_resumed_sta
     assert b_mid.is_paused is False and b_mid.buy_paused is True
 
     # Reverse -> position restores to full shares, while user config & resumed active state MUST stay intact!
-    eng.reverse_manual_fill(sell_ord.id)
+    _reverse_current(eng, sell_ord.id)
     b_end = db.get_bot(bot.id)
     assert b_end.total_shares == o_buy.quantity
     assert b_end.buy_paused is True
@@ -1025,7 +1039,7 @@ def test_r5_opus_r4_p1_3_and_p2_2_isolated_cash_delta_and_cancelled_b2_cleanup(t
     assert db.get_bot(grid_bot.id).total_shares == grid_t1.quantity
 
     # Now reverse SMH SELL-ALL!
-    eng.reverse_manual_fill(smh_sell.id)
+    _reverse_current(eng, smh_sell.id)
 
     # P1-3 check: Net broker cash MUST reflect BOTH SMH T1 buy AND GRID T1 buy deducted (NOT 0!)
     expected_spent = (smh_sh * 100.0 + db.get_bot(smh_bot.id).fees_paid_usd) + (
@@ -1046,13 +1060,16 @@ def test_r5_opus_r4_p1_3_and_p2_2_isolated_cash_delta_and_cancelled_b2_cleanup(t
     assert any(e.get("event") == "order_submitted" and (e.get("order") or {}).get("symbol") == "SMH" for e in evs_b2)
 
 
-def test_r5_opus_r4_p2_3_offline_open_order_notifies_once_without_signals_and_no_double_push(tmp_path: Path):
+def test_r5_opus_r4_p2_3_offline_open_order_notifies_once_without_signals_and_no_double_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """R4 P2-3: Live broker offline with an open order and ZERO pending signals notifies ONCE via real
     `enqueue_telegram_events`, never drops the first alert, never double-pushes, and notifies ONCE on recovery!
     """
     import backend.main as main_mod
 
     db, md, live, eng = make_live_engine(tmp_path)
+    monkeypatch.setattr(eng, "_in_broker_maintenance_window", lambda: False)
     st = db.get_settings()
     st.velocity_guard_enabled = False
     db.save_settings(st)
@@ -1161,7 +1178,7 @@ def test_r5_opus_r5_p1_1_needs_review_b2_stays_locked_after_sibling_reversal(tmp
     )
     db.save_order(sell_ord)
     eng.resolve_review_order(sell_ord.id, action="mark_filled", fill_price=110.0, filled_quantity=5)
-    eng.reverse_manual_fill(sell_ord.id)
+    _reverse_current(eng, sell_ord.id)
 
     # B2 MUST stay locked (`unknown` + same `staged_order_id`), and dipping to $82 MUST NOT double-buy B2!
     b_after = db.get_bot(bot.id)
@@ -1233,11 +1250,13 @@ def test_r5_opus_r5_p1_2_full_field_bot_roundtrip_and_anchor_edit_refusal(tmp_pa
     )
     db.save_order(o_t1)
     eng.resolve_review_order(o_t1.id, action="mark_filled", fill_price=100.0, filled_quantity=o_t1.quantity)
-    eng.reverse_manual_fill(o_t1.id)
+    _reverse_current(eng, o_t1.id)
     assert _strip_ts(db.get_bot(bot.id).model_dump()) == snap_pre_buy
 
     # Re-enter T1 cleanly so bot now holds Cycle 1 shares
-    eng.resolve_review_order(o_t1.id, action="mark_filled", fill_price=100.0, filled_quantity=o_t1.quantity)
+    eng.resolve_review_order(o_t1.id, action="mark_filled", fill_price=100.0, filled_quantity=o_t1.quantity,
+                             expected_revision=db.get_order_by_id(o_t1.id).review_revision(),
+                             idempotency_key="remark-1240")
     b_holding = db.get_bot(bot.id)
     sh = b_holding.total_shares
     orig_ref_high = b_holding.reference_high
@@ -1269,7 +1288,7 @@ def test_r5_opus_r5_p1_2_full_field_bot_roundtrip_and_anchor_edit_refusal(tmp_pa
     )
     db.save_order(o_psell)
     eng.resolve_review_order(o_psell.id, action="mark_filled", fill_price=110.0, filled_quantity=5)
-    eng.reverse_manual_fill(o_psell.id)
+    _reverse_current(eng, o_psell.id)
     assert _strip_ts(db.get_bot(bot.id).model_dump()) == snap_pre_psell
     eng.resolve_review_order(o_psell.id, action="mark_cancelled")
 
@@ -1304,7 +1323,7 @@ def test_r5_opus_r5_p1_2_full_field_bot_roundtrip_and_anchor_edit_refusal(tmp_pa
     # Wave 2 (B5): the new cycle keeps the user's own anchor_mode / drops (no silent swing_high rewrite)
     assert b_rolled.cycle_count == 2 and b_rolled.anchor_mode == "deep_dip" and b_rolled.buy_drops_pct == [0.0, 10.0, 20.0]
 
-    eng.reverse_manual_fill(o_sell_all.id)
+    _reverse_current(eng, o_sell_all.id)
     b_restored = db.get_bot(bot.id)
     assert _strip_ts(b_restored.model_dump()) == snap_pre_roll
     assert b_restored.anchor_mode == "deep_dip"
@@ -1340,7 +1359,7 @@ def test_r5_opus_r5_p1_2_full_field_bot_roundtrip_and_anchor_edit_refusal(tmp_pa
     eng.evaluate_all_bots()
     # Wave 2 (B5): cycle 2 keeps the user's deep_dip (no swing_high drift); reversal must still restore cycle 1
     assert db.get_bot(bot.id).anchor_mode == "deep_dip"
-    eng.reverse_manual_fill(o_sell2.id)
+    _reverse_current(eng, o_sell2.id)
     assert _strip_ts(db.get_bot(bot.id).model_dump()) == snap_pre_roll2
     eng.resolve_review_order(o_sell2.id, action="mark_cancelled")
 
@@ -1361,7 +1380,7 @@ def test_r5_opus_r5_p1_2_full_field_bot_roundtrip_and_anchor_edit_refusal(tmp_pa
     b_ed.anchor_mode = "swing_high"  # user edits the anchor after the rollover
     db.save_bot(b_ed)
     with pytest.raises(ValueError, match="錨點|禁止自動沖銷"):
-        eng.reverse_manual_fill(o_sell3.id)
+        _reverse_current(eng, o_sell3.id)
 
     # Non-rollover partial sell + editing reference_high -> MUST refuse reversal!
     o_psell2 = o_psell.model_copy(
@@ -1385,7 +1404,7 @@ def test_r5_opus_r5_p1_2_full_field_bot_roundtrip_and_anchor_edit_refusal(tmp_pa
     b_ed3.reference_high = 999.0
     db.save_bot(b_ed3)
     with pytest.raises(ValueError, match="錨點|禁止自動沖銷"):
-        eng.reverse_manual_fill(o_psell2.id)
+        _reverse_current(eng, o_psell2.id)
 
 
 def test_r5_opus_r5_p2_1_resaved_same_pin_emits_x_session_invalid_header(tmp_path: Path):

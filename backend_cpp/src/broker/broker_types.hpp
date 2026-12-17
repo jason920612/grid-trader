@@ -11,6 +11,7 @@
 //   BrokerAccountBalance nullopt from the broker when the SDK says Unfetch / Fetching.
 #pragma once
 
+#include "core/civil_time.hpp"
 #include "core/enums.hpp"
 #include "core/fixed.hpp"
 #include "core/strong_id.hpp"
@@ -30,7 +31,7 @@ enum class OrderOutcome : std::uint8_t { Submitted, Filled, Rejected, Unknown };
 enum class TradeStatus : std::uint8_t { Submitted, PartiallyFilled, Filled, Cancelled, Rejected, Unknown };
 // base.py BROKER_ERROR_* (definitely-not-sent codes + the ambiguous outcome_unknown).
 enum class BrokerErrorCode : std::uint8_t {
-    None, SystemMaintenance, CaExpired, RateLimited, OutcomeUnknown, ClosingAuctionRestricted
+    None, SystemMaintenance, CaExpired, RateLimited, OutcomeUnknown, ClosingAuctionRestricted, BrokerUnhealthy, KillSwitch
 };
 
 std::string_view to_string(OrderOutcome v) noexcept;
@@ -40,7 +41,9 @@ bool is_terminal(TradeStatus s) noexcept;  // filled / cancelled / rejected
 // Mapping of a broker trade status onto the ledger order status.
 core::OrderStatus to_order_status(TradeStatus s) noexcept;
 
+inline constexpr std::string_view kPendingSubmit = "pending_submit";
 inline constexpr std::string_view kInactivePending = "inactive_pending";
+inline constexpr std::string_view kPartialWithoutFill = "partial_without_fill";
 
 struct BrokerOrderRequest {
     core::Symbol symbol;
@@ -73,6 +76,61 @@ struct BrokerOrderRequest {
 // on the 2-dp gross; never 1e-4 first and 2 dp second: 618.69 * 0.08 % = 0.494952 -> 0.49, not 0.4950 -> 0.50).
 [[nodiscard]] core::Money fee_2dp(core::Money gross, core::Ratio pct);
 
+struct BrokerDeal {
+    core::Shares qty;
+    core::Px price;
+    core::Ratio exact_price;
+    std::string seq;
+    std::optional<std::int64_t> ts_utc_ms;
+    std::size_t orig_idx{0};
+    core::Ratio exact_qty{};  // R8-02: exact 8-dp deal quantity (supports US fractional fills summing to whole shares)
+};
+
+struct BrokerTradeStatus {
+    std::string broker_order_id;
+    std::string symbol;
+    core::Action action{core::Action::Buy};
+    bool has_action{false};  // P1-02: true when broker wire explicitly carried Buy/Sell even if symbol is empty
+    TradeStatus status{TradeStatus::Submitted};
+    core::Shares order_qty;
+    core::Shares filled_qty;  // Observed whole-share floor. A corrupt deals sum cannot raise this above deal_quantity.
+    std::optional<core::Px> avg_fill_price;
+    std::optional<core::Px> limit_price;
+    core::Shares deals_qty;  // Shioaji whole shares with priced executions. Use filled_qty for the observed floor.
+    bool price_is_tentative{false};
+    bool avg_price_is_fallback{false};  // R11-01: true when avg_fill_price came ONLY from order limit price (not broker avg)
+    bool has_fractional_fill{false};
+    bool unverified_cancel{false};  // NEW-P0-04: unresolved partial/unverified cancel (never expires or stamps working!)
+    bool identity_conflict{false};  // P2-01: native tracker detected contradicting trade identity (zero fill impact!)
+    bool deal_conflict{false};      // R7-05: contradictory/corrupt/overflowing deals[] -> quarantine BEFORE booking fills!
+    std::optional<core::Ratio> exact_filled_qty;  // If present, the same cumulative floor including fractional shares.
+    std::optional<core::Ratio> exact_avg_fill_price;  // TW/US execution average before rounding to the 4-place display price.
+    std::optional<core::Money> exact_cum_gross;       // C2: single-rounded 2-dp exact sum(deal_px * deal_qty) when deals cover filled_qty
+    std::optional<core::Money> exact_cum_value;       // C2: 4-dp exact sum(deal_px * deal_qty) for cum_filled_value_usd
+    std::vector<BrokerDeal> deals;                    // P1-07: chronological per-deal qty & price for interleaved partial fills
+    std::string message;
+    std::string status_detail;  // "" | "inactive_pending" | "pending_submit" | "partial_without_fill"
+    // P1-03: broker trade metadata for strict unknown-order matching
+    std::optional<storage::OrderKind> order_type;
+    std::optional<TifType> tif;
+    std::string custom_field;
+    std::optional<std::int64_t> order_datetime_ms;
+    std::string trade_date_ymd;  // YYYY-MM-DD fallback from order.trade_date when order_datetime is omitted
+    bool cancel_evidence_conflict{false};  // A later cancel report contradicted this observation.
+    bool unproven_working{false};  // PendingSubmit, Inactive or an unrecognized broker status.
+    bool price_conflict{false};    // Conflicting execution prices for the same fill quantity.
+    std::optional<core::Ratio> sdk_deal_avg{};  // Complete US executions rounded as Shioaji reports avg_price (6 dp).
+    // Execution evidence is independent of chronological slice availability. All quantities here are shares.
+    core::Ratio priced_filled_qty{};  // 8-place sum of identified positive-price executions, never inferred from avg_price.
+    std::optional<core::Ratio> deal_min_price{}, deal_max_price{};  // 8-place extrema, even for unordered deals.
+    bool unpriced_deals_present{false};  // Unresolved after same-sequence backfills. No official aggregate price.
+    bool deal_data_anomaly{false};       // Invalid execution data in this report. Re-evaluate on the next poll.
+    // Pre-comparison observation. A transition can be quarantined without losing the candidate for the next poll.
+    std::optional<core::Ratio> raw_avg_fill_price{};
+    bool price_corroborated{false};  // Two coherent polls for the same dated order and exact cumulative quantity.
+    bool no_open_remainder{false};  // Preserve terminal evidence when a price dispute changes status to Unknown.
+};
+
 struct BrokerOrderResult {
     std::string broker_order_id;
     OrderOutcome status{OrderOutcome::Rejected};
@@ -81,28 +139,9 @@ struct BrokerOrderResult {
     core::Money fee;
     std::string message;
     BrokerErrorCode error_code{BrokerErrorCode::None};
-};
-
-struct BrokerTradeStatus {
-    std::string broker_order_id;
-    std::string symbol;
-    core::Action action{core::Action::Buy};
-    TradeStatus status{TradeStatus::Submitted};
-    core::Shares order_qty;
-    core::Shares filled_qty;
-    std::optional<core::Px> avg_fill_price;
-    std::optional<core::Px> limit_price;
-    core::Shares deals_qty;
-    bool price_is_tentative{false};
-    bool has_fractional_fill{false};
-    std::optional<core::Ratio> exact_filled_qty;
-    std::string message;
-    std::string status_detail;  // "" | "inactive_pending"
-    // P1-03: broker trade metadata for strict unknown-order matching
-    std::optional<storage::OrderKind> order_type;
-    std::optional<TifType> tif;
-    std::string custom_field;
-    std::optional<std::int64_t> order_datetime_ms;
+    // Shioaji retains a validated trade echo for every outcome. Presence alone proves neither
+    // working status nor a bookable price. A pre-allocation reply may have no broker order ID.
+    std::optional<BrokerTradeStatus> initial_trade;
 };
 
 struct BrokerPosition {
@@ -119,6 +158,8 @@ struct BrokerSettlement {
     core::Money amount;  // negative = payable
     std::optional<std::int64_t> t_day;
     std::string currency;
+
+    static bool valid_tw_offset(std::optional<std::int64_t> t) noexcept { return t && *t >= 0 && *t <= 5; }
 };
 
 struct BrokerAccountBalance {
@@ -140,6 +181,14 @@ struct BrokerAccountBalance {
     bool buy_settlements_prefunded{false};
     std::string raw_status;
     std::string message;
+
+    [[nodiscard]] bool has_unkeyed_tw_settlement() const {
+        for (const auto& row : settlement_rows) {
+            if (!row.amount.is_zero() && !BrokerSettlement::valid_tw_offset(row.t_day) &&
+                !core::parse_iso_date(row.date)) return true;
+        }
+        return false;
+    }
 };
 
 struct DispositionInfo {
@@ -148,9 +197,59 @@ struct DispositionInfo {
     std::int64_t max_lots_single_order{0};
     std::int64_t max_lots_total_orders{0};
     core::Ratio prepay_ratio;
+    bool status_unknown{false};  // P1-20: true when live disposition lookup failed transiently (fail-closed!)
     [[nodiscard]] bool active() const noexcept { return level > 0 || prepay_ratio.is_positive(); }
     // base.py needs_prepay(qty_shares): lots = qty / 1000 (exact rational compare, no float).
     [[nodiscard]] bool needs_prepay(core::Shares qty) const noexcept;
+    // H11: separate single-order and cumulative-daily lot checks so daily total never trips single-order cap.
+    [[nodiscard]] bool needs_prepay_with_daily(core::Shares single_qty, core::Shares daily_total_qty) const noexcept;
+};
+
+struct ReserveStockDetailItem {
+    std::string symbol;
+    core::Shares shares;
+    bool status{false};
+    std::string info;
+    std::optional<std::int64_t> ts_utc_ms;
+};
+
+// P1-03 (Rule 6): explicit structured disposition reserve outcome distinguishing definitely-unsent / explicit
+// broker rejection from true outcome_unknown so unsent local refusals NEVER deadlock same-day protective sells!
+enum class ReserveOutcomeKind : std::uint8_t {
+    Accepted = 0,
+    DefinitelyUnsent = 1,
+    Rejected = 2,
+    OutcomeUnknown = 3,
+};
+
+struct ReserveStockOutcome {
+    ReserveOutcomeKind kind{ReserveOutcomeKind::DefinitelyUnsent};
+    std::string message;
+    [[nodiscard]] bool accepted() const noexcept { return kind == ReserveOutcomeKind::Accepted; }
+    [[nodiscard]] bool outcome_unknown() const noexcept { return kind == ReserveOutcomeKind::OutcomeUnknown; }
+};
+
+// R12-16: structured cancel dispatch state distinguishing definitely-unsent local/pre-RPC refusals from sent/unknown.
+enum class CancelDispatchState : std::uint8_t {
+    Unsent = 0,
+    Dispatched = 1,
+    Unknown = 2,
+};
+
+struct BrokerCancelOutcome {
+    bool ok{false};
+    std::string message;
+    CancelDispatchState dispatch{CancelDispatchState::Unknown};  // Unsent includes a read-only preflight and a proven SDK refusal.
+    core::Shares observed_deal_qty{};
+    std::optional<core::Px> observed_avg_price{};
+    // Even Unsent can carry a clean first observation. Compare it to the ledger before retrying.
+    std::optional<BrokerTradeStatus> observed_trade{};
+    bool evidence_conflict{false};  // Excludes an isolated price change on an unsent preflight.
+    std::optional<core::Ratio> observed_exact_qty{};  // Maximum cumulative shares, including fractional executions.
+    bool has_fractional_observed{false};
+    bool price_conflict{false};
+    std::optional<core::Ratio> observed_exact_avg_price{};  // Official average at observed_exact_qty, never a limit fallback.
+    [[nodiscard]] bool sent_or_unknown() const noexcept { return dispatch != CancelDispatchState::Unsent; }
 };
 
 struct QuoteLiveness {

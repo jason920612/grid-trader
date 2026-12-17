@@ -252,7 +252,8 @@ def test_async_confirmed_cancel_keeps_hold_and_resume_clears_it(tmp_path: Path):
     order = db.list_open_orders()[0]
     live.cancel_order = lambda _oid: (True, "已受理")  # broker confirms later
     assert eng.cancel_order_by_id(order.id)["cancelled_confirmed"] is False
-    live.order_updates[order.broker_order_id].status = "cancelled"
+    update = live.order_updates[order.broker_order_id]
+    update.status, update.cancel_quantity = "cancelled", update.order_qty - update.filled_qty
     eng.evaluate_all_bots()
     assert db.get_bot(bot.id).tranches[0].status == "waiting"
     assert len(live.placed_orders) == 1
@@ -294,7 +295,8 @@ def test_user_cancelled_queue_item_is_not_requeued(tmp_path: Path):
 
 def _broker_side_cancel(live, db) -> None:
     for o in db.list_open_orders():
-        live.order_updates[o.broker_order_id].status = "cancelled"
+        update = live.order_updates[o.broker_order_id]
+        update.status, update.cancel_quantity = "cancelled", update.order_qty - update.filled_qty
 
 
 def test_contract_only_gridtrader_cancel_holds_external_cancel_is_resent(tmp_path: Path):
@@ -410,7 +412,7 @@ def test_manual_sell_all_never_rebuys_while_exiting_or_after_flat(tmp_path: Path
     eng.evaluate_all_bots()
     assert [r.action for r in live.placed_orders] == ["BUY", "SELL"]
 
-    _fill_open(live, eng, db, 99.0)
+    _fill_open(live, eng, db, live.placed_orders[-1].limit_price)
     flat = db.get_bot(bot.id)
     assert flat.total_shares == 0 and flat.cycle_count == 2 and flat.buy_paused
     md.set_override("SMH", 70.0)  # new-cycle triggers all hit

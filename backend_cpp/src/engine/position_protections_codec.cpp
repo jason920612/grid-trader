@@ -319,23 +319,24 @@ std::optional<PositionProtectionPlan> decode_protection_plan(const Json& j) {
     }
 }
 
+static std::optional<PositionProtectionPlan> read_protection_row(const std::string& key, const std::string& raw) {
+    try {
+        const Json parsed = Json::parse(raw, nullptr, false);
+        if (!parsed.is_discarded()) {
+            if (auto p = decode_protection_plan(parsed)) return p;
+        }
+        log_event(core::LogLevel::Error, "corrupt_protection_plan_row",
+                  {{"key", key}, {"error", parsed.is_discarded() ? "invalid JSON" : "corrupt plan or rule field"}});
+    } catch (const std::exception& e) {
+        log_event(core::LogLevel::Error, "corrupt_protection_plan_row", {{"key", key}, {"error", std::string(e.what())}});
+    }
+    return std::nullopt;
+}
+
 std::vector<PositionProtectionPlan> list_position_protections(EngineContext& ctx) {
     std::vector<PositionProtectionPlan> out;
     for (const auto& [k, v] : ctx.db().list_kv_prefix(std::string(kPositionProtectionKvPrefix))) {
-        try {
-            const Json parsed = Json::parse(v, nullptr, false);
-            if (parsed.is_discarded()) {
-                log_event(core::LogLevel::Error, "corrupt_protection_plan_row", {{"key", k}, {"error", "invalid JSON"}});
-                continue;
-            }
-            if (auto p = decode_protection_plan(parsed)) {
-                out.push_back(std::move(*p));
-            } else {
-                log_event(core::LogLevel::Error, "corrupt_protection_plan_row", {{"key", k}, {"error", "corrupt plan or rule field"}});
-            }
-        } catch (const std::exception& e) {
-            log_event(core::LogLevel::Error, "corrupt_protection_plan_row", {{"key", k}, {"error", std::string(e.what())}});
-        }
+        if (auto p = read_protection_row(k, v)) out.push_back(std::move(*p));
     }
     return out;
 }
@@ -366,20 +367,54 @@ std::optional<PositionProtectionPlan> get_position_protection(EngineContext& ctx
     if (sym.empty()) return std::nullopt;
     const std::string key = kv_key_for(sym);
     const auto raw = ctx.db().get_kv(key);
-    if (!raw) return std::nullopt;
-    try {
-        const Json parsed = Json::parse(*raw, nullptr, false);
-        if (parsed.is_discarded()) {
-            log_event(core::LogLevel::Error, "corrupt_protection_plan_row", {{"key", key}, {"error", "invalid JSON"}});
-            return std::nullopt;
-        }
-        auto p = decode_protection_plan(parsed);
-        if (!p) log_event(core::LogLevel::Error, "corrupt_protection_plan_row", {{"key", key}, {"error", "corrupt plan or rule field"}});
-        return p;
-    } catch (const std::exception& e) {
-        log_event(core::LogLevel::Error, "corrupt_protection_plan_row", {{"key", key}, {"error", std::string(e.what())}});
-        return std::nullopt;
+    return raw ? read_protection_row(key, *raw) : std::nullopt;
+}
+
+// Legacy rows are single rules, keyed by either symbol or rule ID. Read them
+// only for reversal checks, without turning retired plans into live triggers.
+Shares reversal_protection_commitment(EngineContext& ctx, const std::string& sym,
+    const std::map<std::string, std::pair<std::string, Shares>>& by_order, const std::map<std::string, Shares>& by_comp) {
+    Shares total;
+    const auto invalid = [] { throw EngineError("無法核對賣出保護規則或股數，未沖銷。"); };
+    std::vector<Json> rules;
+    if (const auto plan = get_position_protection(ctx, sym)) {
+        for (const auto& rule : plan->rules)
+            if (rule.status == ProtectionStatus::Triggered) rules.push_back(encode_protection_rule(rule));
+    } else if (ctx.db().get_kv(kv_key_for(sym))) invalid();
+    for (const auto& [key, raw] : ctx.db().list_kv_prefix("spot_protection:")) {
+        const auto r = Json::parse(raw, nullptr, false);
+        if (!r.is_object()) invalid();
+        if (key != "spot_protection:" + sym && (!r.contains("symbol") || r["symbol"] != sym)) continue;
+        if ((r.contains("symbol") && r["symbol"] != sym) || !r.contains("status") || !r["status"].is_string()) invalid();
+        const auto status = core::text::py_strip(r["status"].get_ref<const std::string&>());
+        if (status.empty()) invalid();
+        if (core::text::ascii_lower(status) == "triggered") rules.push_back(r);
     }
+    for (const auto& r : rules) {
+        const auto target = r.value("target_shares", r.value("quantity", r.value("shares", Json{})));
+        const auto filled = r.value("filled_shares", Json(0));
+        if (!target.is_number_integer() || target.get<std::int64_t>() <= 0 ||
+            !filled.is_number_integer() || filled.get<std::int64_t>() < 0) invalid();
+        auto ids = r.value("linked_order_ids", Json::array());
+        if (!ids.is_array()) invalid();
+        if (r.contains("order_id") && !r["order_id"].is_null()) ids.push_back(r["order_id"]);
+        std::set<std::string> seen;
+        Shares covered;
+        for (const auto& id : ids) {
+            if (!id.is_string()) invalid();
+            const auto it = by_order.find(id.get_ref<const std::string&>());
+            if (it != by_order.end() && seen.insert(it->second.first).second) covered = covered + it->second.second;
+        }
+        for (const char* field : {"comp_id", "linked_comp_id"}) {
+            if (!r.contains(field) || r[field].is_null()) continue;
+            if (!r[field].is_string()) invalid();
+            const auto it = by_comp.find(r[field].get_ref<const std::string&>());
+            if (it != by_comp.end()) covered = max_shares(covered, it->second);
+        }
+        const Shares left = Shares::of(target.get<std::int64_t>()) - Shares::of(filled.get<std::int64_t>());
+        if (left > covered) total = total + (left - covered);
+    }
+    return total;
 }
 
 std::vector<std::string> active_protection_symbols(EngineContext& ctx) {

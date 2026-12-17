@@ -39,6 +39,7 @@ std::string quote_effective_date(EngineContext& ctx, const feeds::Quote* q, cons
 std::string classify_base_source(const feeds::Quote* q);  // override | yahoo | shioaji_us | shioaji_tw | snapshot
 // _require_split_verification: real accounts always; a paper account only with live Yahoo data (offline sandbox not).
 bool require_split_verification(EngineContext& ctx);
+bool usable_nav_quote(EngineContext& ctx, const feeds::Quote& q);
 // Product of split ratios with since < date <= until ("" until = every later split); 1 when offline.
 Ratio split_factor(EngineContext& ctx, const std::string& symbol, const std::string& since, const std::string& until,
                    const storage::AppSettings* s = nullptr);

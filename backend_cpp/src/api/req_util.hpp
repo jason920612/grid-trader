@@ -80,6 +80,7 @@ public:
     std::optional<bool> opt_bool(const char* key);
     std::int64_t integer(const char* key, std::optional<std::int64_t> def, const NumBounds& b = {});
     std::optional<std::int64_t> opt_int(const char* key, const NumBounds& b = {});
+    std::optional<std::int64_t> opt_strict_int(const char* key, const NumBounds& b = {});
     // Literal["A", "B", ...]
     std::string literal(const char* key, std::initializer_list<std::string_view> options,
                         std::optional<std::string> def = std::nullopt);

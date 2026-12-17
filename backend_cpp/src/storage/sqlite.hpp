@@ -1,9 +1,7 @@
 // GridTrader route C - RAII wrappers over the vendored SQLite amalgamation (gt_sqlite3).
 //
-//   SqliteDb    one connection.  open() applies, in this order: busy_timeout (8000 ms, backend/database.py
-//               `PRAGMA busy_timeout = 8000`), journal_mode=WAL, synchronous=NORMAL, foreign_keys=ON and
-//               wal_autocheckpoint=0 (the WAL is folded back only by an explicit checkpoint_passive(), never by a
-//               random committing writer on the latency-critical path).
+//   SqliteDb    one connection. open() sets busy_timeout (default 8000 ms). File-backed WAL connections
+//               use journal_mode=WAL, synchronous=FULL and wal_autocheckpoint=1000. Foreign keys are enabled.
 //   SqliteStmt  prepared statement; text / int64 / NULL binds and reads.  REAL columns are deliberately NOT
 //               accessible here (no binary float outside src/storage/codec_*): see codec_common.hpp.
 //   SqliteTx    `BEGIN IMMEDIATE` (writers) or `BEGIN` (readers) with the Python retry policy
@@ -24,6 +22,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -53,11 +52,19 @@ std::filesystem::path path_from_utf8(std::string_view utf8);
 struct OpenOptions {
     bool create = true;          // false: the file must already exist (SQLITE_CANTOPEN otherwise)
     int busy_timeout_ms = 8000;  // backend/database.py PRAGMA busy_timeout = 8000
-    bool wal = true;             // journal_mode=WAL + synchronous=NORMAL (":memory:" ignores it)
+    bool wal = true;             // journal_mode=WAL + synchronous=FULL + wal_autocheckpoint=1000 (":memory:" ignores it)
+};
+
+struct LedgerStamp {
+    std::int64_t total_changes{0};
+    std::int64_t data_version{0};
+    bool valid{false};
+    bool operator==(const LedgerStamp&) const noexcept = default;
 };
 
 class SqliteStmt;
 class SqliteTx;
+class ScopedBusyTimeout;
 enum class TxMode : std::uint8_t { Immediate, Deferred };
 
 class SqliteDb {
@@ -73,6 +80,9 @@ public:
     void exec(std::string_view sql);  // one or more statements, no result rows
     [[nodiscard]] SqliteStmt prepare(std::string_view sql);
     [[nodiscard]] std::int64_t changes() const noexcept;
+    [[nodiscard]] LedgerStamp mutation_stamp();
+    [[nodiscard]] int busy_timeout_ms() const noexcept { return busy_timeout_ms_; }
+    int set_busy_timeout_ms(int ms) noexcept;
     [[nodiscard]] bool in_transaction() const noexcept;
     // PRAGMA wal_checkpoint(PASSIVE): copies committed WAL frames into the database without blocking anybody.
     // Returns {log frames, checkpointed frames} (-1, -1 when the database is not in WAL mode).
@@ -88,16 +98,76 @@ public:
     // Number of open SqliteTx scopes on this connection (0 = autocommit).
     [[nodiscard]] int tx_depth() const noexcept { return tx_depth_; }
     [[nodiscard]] bool tx_rollback_only() const noexcept { return tx_rollback_only_; }
+    // R12-21: run fn immediately when autocommit, or defer until outermost SqliteTx commits (discarded on rollback!).
+    void on_after_commit(std::function<void()> fn);
+    // Only an explicitly declined operation can roll back locally. Exceptions abort the outer transaction.
+    bool try_savepoint(const std::function<bool()>& operation);
 
 private:
     friend class SqliteTx;
-    SqliteDb(sqlite3* db, std::string path) noexcept : db_(db), path_(std::move(path)) {}
+    SqliteDb(sqlite3* db, std::string path, int busy_timeout_ms) noexcept
+        : db_(db), path_(std::move(path)), busy_timeout_ms_(busy_timeout_ms) {}
     [[noreturn]] void fail(int rc, std::string_view what) const;
     sqlite3* db_{nullptr};
     std::string path_;
+    int busy_timeout_ms_{8000};
     int tx_depth_{0};
     bool tx_rollback_only_{false};
     TxMode tx_mode_{TxMode::Immediate};
+    std::vector<std::function<void()>> after_commit_hooks_;
+};
+
+// R11-22: RAII guard that temporarily tightens sqlite3_busy_timeout on a locked connection and restores it before unlock.
+class ScopedBusyTimeout {
+public:
+    ScopedBusyTimeout() noexcept = default;
+    ScopedBusyTimeout(SqliteDb* db, int timeout_ms) noexcept : db_(db) {
+        if (db_ != nullptr) prev_ms_ = db_->set_busy_timeout_ms(timeout_ms);
+    }
+    ScopedBusyTimeout(ScopedBusyTimeout&& other) noexcept : db_(other.db_), prev_ms_(other.prev_ms_) {
+        other.db_ = nullptr;
+    }
+    ScopedBusyTimeout& operator=(ScopedBusyTimeout&& other) noexcept {
+        if (this != &other) {
+            reset();
+            db_ = other.db_;
+            prev_ms_ = other.prev_ms_;
+            other.db_ = nullptr;
+        }
+        return *this;
+    }
+    ScopedBusyTimeout(const ScopedBusyTimeout&) = delete;
+    ScopedBusyTimeout& operator=(const ScopedBusyTimeout&) = delete;
+    ~ScopedBusyTimeout() { reset(); }
+    void reset() noexcept {
+        if (db_ != nullptr) {
+            (void)db_->set_busy_timeout_ms(prev_ms_);
+            db_ = nullptr;
+        }
+    }
+
+private:
+    SqliteDb* db_{nullptr};
+    int prev_ms_{8000};
+};
+
+// Scoped to a connection already locked by the reader. Nested helpers can issue
+// several statements, so each prepare/step must use the same absolute deadline.
+class ScopedReadDeadline {
+public:
+    ScopedReadDeadline(SqliteDb& db, std::int64_t deadline, std::function<std::int64_t()> now);
+    ~ScopedReadDeadline();
+    ScopedReadDeadline(const ScopedReadDeadline&) = delete;
+    ScopedReadDeadline& operator=(const ScopedReadDeadline&) = delete;
+    static void refresh(sqlite3* db);
+
+private:
+    static thread_local ScopedReadDeadline* active_;
+    ScopedReadDeadline* previous_;
+    SqliteDb& db_;
+    int saved_ms_;
+    std::int64_t deadline_;
+    std::function<std::int64_t()> now_;
 };
 
 class SqliteStmt {

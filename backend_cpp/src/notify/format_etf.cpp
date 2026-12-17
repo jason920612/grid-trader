@@ -94,11 +94,19 @@ std::string custom_etf_queued(const EventView& v) {
 }
 
 // status_zh.get(str(lg.get('status')), lg.get('status'))
-std::string basket_status(const Json* status) {
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kMap{{
+std::string basket_status(const Json& leg) {
+    const Json* status = get(leg, "status");
+    if (py::str(status) == "rejected" && py::truthy(get(leg, "retry_queued"))) return "拒單待補";
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kMap{{
         {"filled", "成交"},
         {"submitted", "已送出"},
-        {"rejected", "拒單待補"},
+        {"rejected", "券商拒單"},
+        {"cancelled", "已撤銷"},
+        {"partially_filled", "部分成交"},
+        {"cancel_pending", "撤單確認中"},
+        {"expired", "已失效"},
+        {"pending_submit", "待送出"},
+        {"unknown", "狀態不明"},
         {"needs_review", "狀態不明"},
         {"deferred", "暫緩"},
         {"skipped", "未送出"},
@@ -127,7 +135,7 @@ std::string etf_bot_basket(const EventView& v, bool queued) {
     }
     if (py::truthy(v.get("message"))) lines.push_back("說明：" + esc(v.get("message")));
     for (const Json* lg : first_legs(v)) {
-        const std::string st = queued ? std::string() : " [" + basket_status(get(*lg, "status")) + "]";
+        const std::string st = queued ? std::string() : " [" + basket_status(*lg) + "]";
         lines.push_back("• " + esc(get(*lg, "symbol")) + " " + act_zh + " " + esc(get(*lg, "quantity")) + " 股 @ " +
                         sv(v.cur) + fmt_float(or_(get(*lg, "fill_price"), get(*lg, "limit_price")), 2) + st);
     }

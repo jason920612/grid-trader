@@ -23,11 +23,22 @@
 
 namespace gt::engine {
 
+// Live remainder, or only the observed fills awaiting posting on a terminal order.
+[[nodiscard]] Shares reserved_quantity(EngineContext& ctx, const storage::OrderRecord& o);
+
 struct ReservationExclusions {
     std::string order_id;                                              // exclude_order_id (id or broker id)
     std::set<std::string> comp_ids;                                    // exclude_comp_id(s)
     std::optional<std::pair<std::string, std::int64_t>> staged_bot_leg;  // (bot id, tranche index)
 };
+
+// Filled statutory commission also included in the remaining order reserve.
+struct TwFeeOverlap {
+    Money all{};
+    Money unconfirmed{};
+};
+
+struct UsBuyBook;
 
 struct BuyReservations {
     Money all;             // every reserved BUY (net incl. fees)
@@ -37,6 +48,7 @@ struct BuyReservations {
     // M4-Fix-1 P0-1: an open (or Unknown / NeedsReview) limit-less MKT BUY that could not be priced from its persisted
     // reservation price, its pre-write notional nor a live reference.  The cash gate fails CLOSED while it is set.
     std::int64_t unpriced_buys{0};
+    TwFeeOverlap tw_overlap{};
 };
 
 // M4-Fix-1 P0-1: per-share reservation price of an open BUY order row: its limit; for a limit-less MKT row the
@@ -45,7 +57,9 @@ struct BuyReservations {
 std::optional<Px> buy_reserve_unit_price(EngineContext& ctx, const storage::OrderRecord& o);
 
 BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings& s,
-                                 const ReservationExclusions& ex = {}, bool read_only = false);
+                                 const ReservationExclusions& ex = {}, bool read_only = false, UsBuyBook* us_book = nullptr);
+Money tw_open_buy_filled_fee_overlap(EngineContext& ctx, const storage::AppSettings& s,
+                                     const ReservationExclusions& ex = {});
 // SinoPac US H-account `buying_power` (`raw_avail`) reserves 0.15% statutory rate on active BUY orders (vs promo
 // `fee_rate_pct` in `all_res`) and retains initial limit_price * filled_qty (+0.15%) intraday on today's BUY fills.
 // Set `include_fill_limit_spread = false` on sync write paths so broker EOD spread release never mints fake cash.

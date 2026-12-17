@@ -42,6 +42,7 @@ broker::BrokerTradeStatus trade(const std::string& id, const char* sym, Action a
     t.broker_order_id = id;
     t.symbol = sym;
     t.action = a;
+    t.has_action = true;
     t.status = st;
     t.order_qty = Shares::of(qty);
     t.filled_qty = Shares::of(filled);

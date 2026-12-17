@@ -27,6 +27,10 @@
 
 namespace gt::engine::etf {
 
+void refresh_manual_basket_queue(EngineContext& ctx, const std::string& key, Json& receipt);
+std::optional<Json> replay_manual_etf_trigger(EngineContext& ctx, const std::string& bot_id,
+                                              core::Action action, const std::string& key);
+
 // _place_manual_etf_bot_order (the caller already checked the kill switch, regular hours and the idempotency cache).
 Json place_manual_etf_bot_order(EngineContext& ctx, OrderGateway& gw, const storage::BotConfig& bot, core::Action action,
                                 std::optional<std::int64_t> quantity, std::optional<Ratio> sell_ratio_pct,

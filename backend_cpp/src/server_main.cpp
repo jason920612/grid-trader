@@ -135,6 +135,8 @@ int main(int argc, char** argv) {
         if (static_dir) cfg.static_dir = storage::path_from_utf8(*static_dir);
         cfg.sidecar_dir = storage::path_from_utf8(args.sidecar_dir);
         cfg.python_bin = storage::path_from_utf8(args.python_bin);
+        cfg.shioaji_transport = args.shioaji_transport;
+        if (!args.shioaji_bin.empty()) cfg.shioaji_bin = storage::path_from_utf8(args.shioaji_bin);
         cfg.eval_mode = args.eval_mode;
         cfg.poll_interval_ms = args.poll_ms;
         cfg.monitor = args.monitor;

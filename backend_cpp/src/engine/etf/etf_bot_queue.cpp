@@ -1,4 +1,5 @@
 // GridTrader route C - M4-C1 custom-ETF grid bots: queue (see etf_bot_queue.hpp).
+#include "engine/tw_schedule.hpp"
 #include "engine/etf/etf_bot_queue.hpp"
 
 #include "core/civil_time.hpp"
@@ -9,6 +10,7 @@
 #include "engine/order_guards.hpp"
 #include "market/reject_classifier.hpp"
 #include "storage/codec_comp.hpp"
+#include "storage/ledger_db_engine.hpp"
 
 #include <algorithm>
 #include <map>
@@ -122,7 +124,7 @@ std::optional<EtfMarket> check_open_basket(EngineContext& ctx, const storage::Bo
             if (c == mine.end() || c->is_gap_fill) continue;  // P1-12: a partly-sent leg is already sized
             Shares live;
             for (const auto& o : in.orders) {
-                if (o.etf_basket_id == fb->basket_id() && o.symbol == l.symbol) live = live + remaining(o);
+                if (o.etf_basket_id == fb->basket_id() && o.symbol == l.symbol) live = live + in.reserved(o);
             }
             live_by_sym[l.symbol] = live;
             // Wave 0 P0-4: never inflate planned_shares by adding live/filled on top of c->quantity (prevents 2x re-buy)
@@ -156,6 +158,7 @@ std::optional<EtfMarket> check_open_basket(EngineContext& ctx, const storage::Bo
             ctx.db().atomic([&] {
                 for (const auto& c : mine) {
                     auto db_c = ctx.db().get_compensation_order(c.id).value_or(c);
+                    if (rejection_cooling_down(ctx, db_c)) continue;
                     db_c.cash_deferred = gate.block_code == BlockCode::InsufficientCash;
                     db_c.wait_code = "cash_wait";
                     db_c.next_retry_at = retry_iso;
@@ -311,7 +314,7 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
     std::optional<Px> bound;
     if (ref.is_positive() && !sell) bound = px_scale_pct(ref, item.max_chase_pct, true);
     if (ref.is_positive() && sell && !item.is_trailing_stop) bound = px_scale_pct(ref, item.max_drop_pct, false);
-    if (!ctx.db().claim_compensation_order(item.id, core::CompStatus::Queued)) return std::nullopt;
+    if (!claim_active_compensation(ctx, item.id)) return std::nullopt;
     item.status = core::CompStatus::Processing;
     item.cash_deferred = false;  // V-P1-02: mirror DB claim clear in memory
     item.wait_code.clear();      // V-P1-07: clear stale wait_code & old cash defer epoch on claim
@@ -331,9 +334,12 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
     a.exclude_comp_ids = later;
     a.price_bound = bound;
     LegRow row;
+    std::vector<LegRow> receipts;
     try {
-        row = execute_etf_bot_leg(ctx, gw, *bot, a, events);
+        row = execute_etf_bot_leg(ctx, gw, *bot, a, events, &receipts);
     } catch (const std::exception& e) {
+        // The PendingSubmit transaction has rolled back. Never requeue a concurrently retired row.
+        if (!check_processing_compensation(ctx, item.id)) return std::nullopt;
         // V-P1-05: if an order was already created before throwing (e.g. TW split leg 0), finalize via
         // finalize_with_existing_order so deterministic `{id}-rem` is created instead of mutating item.quantity.
         if (auto existing = find_existing_comp_order(ctx, item.id)) {
@@ -382,7 +388,7 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
         if (item.etf_basket_id && !item.etf_basket_id->empty()) {
             const std::string r_iso = core::format_iso_utc(ctx.now_ms() + 15'000);
             for (auto sib : ctx.db().list_compensation_orders_safe(std::string("queued")).valid) {
-                if (sib.id == item.id || sib.etf_basket_id != item.etf_basket_id) continue;
+                if (sib.id == item.id || sib.etf_basket_id != item.etf_basket_id || rejection_cooling_down(ctx, sib)) continue;
                 sib.wait_code = "basket_reconcile";
                 sib.next_retry_at = r_iso;
                 sib.resolution_note = "同籃子前序委託對帳中，待券商 API 確認後自動續送";
@@ -421,21 +427,11 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
                 o.bot_id = bot->id; o.leg_type = item.leg_type; o.leg_index = item.leg_index;
                 o.etf_basket_id = item.etf_basket_id; o.symbol = item.symbol; o.action = item.action;
                 note_leg_failure(ctx, o, row.message);
-                const std::int64_t attempts = leg_attempts_of(ctx, bot->id, item.leg_type, item.leg_index, item.symbol);
-                const core::RejectCategory cat = row.reject_category.value_or(market::classify_rejection(row.message));
-                const bool protective_exit =
-                    rem_item.is_trailing_stop || (item.leg_type == storage::LegType::TpTier && item.leg_index == 3);
-                const bool counting = market::is_counting_rejection(cat);
-                const bool permanent = !protective_exit && counting && (!row.block_code || attempts >= kMaxEtfLegAttempts);
-                if (permanent) {
-                    const std::string hreason = attempts >= kMaxEtfLegAttempts ? kHaltRejectCap : kHaltRejectPermanent;
-                    halt_etf_leg(ctx, bot->id, item.leg_type, item.leg_index, item.symbol, hreason);
-                    close_etf_comp(ctx, rem_item, core::CompStatus::Failed, "剩餘拆單遭拒並停止補單：" + row.message);
-                    events.push_back(emit_compensation_failed(ctx, rem_item));
-                } else {
+                // The shared finalizer already applied broker rejection policy and stamped the delay once.
+                if (row.block_code) {
                     ++rem_item.retry_count;
-                    defer(ctx, rem_item, "剩餘拆單暫未成功：" + row.message + "，當日將自動重試",
-                          backoff_seconds(rem_item.retry_count, rem_item.is_trailing_stop || protective_exit));
+                    defer(ctx, rem_item, "剩餘拆單暫未送出：" + row.message,
+                          backoff_seconds(rem_item.retry_count, rem_item.is_trailing_stop));
                 }
             } else {
                 if (out_abort_basket && row.outcome == "offline") *out_abort_basket = true;
@@ -470,7 +466,8 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
         const core::RejectCategory cat = row.reject_category.value_or(market::classify_rejection(row.message));
         const bool protective_exit = item.is_trailing_stop || (item.leg_type == storage::LegType::TpTier && item.leg_index == 3);
         const bool counting = market::is_counting_rejection(cat);
-        const bool permanent = !protective_exit && counting && (!row.block_code || attempts >= kMaxEtfLegAttempts);
+        const auto retry = rejection_retry_delay(item, cat, protective_exit);
+        const bool permanent = row.block_code ? (!protective_exit && counting && attempts >= kMaxEtfLegAttempts) : !retry;
         if (permanent) {
             const std::string hreason = attempts >= kMaxEtfLegAttempts ? kHaltRejectCap : kHaltRejectPermanent;
             halt_etf_leg(ctx, bot->id, item.leg_type, item.leg_index, item.symbol, hreason);
@@ -489,14 +486,14 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
                 ++item.retry_count;
                 item.is_gap_fill = true;
                 item.cash_deferred = false;
-                defer(ctx, item, "第 " + std::to_string(item.retry_count) + " 次未成功：" + row.message + "，當日將自動重試",
-                      backoff_seconds(item.retry_count, item.is_trailing_stop || protective_exit));
+                item.wait_code = "reject_wait";
+                defer(ctx, item, "第 " + std::to_string(item.retry_count) + " 次未成功：" + row.message + "，當日將自動重試", *retry);
             }
             if (protective_exit) {
                 Json ap = Json::object();
                 ap["bot_id"] = bot->id;
                 ap["symbol"] = item.symbol;
-                ap["reason"] = "自組ETF 移動停利 " + item.symbol + " 暫時遭拒（" + row.message + "），已保持重試保護，絕不永久停擺";
+                ap["reason"] = "自組ETF 移動停利 " + item.symbol + " 暫時遭拒（" + row.message + "），已保留原委託限制，將依重試上限處理";
                 if (auto tev = emit_throttled(ctx, "etf_t3_reject:" + bot->id + ":" + item.symbol,
                                               make_event("trailing_stop_unfilled_alert", std::move(ap)), 300'000, true)) {
                     events.push_back(std::move(*tev));
@@ -521,7 +518,7 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
     }
     refresh_etf_bot(ctx, bot->id);
     if (!row.sent.is_positive()) return std::nullopt;
-    return etf_basket_event(ctx, ctx.db().get_bot(bot->id).value_or(*bot), item.action, label, {row}, label);
+    return etf_basket_event(ctx, ctx.db().get_bot(bot->id).value_or(*bot), item.action, label, receipts, label, true, a.basket_id);
 }
 
 }  // namespace
@@ -543,6 +540,9 @@ storage::QueuedCompensationOrder new_etf_comp(EngineContext& ctx, const storage:
     c.etf_basket_id = b.basket_id();
     c.custom_etf_id = bot.custom_etf_id;
     c.is_gap_fill = gap;
+    if (gap && c.etf_basket_id) {
+        if (auto key = ctx.db().get_kv("etf_gap_key:" + *c.etf_basket_id)) c.intent_id = *key + "|gap:" + leg.symbol;
+    }
     c.retry_count = gap ? leg.attempts : 0;
     if (gap) c.next_retry_at = retry_at(ctx, leg, b.is_t3());
     c.is_trailing_stop = b.is_t3();
@@ -554,8 +554,8 @@ storage::QueuedCompensationOrder new_etf_comp(EngineContext& ctx, const storage:
     c.tif = default_tif(ctx);
     c.reason = reason;
     c.queued_session = std::string(core::to_string(session.session));
-    c.scheduled_open_tw = gap ? "盤中自動補單" : session.next_rth_exec_tw;
     c.target_et_date = b.fired_date();
+    c.scheduled_open_tw = scheduled_open(c, ctx.profile().tw(), ctx.now_ms(), gap ? "盤中自動補單" : session.next_rth_exec_tw);
     c.created_at = ctx.now_iso();
     return c;
 }
@@ -568,7 +568,7 @@ EngineEvent queue_etf_basket(EngineContext& ctx, const storage::BotConfig& bot, 
     ctx.db().atomic([&] {
         auto fresh = ctx.db().get_bot(bot.id).value_or(bot);
         const auto b = find_basket(fresh, kind, index);
-        if (!b) return;
+        if (!b || b->skipped()) return;
         for (const auto& [sym, q] : qtys) {
             for (const auto& l : b->legs()) {
                 if (l.symbol != sym) continue;
@@ -597,7 +597,7 @@ EngineEvent queue_etf_basket(EngineContext& ctx, const storage::BotConfig& bot, 
     p["symbol"] = bot.symbol;
     p["action"] = std::string(core::to_string(action));
     p["queued_count"] = static_cast<std::int64_t>(rows.size());
-    p["scheduled_open_tw"] = m.session.next_rth_exec_tw;
+    p["scheduled_open_tw"] = rows.empty() ? m.session.next_rth_exec_tw : rows.front().scheduled_open_tw;
     p["legs"] = std::move(legs);
     p["message"] = reason;
     EngineEvent ev = make_event("etf_bot_basket_queued", std::move(p));
@@ -605,35 +605,45 @@ EngineEvent queue_etf_basket(EngineContext& ctx, const storage::BotConfig& bot, 
     return ev;
 }
 
-std::vector<EngineEvent> queue_etf_gaps(EngineContext& ctx, const std::string& bot_id) {
+std::vector<EngineEvent> queue_etf_gaps(EngineContext& ctx, const std::string& bot_id, const std::string& only_basket) {
     auto bot = ctx.db().get_bot(bot_id);
     if (!bot) return {};
     const storage::AppSettings s = ctx.settings();
     const market::MarketSessionInfo session = ctx.session(&s);
     if (ctx.must_queue_for_rth(session, s)) return {};  // refills go out while the market is open (A8 carry-over)
     const bool killed = ctx.kill().latched() || ctx.kill().is_active(s.kill_switch);
-    const EtfInflight in = etf_inflight(ctx, bot->id);
     // P2-22: pre-fetch free_etf_bot_shares (broker list_positions IPC) strictly OUTSIDE LedgerDb::atomic() write lock!
     std::map<std::string, Shares> free_sell;
     for (const auto& b : baskets(*bot)) {
-        if (!b.fired_date() || b.action() == core::Action::Buy) continue;
+        if (!b.fired_date() || b.action() == core::Action::Buy || (!only_basket.empty() && b.basket_id() != only_basket)) continue;
         for (const auto& l : b.legs()) {
             if (free_sell.count(l.symbol) == 0) free_sell[l.symbol] = free_etf_bot_shares(ctx, *bot, l.symbol);
         }
     }
     std::vector<storage::QueuedCompensationOrder> added;
     ctx.db().atomic([&] {
+        bot = ctx.db().get_bot(bot_id);
+        if (!bot) return;
+        const EtfInflight in = etf_inflight(ctx, bot->id);
         for (const auto& b : baskets(*bot)) {
-            if (!b.fired_date()) continue;
+            if (!b.fired_date() || b.skipped() || (!only_basket.empty() && b.basket_id() != only_basket)) continue;
             const bool buy = b.action() == core::Action::Buy;
             // P1-8: pause ALL gap refills in a basket while ANY leg of that basket has an Unknown/NeedsReview order!
             const bool basket_unclear = std::any_of(in.orders.begin(), in.orders.end(), [&](const auto& o) {
                 return o.etf_basket_id == b.basket_id() && unclear_status(o.status);
             });
             if (basket_unclear) continue;
+            bool checked_rejections = false;
             for (auto& l : b.legs()) {
                 Shares missing = etf_missing(b, l, in);
                 if (!missing.is_positive() || !l.halt_reason.empty() || leg_held(l, session)) continue;
+                if (!checked_rejections && b.basket_id()) {
+                    // Older ledgers may have committed the refusal before recording the basket outcome.
+                    for (const auto& o : ctx.db().list_orders_by_etf_basket(*b.basket_id()))
+                        (void)halt_rejected_leg(*bot, o);
+                    checked_rejections = true;
+                }
+                if (!l.halt_reason.empty()) continue;
                 if (!b.is_t3() && l.attempts >= kMaxEtfLegAttempts) {
                     l.halt_reason = kHaltRejectCap;
                     continue;
@@ -649,7 +659,8 @@ std::vector<EngineEvent> queue_etf_gaps(EngineContext& ctx, const std::string& b
                 const std::string why = l.last_error.empty() ? "委託未成交即結束" : "前次失敗：" + l.last_error;
                 auto c = new_etf_comp(ctx, *bot, b, b.action(), l, missing, session,
                                       "自組ETF " + bot->symbol + " 缺口" + (buy ? "補買" : "補賣") + "（" + why + "）", true, &s);
-                added.push_back(ctx.db().save_compensation_order(c, ctx.now_iso()));
+                if (!storage::comp_lineage_cancelled(ctx.db(), c))
+                    added.push_back(ctx.db().save_compensation_order(c, ctx.now_iso()));
             }
         }
         refresh_basket_status(ctx, *bot);
@@ -690,7 +701,7 @@ std::vector<EngineEvent> process_etf_bot_compensations(EngineContext& ctx, Order
         auto item = *live;
         auto bot = ctx.db().get_bot(item.bot_id.value_or(""));
         const auto b = bot ? find_basket(*bot, item.leg_type, item.leg_index) : std::nullopt;
-        if (!bot || !b || item.cycle_count != std::optional<std::int64_t>(bot->cycle_count) || b->basket_id() != item.etf_basket_id) {
+        if (!bot || !b || b->skipped() || item.cycle_count != bot->cycle_count || b->basket_id() != item.etf_basket_id) {
             close_etf_comp(ctx, item, core::CompStatus::CancelledUser, "對應的機器人批次已結束，取消排隊單");
             continue;
         }
@@ -722,6 +733,7 @@ std::vector<EngineEvent> process_etf_bot_compensations(EngineContext& ctx, Order
         }
         // V-P1-06 + V-P1-12: respect next_retry_at backoff for BOTH gap-fill and non-gap opening rows, while
         // waking cash_wait rows immediately whenever pools or live balance cache changed (cash_epoch bumped).
+        if (rejection_cooling_down(ctx, item)) continue;
         if (!force && iso_in_future(ctx, item.next_retry_at)) {
             const auto ep = ctx.balance().comp_cash_defer_epoch.find(item.id);
             const bool cash_woken = (item.cash_deferred || item.wait_code == "cash_wait") &&
@@ -750,38 +762,6 @@ std::vector<EngineEvent> process_etf_bot_compensations(EngineContext& ctx, Order
         }
     }
     return events;
-}
-
-bool etf_preopen_refs_ready(EngineContext& ctx, const EtfMarket& m) {
-    if (ctx.profile().paper) return true;
-    for (const auto& c : m.etf.constituents) {
-        if (const auto it = m.quotes.find(c.symbol); it != m.quotes.end() && it->second.is_halted) continue;
-        try {
-            const auto ref = ctx.broker().get_reference_price(c.symbol);
-            if (!ref || !ref->is_positive()) return false;
-        } catch (const std::exception&) { return false; }
-    }
-    return true;
-}
-
-bool etf_reference_nav_above_line(EngineContext& ctx, const storage::BotConfig& bot, const EtfMarket* m) {
-    std::optional<storage::CustomEtf> etf;
-    if (m != nullptr) etf = m->etf;
-    else { try { etf = load_bot_etf(ctx, bot.custom_etf_id.value_or("")); } catch (const std::exception&) { return false; } }
-    if (!bot.trailing_high_price.is_positive()) return false;
-    QuoteMap quotes;
-    for (const auto& c : etf->constituents) {
-        feeds::Quote q;
-        if (m != nullptr && m->quotes.count(c.symbol)) q = m->quotes.at(c.symbol);
-        else if (auto sq = safe_quote(ctx, c.symbol)) q = *sq;
-        std::optional<Px> ref;
-        try { ref = ctx.broker().get_reference_price(c.symbol); } catch (const std::exception&) { ref.reset(); }
-        if (!ref || !ref->is_positive()) return false;
-        q.price = *ref;
-        quotes[c.symbol] = q;
-    }
-    const NavEval nav = evaluate_virtual_nav(ctx, *etf, quotes);
-    return !nav.held && nav.nav.is_positive() && nav.nav > stop_line(bot);
 }
 
 }  // namespace gt::engine::etf

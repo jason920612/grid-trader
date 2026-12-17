@@ -17,19 +17,20 @@ import {
 } from 'lucide-react'
 import { useAppDialog } from './AppDialogProvider'
 import { resolveEffectiveFreeCash } from '../utils/cashDisplay'
+import { orderNotice } from '../utils/orderNotice'
+import { twSpotSchedule } from '../utils/compStatus'
+import { confirmedSpotSplit, spotBuyReserveSummary, spotPreviewAmounts, spotSellNotice } from '../utils/spotReceipt'
+import { submitSpotOrder } from '../utils/spotSubmission'
+import {
+  botDraft, botDraftInput, botPlanSummary, botPreviewForTicket, draftNumber, parseBotDraft, parseSpotDraft,
+  type BotTemplate,
+} from '../utils/tradeDraft'
+import { useTradeContext } from '../utils/useTradeContext'
+import { beginOrderSubmission } from '../utils/orderSubmissionGuard'
 import { ClassicGridPanel } from './ClassicGridPanel'
 import { EtfBasketLegs } from './EtfBasketLegs'
 import type { ClassicGridChartOverlay } from './GridChart'
-import {
-  api,
-  clearPendingOrderKey,
-  getOrCreatePendingOrderKey,
-  getSelectedAccountId,
-  getUnresolvedUnknownOrders,
-  isAmbiguousOrderError,
-  isDefiniteRejectionError,
-  markPendingOrderUnknown,
-} from '../api'
+import { api, getUnresolvedUnknownOrders, isAmbiguousOrderError } from '../api'
 import type {
   AnchorMode,
   BrokerType,
@@ -38,7 +39,6 @@ import type {
   MarketSessionInfo,
   PoolAllocation,
   PreviewResult,
-  QueuedCompensationOrder,
   SpotPreviewResult,
   StrategyType,
   TifType,
@@ -57,8 +57,7 @@ import {
   isTwAccount,
 } from '../utils/format'
 import { sumLegCost } from '../utils/botInstrument'
-import { queueHintText } from '../utils/compStatus'
-import { accountShortLabel, botExecutionRule, brokerWord, cashPoolLabel, orderCheckPlace, queuedExecution } from '../utils/marketCopy'
+import { accountShortLabel, botExecutionRule, cashPoolLabel, orderCheckPlace, queuedExecution } from '../utils/marketCopy'
 import { useCustomEtfRequestable } from '../utils/liveCustomEtfs'
 
 export type RightPanelMode = 'bot' | 'spot'
@@ -165,21 +164,14 @@ export function RightTradePanel({
   const [botStep, setBotStep] = useState<'catalog' | 'form' | 'classic_grid'>('catalog')
   const [strategyType, setStrategyType] = useState<StrategyType>('wide_grid')
   const [anchorMode, setAnchorMode] = useState<AnchorMode>('deep_dip')
-  const [budgetUsd, setBudgetUsd] = useState(isTw ? 150000 : 19272)
-  const [w1, setW1] = useState(25)
-  const [w2, setW2] = useState(31)
-  const [w3, setW3] = useState(44)
-  const [d1, setD1] = useState(0)
-  const [d2, setD2] = useState(10)
-  const [d3, setD3] = useState(20)
-  const [tp1, setTp1] = useState(18)
-  const [tp2, setTp2] = useState(30)
-  const [trailingStop, setTrailingStop] = useState(9)
-  const [skimRatio, setSkimRatio] = useState(70)
+  const [draft, setDraft] = useState(() => botDraft('wide_grid', isTw))
+  const [botTouched, setBotTouched] = useState(false)
   const [immediateT1, setImmediateT1] = useState(true)
-  const [manualRefHigh, setManualRefHigh] = useState('')
-  const [botPreview, setBotPreview] = useState<PreviewResult | null>(null)
-  const [botPreviewSig, setBotPreviewSig] = useState('')
+  const setField = (field: keyof typeof draft, value: string) => {
+    setDraft(previous => ({ ...previous, [field]: value }))
+  }
+  const botInput = (field: keyof typeof draft) => botDraftInput(draft, field, setField, () => setBotTouched(true))
+  const [previewedBot, setPreviewedBot] = useState<{ sig: string; data: PreviewResult } | null>(null)
   const [botPreviewErr, setBotPreviewErr] = useState('')
   const [botPreviewRetry, setBotPreviewRetry] = useState(0)
   const [botSubmitting, setBotSubmitting] = useState(false)
@@ -193,7 +185,9 @@ export function RightTradePanel({
   const [limitPrice, setLimitPrice] = useState<string>(
     priceReady && currentPrice > 0 ? currentPrice.toFixed(2) : ''
   )
-  const [quantity, setQuantity] = useState<number>(initialSpotQty ?? (isTw ? 100 : 10))
+  const [quantityDraft, setQuantityDraft] = useState(String(initialSpotQty ?? (isTw ? 100 : 10)))
+  const [spotTouched, setSpotTouched] = useState(false)
+  const setQuantity = (shares: number) => setQuantityDraft(String(shares))
   const [targetUsd, setTargetUsd] = useState<string>('')
   const [spotNote, setSpotNote] = useState('')
   const [queueForOpen, setQueueForOpen] = useState(false)
@@ -208,6 +202,8 @@ export function RightTradePanel({
   const forceQueueOffHours = (isOffHours && (!isPaper || enforceRthInPaper)) || isTwPreopenMkt
   const willQueueForOpen = forceQueueOffHours || (isOffHours && queueForOpen)
 
+  const { quantity, price: parsedLimitVal, error: spotInputError } =
+    parseSpotDraft(quantityDraft, limitPrice, targetUsd, orderType === 'MKT')
   const isTwCommonMultiple = quantity >= 1000 && quantity % 1000 === 0
   const heldPos = manualPositions.find((p) => p.symbol === symbol) || null
   const lastPriceInitSymbolRef = useRef<string>('')
@@ -220,7 +216,10 @@ export function RightTradePanel({
       prevSymbolRef.current = symbol
       lastPriceInitSymbolRef.current = ''
       setLimitPrice('')
-      setManualRefHigh('')
+      setField('manualRefHigh', '')
+      setPreviewedBot(null)
+      setBotPreviewErr('')
+      setSpotTouched(false)
       setSpotPreview(null)
       setSpotPreviewErr('')
       setTargetUsd('')
@@ -288,28 +287,22 @@ export function RightTradePanel({
     }
   }, [isTw, isTwCommonMultiple, isUsShioaji, spotAction, orderType, tif, willQueueForOpen])
 
-  const parsedManualRefHigh = anchorMode === 'swing_high' && !isEtf ? Number(manualRefHigh) : NaN
-  const botParams = {
+  const useReferenceHigh = anchorMode === 'swing_high' && !isEtf
+  const parsedBot = parseBotDraft(draft, isTw, useReferenceHigh)
+  const botParams = parsedBot.values && {
     symbol,
     ...(customEtfId ? { custom_etf_id: customEtfId } : {}),
     strategy_type: strategyType,
     anchor_mode: anchorMode,
-    ...(Number.isFinite(parsedManualRefHigh) && parsedManualRefHigh > 0
-      ? { reference_high: parsedManualRefHigh }
-      : {}),
-    budget_usd: budgetUsd,
-    tranche_weights: [w1, w2, w3],
-    buy_drops_pct: [d1, d2, d3],
-    tp1_pct: tp1,
-    tp2_pct: tp2,
-    trailing_stop_pct: trailingStop,
+    ...parsedBot.values,
   }
-  const botParamsSig = JSON.stringify(botParams)
-  // A basket may only be created from a preview of exactly these inputs: every batch must afford every constituent
-  const etfPreviewFresh = Boolean(botPreview && botPreviewSig === botParamsSig && !botPreviewErr)
-  const etfBudgetShort = isEtf && botPreview?.budget_sufficient === false
-  // The basket plan moves with the NAV, so re-price it whenever the dashboard brings a new one
   const etfPreviewNav = isEtf ? currentPrice : 0
+  const botParamsSig = JSON.stringify([brokerType, botParams, etfPreviewNav])
+  const { data: botPreview, tradable } = botPreviewForTicket(previewedBot, botParamsSig, botPreviewErr)
+  const etfBudgetShort = isEtf && botPreview?.budget_sufficient === false
+  const botReady = Boolean(mode === 'bot' && botStep === 'form' && botParams && tradable &&
+    (!isEtf || etfRequestable) && !killSwitch)
+  const validBotContext = useTradeContext(brokerType, JSON.stringify([botParamsSig, immediateT1]), botReady, onNotify)
 
   // Clear Classic Grid preview overlay whenever leaving classic_grid step or switching to ETF / spot
   useEffect(() => {
@@ -318,78 +311,51 @@ export function RightTradePanel({
     }
   }, [mode, botStep, isEtf, onClassicGridOverlayChange])
 
-  // Live Bot Preview
+  // Invalidate both the ticket and the chart while repricing. Never leave
+  // an older preview available after an input change or a failed request.
   useEffect(() => {
-    if (mode !== 'bot' || botStep !== 'form' || (isEtf && !etfRequestable)) {
-      onPreviewUpdate?.(null, strategyType)
-      return
-    }
-    let alive = true
-    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    setPreviewedBot(null)
+    setBotPreviewErr('')
+    onPreviewUpdate?.(null, strategyType)
+    if (mode !== 'bot' || botStep !== 'form' || !botParams || (isEtf && !etfRequestable)) return
+    const ctrl = new AbortController()
     const timer = setTimeout(() => {
-      api
-        .previewBot(
-          { ...botParams, budget_usd: Math.max(budgetUsd, 100) },
-          brokerType
-        )
-        .then((res) => {
-          if (alive) {
-            setBotPreview(res)
-            setBotPreviewSig(botParamsSig)
-            setBotPreviewErr('')
-            onPreviewUpdate?.(res, strategyType)
-          }
+      api.previewBot(botParams, brokerType, ctrl.signal)
+        .then(data => {
+          if (ctrl.signal.aborted) return
+          setPreviewedBot({ sig: botParamsSig, data })
+          onPreviewUpdate?.(data, strategyType)
         })
-        .catch((e) => {
-          if (!alive) return
-          setBotPreviewErr((e as Error).message || '試算失敗')
-          retryTimer = setTimeout(() => setBotPreviewRetry((n) => n + 1), 15_000)
+        .catch(e => {
+          if (ctrl.signal.aborted) return
+          setPreviewedBot(null)
+          onPreviewUpdate?.(null, strategyType)
+          setBotPreviewErr(orderNotice(e, undefined, '請檢查輸入資料與連線。'))
         })
     }, 150)
     return () => {
-      alive = false
+      ctrl.abort()
       clearTimeout(timer)
-      clearTimeout(retryTimer)
     }
-  }, [
-    mode,
-    botStep,
-    symbol,
-    strategyType,
-    anchorMode,
-    manualRefHigh,
-    budgetUsd,
-    w1,
-    w2,
-    w3,
-    d1,
-    d2,
-    d3,
-    tp1,
-    tp2,
-    trailingStop,
-    brokerType,
-    onPreviewUpdate,
-    isEtf,
-    customEtfId,
-    etfRequestable,
-    etfPreviewNav,
-    botPreviewRetry,
-  ])
+  }, [mode, botStep, botParamsSig, strategyType, brokerType, onPreviewUpdate, isEtf, etfRequestable, botPreviewRetry])
+
+  useEffect(() => {
+    if (!botPreviewErr) return
+    const retry = setTimeout(() => setBotPreviewRetry(n => n + 1), 15_000)
+    return () => clearTimeout(retry)
+  }, [botPreviewErr])
 
   // P3-5 / R2 P3-1: Auto-poll preview every 15s while BUY is blocked OR preview errored (null) with valid inputs!
   const [previewRefreshTick, setPreviewRefreshTick] = useState(0)
-  const parsedLimitForPoll = Number(limitPrice)
-  const validInputsForPoll = Boolean(
-    priceReady &&
-      quantity > 0 &&
-      (orderType === 'MKT' || (Number.isFinite(parsedLimitForPoll) && parsedLimitForPoll > 0))
-  )
+  const splitExpectation = spotPreview && confirmedSpotSplit(spotPreview, spotAction, isTw)
+  const previewError = spotPreview && !splitExpectation
+    ? '缺少本日賣出股數、預約股數或預約交易日，請重新試算。' : spotPreviewErr
+  const validInputsForPoll = priceReady && !spotInputError
   const shouldPollSpotPreview = Boolean(
     mode === 'spot' &&
       !isEtf &&
       validInputsForPoll &&
-      (!spotPreview || (spotAction === 'BUY' && !spotPreview.sufficient_funds))
+      (!spotPreview || !splitExpectation || (spotAction === 'BUY' && !spotPreview.sufficient_funds))
   )
   useEffect(() => {
     if (!shouldPollSpotPreview) return
@@ -400,24 +366,26 @@ export function RightTradePanel({
   }, [shouldPollSpotPreview])
 
   // P2-12: Exact signature of current spot ticket inputs so an outdated preview can NEVER authorize a changed order!
-  const parsedLimitVal = Number(limitPrice)
   const currentSpotPreviewSig = JSON.stringify([
     brokerType,
     symbol,
     spotAction,
     orderType,
     tif,
-    Math.max(0, Math.floor(quantity || 0)),
+    quantity,
     orderType === 'LMT' ? (Number.isFinite(parsedLimitVal) ? parsedLimitVal : null) : null,
     willQueueForOpen,
+    marketSession?.is_preopen_auction, marketSession?.is_closing_auction,
+    pools.broker_cash_usd, pools.skimmed_cash_pool_usd, stagedBuyReservedUsd, heldPos?.shares,
+    activeCompSig, activeBotsReserveSig, riskSettingsSig, protectActiveBotReserve, openOrdersCount,
+    effectiveFreeCashUsd, cashBlockActive,
   ])
 
   // Live Spot Pre-trade Fee & Net Settlement Preview (P1-12 / P2-12: verify symbol & exact input signature!)
   useEffect(() => {
     if (mode !== 'spot' || isEtf) return
-    const parsedPrice = Number(limitPrice)
     const reqSig = currentSpotPreviewSig
-    if (!priceReady || (orderType === 'LMT' && !(parsedPrice > 0))) {
+    if (!validInputsForPoll) {
       setSpotPreview(null)
       setSpotPreviewErr('')
       setSpotPreviewSig('')
@@ -441,8 +409,8 @@ export function RightTradePanel({
             action: spotAction,
             order_type: orderType,
             tif,
-            quantity: Math.max(0, Math.floor(quantity || 0)),
-            limit_price: orderType === 'LMT' ? parsedPrice : null,
+            quantity,
+            limit_price: orderType === 'LMT' ? parsedLimitVal : null,
             queue_for_open: willQueueForOpen,
           },
           brokerType,
@@ -459,7 +427,7 @@ export function RightTradePanel({
         .catch((e) => {
           if (alive && !ctrl.signal.aborted) {
             setSpotPreview(null)
-            setSpotPreviewErr((e as Error)?.message || '委託試算暫時無法連線，系統將自動重試')
+            setSpotPreviewErr(orderNotice(e, undefined, '請檢查輸入資料與連線。'))
             setSpotPreviewSig('')
             spotPreviewSigRef.current = ''
           }
@@ -482,6 +450,7 @@ export function RightTradePanel({
     limitPrice,
     willQueueForOpen,
     currentSpotPreviewSig,
+    validInputsForPoll,
     pools.broker_cash_usd,
     pools.skimmed_cash_pool_usd,
     stagedBuyReservedUsd,
@@ -497,47 +466,12 @@ export function RightTradePanel({
     previewRefreshTick,
   ])
 
-  const openBotTemplate = (preset: 'wide_grid' | 'core_dca' | 'deep_martingale') => {
-    if (preset === 'core_dca') {
-      setStrategyType('core_dca')
-      setAnchorMode('deep_dip')
-      setBudgetUsd(isTw ? 100000 : 7709)
-      setW1(34)
-      setW2(33)
-      setW3(33)
-      setD1(0)
-      setD2(8)
-      setD3(16)
-      setImmediateT1(true)
-    } else if (preset === 'deep_martingale') {
-      setStrategyType('wide_grid')
-      setAnchorMode('deep_dip')
-      setBudgetUsd(isTw ? 200000 : 19272)
-      setW1(20)
-      setW2(30)
-      setW3(50)
-      setD1(0)
-      setD2(10)
-      setD3(20)
-      setTp1(15)
-      setTp2(28)
-      setTrailingStop(8)
-      setImmediateT1(true)
-    } else {
-      setStrategyType('wide_grid')
-      setAnchorMode('deep_dip')
-      setBudgetUsd(isTw ? 150000 : 19272)
-      setW1(25)
-      setW2(31)
-      setW3(44)
-      setD1(0)
-      setD2(10)
-      setD3(20)
-      setTp1(18)
-      setTp2(30)
-      setTrailingStop(9)
-      setImmediateT1(true)
-    }
+  const openBotTemplate = (preset: BotTemplate) => {
+    setStrategyType(preset === 'core_dca' ? 'core_dca' : 'wide_grid')
+    setAnchorMode('deep_dip')
+    setDraft(botDraft(preset, isTw))
+    setBotTouched(false)
+    setImmediateT1(true)
     setBotStep('form')
   }
 
@@ -564,13 +498,20 @@ export function RightTradePanel({
   }
 
   const _handleCreateBotInner = async () => {
-    const isStillValidContext = () => {
-      if (!botMountedRef.current) return false
-      const sel = getSelectedAccountId()
-      return !sel || sel === brokerType
+    const isStillValidContext = validBotContext
+    const { values, error } = parseBotDraft(draft, isTw, useReferenceHigh)
+    if (!values || !botParams) {
+      setBotTouched(true)
+      onNotify(error)
+      return
     }
+    const { budget_usd: budgetUsd, tranche_weights, buy_drops_pct, reference_high } = values
     if (killSwitch) {
       onNotify('緊急停止開啟中，禁止建立機器人')
+      return
+    }
+    if (!botReady) {
+      onNotify('請等候最新試算成功並核對交易條件後再建立。')
       return
     }
     // P1-4: Warn before creating a duplicate bot when an unresolved unknown order exists for this symbol!
@@ -605,13 +546,18 @@ export function RightTradePanel({
         fresh = await api.previewBot(botParams, brokerType, ctrl.signal)
       } catch (e) {
         if (!isStillValidContext() || ctrl.signal.aborted) return
-        onNotify(`無法試算 ${symbol}，尚未建立機器人：${(e as Error).message}`)
+        const message = orderNotice(e, undefined, '請檢查輸入資料與連線。')
+        setPreviewedBot(null)
+        setBotPreviewErr(message)
+        onPreviewUpdate?.(null, strategyType)
+        onNotify(`無法試算 ${symbol}，尚未建立機器人：${message}`)
         return
       }
       if (!isStillValidContext()) return
       if (fresh.untradable_reason || fresh.budget_sufficient === false) {
-        setBotPreview(fresh)
-        onNotify(`無法建立：${fresh.untradable_reason || '預算不足以讓每一批買進所有成分股'}`)
+        setPreviewedBot({ sig: botParamsSig, data: fresh })
+        onPreviewUpdate?.(fresh, strategyType)
+        onNotify(`無法建立：${orderNotice(fresh.untradable_reason, undefined, '預算不足以讓每一批買進所有成分股')}`)
         return
       }
       const requestedT1 = anchorMode === 'deep_dip' && immediateT1
@@ -642,7 +588,7 @@ export function RightTradePanel({
         title: `${modeLbl} 確認建立機器人`,
         message: `標的：${symbol}${
           isEtf ? `（自組 ETF，每批買進 ${fresh.tranches[0]?.etf_legs?.length ?? 0} 檔成分股）` : ''
-        }\n預算：${fmtMoney(budgetUsd, ccy)}\n執行：${isTw && !isEtf ? botExecutionRule('TW') : '觸價直接自動掛單'}，可隨時停止加碼、暫停或急停${buyNowTxt}\n\n確定建立？`,
+        }\n預算：${fmtMoney(budgetUsd, ccy)}\n${botPlanSummary(values, strategyType === 'core_dca')}\n執行：${isTw && !isEtf ? botExecutionRule('TW') : '觸價直接自動掛單'}，可隨時停止加碼、暫停或急停${buyNowTxt}\n\n確定建立？`,
         confirmText: '確認建立',
         tone: isLiveAccount(brokerType) ? 'danger' : 'warning',
       })
@@ -655,33 +601,28 @@ export function RightTradePanel({
       strategyType,
       'full_auto',
       anchorMode,
-      ...(Number.isFinite(parsedManualRefHigh) && parsedManualRefHigh > 0 ? [parsedManualRefHigh] : []),
+      ...(reference_high != null ? [reference_high] : []),
       budgetUsd,
-      w1,
-      w2,
-      w3,
-      d1,
-      d2,
-      d3,
-      tp1,
-      tp2,
-      trailingStop,
-      skimRatio,
+      ...tranche_weights,
+      ...buy_drops_pct,
+      values.tp1_pct,
+      values.tp2_pct,
+      values.trailing_stop_pct,
+      values.skim_ratio_pct,
       immediateT1,
       ...(customEtfId ? [customEtfId] : []),
     ])
     const botSummary = `建立 ${symbol} 機器人（${fmtMoney(budgetUsd, ccy)}）`
-    const idemKey = getOrCreatePendingOrderKey('bot', brokerType, sig, 'bot', botSummary)
+    const submission = beginOrderSubmission('bot', brokerType, sig, 'bot', botSummary)
     try {
       const created = await api.createBot(
         {
           ...botParams,
           execution_mode: 'full_auto',
-          skim_ratio_pct: skimRatio,
           immediate_first_tranche: anchorMode === 'deep_dip' && immediateT1,
         },
         brokerType,
-        idemKey
+        submission.key
       )
       const hasUnknownTranche = created.tranches.some(
         (t) =>
@@ -689,17 +630,9 @@ export function RightTradePanel({
           (t.etf_legs || []).some((l) => /不明|unknown/i.test(l.last_error || ''))
       )
       if (hasUnknownTranche) {
-        // P1-4: Retain idempotency key & trigger persistent global unknown-order warning banner!
-        markPendingOrderUnknown(
-          'bot',
-          brokerType,
-          sig,
-          botSummary,
-          '第 1 批開單買進委託結果不明（券商回應逾時），請先核對再決定是否重試',
-          idemKey
-        )
+        submission.markUnknown('第 1 批開單買進委託結果不明（券商回應逾時），請先核對再決定是否重試')
       } else {
-        clearPendingOrderKey('bot', brokerType, sig)
+        submission.clear()
       }
       const t1 = created.tranches[0]
       const t1Txt =
@@ -718,34 +651,27 @@ export function RightTradePanel({
           : '；⚠️ 第 1 批尚未送出（急停、現金不足、報價或券商異常），條件恢復且價格在買點內才會自動送單'
       onNotify(`已建立 ${symbol} 自動網格機器人${t1Txt}`)
       if (botMountedRef.current) setBotStep('catalog')
-      await onCompleted()
+      await onCompleted().catch(() => onNotify('機器人已建立，畫面尚未更新。請重新整理後核對，勿重複建立。'))
     } catch (e) {
-      if (isDefiniteRejectionError(e)) {
-        clearPendingOrderKey('bot', brokerType, sig)
-        onNotify(`建立失敗：${(e as Error).message}`)
-      } else {
-        markPendingOrderUnknown('bot', brokerType, sig, botSummary, (e as Error).message, idemKey)
-        onNotify(
-          isAmbiguousOrderError(e)
-            ? `⚠️ ${(e as Error).message}`
-            : `⚠️ 建單結果不明（${(e as Error).message}），請先檢查機器人列表與歷史委託，切勿重複建立`
-        )
-      }
+      const msg = (e as Error).message
+      const { rejected, message } = submission.fail(e, isAmbiguousOrderError(e)
+        ? `⚠️ ${msg}`
+        : `⚠️ 建單結果不明（${msg}），請先檢查機器人列表與歷史委託，切勿重複建立`)
+      onNotify(rejected ? `建立失敗：${message}` : message)
     }
   }
 
   const effectiveUnitPrice =
     orderType === 'MKT'
       ? spotPreview?.quote.price || (priceReady && currentPrice > 0 ? currentPrice : 0)
-      : Number(limitPrice) || (priceReady && currentPrice > 0 ? currentPrice : 0)
+      : parsedLimitVal
 
   const handleUsdToShares = (val: string) => {
     setTargetUsd(val)
-    const usd = Number(val)
+    const usd = draftNumber(val)
     const feeRatePct = spotPreview?.fees.applied_fee_rate_pct ?? 0.08
-    if (usd > 0 && effectiveUnitPrice > 0) {
-      setQuantity(Math.max(0, Math.floor(usd / (effectiveUnitPrice * (1 + feeRatePct / 100)))))
-    }
+    setQuantityDraft(usd > 0 && effectiveUnitPrice > 0
+      ? String(Math.floor(usd / (effectiveUnitPrice * (1 + feeRatePct / 100)))) : '')
   }
 
   const applyPct = (pct: number) => {
@@ -768,21 +694,34 @@ export function RightTradePanel({
     }
   }
 
+  const fees = spotPreview?.fees
+  const amounts = spotPreviewAmounts(spotPreview, spotAction, ccy)
+  const buyReserve = spotBuyReserveSummary(spotPreview, spotAction, ccy)
+  const previewIsFresh = spotPreview?.symbol === symbol && spotPreviewSig === currentSpotPreviewSig
+  const nextOpen = isTw
+    ? twSpotSchedule(previewIsFresh ? spotPreview : null, orderType, tif,
+        isTwPreopenMkt ? '今日' : marketSession?.next_rth_exec_tw)
+    : marketSession?.next_rth_exec_tw || '下次開盤'
+  // A TW limit outside today's band can be queued by the server during market hours.
+  const queuedPreview = willQueueForOpen || (isTw && previewIsFresh &&
+    Boolean(spotPreview?.scheduled_open_tw) && !spotPreview?.t1_deferred_quantity)
+  const sellNotice = spotAction === 'SELL' && spotPreview && splitExpectation && previewIsFresh && quantity > 0
+    ? spotSellNotice(spotPreview, quantity, isTw, orderType, tif) : ''
+  const canSubmitSpot = !spotSubmitting && !killSwitch && validInputsForPoll &&
+    previewIsFresh && splitExpectation != null && (spotAction === 'BUY' ? spotPreview?.sufficient_funds : spotPreview?.sufficient_shares)
+
+  const isStillValidContext = useTradeContext(brokerType,
+    JSON.stringify([currentSpotPreviewSig, splitExpectation, nextOpen, spotPreview?.fees.unit_price]),
+    Boolean(mode === 'spot' && !isEtf && canSubmitSpot), onNotify)
+
   const _handlePlaceSpotInner = async () => {
-    if (isEtf) return
-    const parsedLimit = Number(limitPrice)
-    if (
-      !spotPreview ||
-      spotPreview.symbol !== symbol ||
-      spotPreviewSig !== currentSpotPreviewSig ||
-      quantity <= 0
-    ) {
+    const { error, price: parsedLimit } = parseSpotDraft(quantityDraft, limitPrice, targetUsd, orderType === 'MKT')
+    if (error) {
+      setSpotTouched(true)
+      onNotify(error)
       return
     }
-    if (orderType === 'LMT' && !(parsedLimit > 0)) {
-      onNotify('請輸入大於 0 的有效限價')
-      return
-    }
+    if (isEtf || !spotPreview || !splitExpectation || !canSubmitSpot) return
     const verb = spotAction === 'BUY' ? '買進' : '賣出'
     // P2-6: Warn explicitly before sending ANY new order on a symbol that already has an unresolved unknown order!
     const unresolvedSameSym = getUnresolvedUnknownOrders().filter(
@@ -795,7 +734,7 @@ export function RightTradePanel({
         confirmText: '確認仍要送出',
         tone: 'danger',
       })
-      if (!proceed) return
+      if (!proceed || !isStillValidContext()) return
     }
     // P3-2: Show the backend tick-aligned unit_price in the confirmation prompt (not raw unaligned input!)
     const effectiveConfirmPrice =
@@ -826,9 +765,12 @@ export function RightTradePanel({
           ? `市價 (約 ${fmtPrice(effectiveConfirmPrice, ccy)})`
           : '市價'
       const lotLine =
-        isTw && spotPreview.fees.tw_lot_summary_zh
+        isTw && !sellNotice && spotPreview.fees.tw_lot_summary_zh
           ? `\n整股＋零股委託：${spotPreview.fees.tw_lot_summary_zh}`
           : ''
+      const scheduleLine = queuedPreview && !sellNotice ? `\n預約時間：${nextOpen}` : ''
+      const settlement = buyReserve?.text ?? `預估${amounts.label}：${amounts.net}`
+      const pnlLine = amounts.pnl == null ? '' : `\n預估扣費已實現損益：${amounts.pnl}`
       // P1-05: Display current reference price & signed deviation % on live/sim limit orders, warning on large deviation.
       let refDevLine = ''
       let largeDeviation = false
@@ -844,12 +786,13 @@ export function RightTradePanel({
       }
       const ok = await dialog.confirm({
         title: `${modeLbl} 確認下單`,
-        message: `標的：${symbol}\n方向：${verb} ${quantity.toLocaleString()} 股\n條件：${priceTxt} (${tif})${refDevLine}${lotLine}\n預估${spotAction === 'BUY' ? '實扣' : '實拿'}：${fmtMoney(spotPreview.fees.net_settlement_usd, ccy)}\n\n確定送出委託？`,
+        message: `標的：${symbol}\n方向：${verb} ${quantity.toLocaleString()} 股\n條件：${priceTxt} (${tif})${refDevLine}${lotLine}${scheduleLine}\n${settlement}${pnlLine}${sellNotice ? '\n' + sellNotice : ''}\n\n確定送出委託？`,
         confirmText: largeDeviation ? '已核對偏離，仍要送出' : '確認送出委託',
         tone: isLiveAccount(brokerType) || largeDeviation ? 'danger' : 'warning',
       })
       if (!ok) return
     }
+    if (!isStillValidContext()) return
     // P1-10 & P2-6: Exclude BOTH `willQueueForOpen` AND `spotNote` from signature (and persist in sessionStorage)
     // so unmounting/reconnecting or re-entering without typing the optional note STILL reuses the exact same key!
     const spotSig = JSON.stringify([
@@ -861,11 +804,9 @@ export function RightTradePanel({
       quantity,
       orderType === 'LMT' ? effectiveConfirmPrice : null,
     ])
-    const spotSummary = `${verb} ${quantity.toLocaleString()} 股 ${symbol}`
-    const spotIdemKey = getOrCreatePendingOrderKey('spot', brokerType, spotSig, 'spot', spotSummary)
     setSpotSubmitting(true)
     try {
-      const res = await api.placeSpotOrder(
+      const { accepted, receipt } = await submitSpotOrder(
         {
           symbol,
           action: spotAction,
@@ -875,138 +816,29 @@ export function RightTradePanel({
           limit_price: orderType === 'LMT' ? parsedLimit : null,
           note: spotNote,
           queue_for_open: willQueueForOpen,
+          ...splitExpectation,
         },
         brokerType,
-        spotIdemKey
-      )
-      const ordStatus = (res.order as { status?: string } | undefined)?.status
-      const isUnknownOutcome =
-        Boolean(res.unknown) ||
-        ordStatus === 'unknown' ||
-        ordStatus === 'pending_submit' ||
-        ordStatus === 'needs_review'
-      if (isUnknownOutcome) {
-        markPendingOrderUnknown(
-          'spot',
-          brokerType,
-          spotSig,
-          spotSummary,
-          String(res.message || '委託回應狀態不明，已鎖定待對帳確認'),
-          spotIdemKey
-        )
-        onNotify(
-          `⚠️ ${String(
-            res.message ||
-              `委託回應狀態不明，已鎖定待對帳確認，請先檢查${orderCheckPlace(brokerType)}，切勿重複送單！`
-          )}`
-        )
-      } else {
-        clearPendingOrderKey('spot', brokerType, spotSig)
-        const reqQ = Number(res.requested_quantity ?? quantity)
-        const sentQ = Number(res.sent_quantity ?? quantity)
-        const filledQ = Number(res.filled_quantity ?? 0)
-        const failedQ = Number(res.failed_quantity ?? Math.max(reqQ - sentQ, 0))
-        // Red-team P1-16: TW shares bought today (T+0) are queued for the next trading day's 08:30 exit
-        const t1Deferred = Number(res.t1_deferred_quantity ?? 0)
-        if (t1Deferred > 0 && !res.queued) {
-          onNotify(
-            `已送出可即賣部分：賣出 ${Math.max(quantity - t1Deferred, 0).toLocaleString()} 股 ${symbol}；其中 ${t1Deferred.toLocaleString()} 股屬今日買進（T+0），將自動排入次交易日 08:30 出場`
-          )
-        } else if (res.queued) {
-          // Red-team P2-21: the backend's own wait reason / scheduled time (never a hardcoded open time)
-          const comp = res.compensation as Partial<QueuedCompensationOrder> | undefined
-          onNotify(
-            `${isTw ? '已排入預約佇列' : '已排入開盤補償佇列'}：${verb} ${quantity.toLocaleString()} 股 ${symbol}（${queueHintText(
-              comp,
-              marketSession?.next_rth_exec_tw || (isTw ? '次一交易日 08:30' : '下次開盤'),
-              isTw ? 'TW' : 'US'
-            )}）`
-          )
-        } else if (res.partial_failure || res.partially_sent) {
-          // P1-6: Never report a partially-sent split order as complete!
-          onNotify(
-            `⚠️ ${String(
-              res.message ||
-                `${isTw ? '台股拆單部分送出' : '委託部分送出'}（預計 ${reqQ.toLocaleString()} 股，已送 ${sentQ.toLocaleString()} 股，未送 ${failedQ.toLocaleString()} 股），請至歷史委託核對！`
-            )}`
-          )
-        } else if (Array.isArray(res.blocked) && res.blocked.length > 0 && sentQ === 0) {
-          // P1-01: Defense-in-depth — never misreport a blocked zero-sent spot order as submitted!
-          const firstBlocked = res.blocked[0] as { reason?: string } | undefined
-          onNotify(`委託遭風控閘門攔截未送出：${String(res.message || firstBlocked?.reason || '請檢查券商與資金狀態')}`)
-        } else if (ordStatus === 'rejected') {
-          onNotify(`⚠️ 委託已遭${brokerWord(brokerType)}拒單，請至歷史委託檢查原因`)
-        } else if (ordStatus === 'cancelled') {
-          onNotify(`委託已撤銷，請至歷史委託確認狀態`)
-        } else if (res.filled && !res.submitted) {
-          const splitInfo =
-            Number(res.split_legs_count || 0) > 1
-              ? `（已自動拆為 ${res.split_legs_count} 筆整股／零股子單一次送齊）`
-              : ''
-          onNotify(
-            `手動${verb} ${quantity.toLocaleString()} 股 ${symbol} 已成交${splitInfo}（${
-              spotAction === 'BUY' ? '實扣' : '實拿'
-            } ${fmtMoney(spotPreview.fees.net_settlement_usd, ccy)}）`
-          )
-        } else if (
-          res.submitted ||
-          ordStatus === 'submitted' ||
-          ordStatus === 'partially_filled' ||
-          ordStatus === 'cancel_pending'
-        ) {
-          const partialFillTxt =
-            filledQ > 0 ? `（已成交 ${filledQ.toLocaleString()} 股，其餘等待成交）` : '（等待交易所成交回報後入帳）'
-          onNotify(
-            isPaper
-              ? `已掛出模擬限價單：${verb} ${sentQ.toLocaleString()} 股 ${symbol}（待模擬撮合成交）`
-              : `已送出委託至券商：${verb} ${sentQ.toLocaleString()} 股 ${symbol}${partialFillTxt}`
-          )
-        } else if (ordStatus === 'filled') {
-          onNotify(
-            `手動${verb} ${quantity.toLocaleString()} 股 ${symbol} 已成交（${
-              spotAction === 'BUY' ? '實扣' : '實拿'
-            } ${fmtMoney(spotPreview.fees.net_settlement_usd, ccy)}）`
-          )
-        } else {
-          onNotify(`已送出委託請求（狀態：${ordStatus || '待確認'}），請至歷史委託確認`)
+        spotSig,
+        nextOpen,
+        () => {
+          setSpotPreview(null)
+          setSpotPreviewSig('')
+          spotPreviewSigRef.current = ''
+          setPreviewRefreshTick(t => t + 1)
         }
+      )
+      if (accepted) {
         setSpotNote('')
         setTargetUsd('')
       }
-      await onCompleted()
-    } catch (e) {
-      if (isDefiniteRejectionError(e)) {
-        clearPendingOrderKey('spot', brokerType, spotSig)
-        await onCompleted()
-        onNotify(`委託失敗：${(e as Error).message}`)
-      } else {
-        // P1-10 & P1-11: Network drops / timeouts / 5xx have UNKNOWN outcome — keep key in sessionStorage & show persistent warning!
-        markPendingOrderUnknown('spot', brokerType, spotSig, spotSummary, (e as Error).message, spotIdemKey)
-        await onCompleted()
-        onNotify(
-          isAmbiguousOrderError(e)
-            ? `⚠️ ${(e as Error).message}`
-            : `⚠️ 委託結果不明（${(e as Error).message}），切勿重複送單！請先檢查${orderCheckPlace(brokerType)}`
-        )
-      }
+      if (receipt.detailed) void dialog.alert({ title: '現股委託回報', message: receipt.message })
+      else onNotify(receipt.message)
     } finally {
+      await onCompleted().catch(() => onNotify('委託紀錄尚未更新，請重新整理後核對。'))
       setSpotSubmitting(false)
     }
   }
-
-  const fees = spotPreview?.fees
-  const limitPriceValid = orderType === 'MKT' || (Number.isFinite(parsedLimitVal) && parsedLimitVal > 0)
-  const previewIsFresh = Boolean(
-    spotPreview && spotPreview.symbol === symbol && spotPreviewSig === currentSpotPreviewSig
-  )
-  const canSubmitSpot =
-    !spotSubmitting &&
-    !killSwitch &&
-    priceReady &&
-    limitPriceValid &&
-    quantity > 0 &&
-    previewIsFresh &&
-    (spotAction === 'BUY' ? spotPreview!.sufficient_funds : spotPreview!.sufficient_shares)
 
   return (
     <div className="flex h-full flex-col gap-1">
@@ -1238,17 +1070,12 @@ export function RightTradePanel({
                   <div className="mb-1 flex justify-between text-[11px]">
                     <span className="text-[#848E9C]">總投入額度 ({ccy})</span>
                     <span className="font-mono-num text-[#848E9C]">
-                      ≈ {fmtAltMoney(budgetUsd, ccy, fxRate)}
+                      {parsedBot.values && <>≈ {fmtAltMoney(parsedBot.values.budget_usd, ccy, fxRate)}</>}
                     </span>
                   </div>
                   <input
-                    type="number"
-                    min={isTw ? 1000 : 500}
-                    step={isTw ? 10000 : 500}
-                    value={budgetUsd}
-                    onChange={(e) =>
-                      setBudgetUsd(Math.max(isTw ? 1000 : 500, Number(e.target.value) || 0))
-                    }
+                    {...botInput('budgetUsd')}
+                    aria-label="總投入額度"
                     className="w-full rounded-lg border border-[#2B2F36] bg-[#1B1D22] px-3 py-2 font-mono-num text-sm font-bold text-white focus:border-[#F96A24] focus:outline-none"
                   />
                   <div className="mt-1.5 grid grid-cols-3 gap-1">
@@ -1267,7 +1094,7 @@ export function RightTradePanel({
                       <button
                         key={String(lbl)}
                         type="button"
-                        onClick={() => setBudgetUsd(Number(val))}
+                        onClick={() => setField('budgetUsd', String(val))}
                         className="rounded bg-[#1B1D22] py-1 font-mono-num text-[10px] text-[#B7BDC6] hover:bg-[#2B2F36] hover:text-white"
                       >
                         {lbl}
@@ -1282,9 +1109,7 @@ export function RightTradePanel({
                     type="button"
                     onClick={() => {
                       setAnchorMode('deep_dip')
-                      setD1(0)
-                      setD2(10)
-                      setD3(20)
+                      setDraft(prev => ({ ...prev, d1: '0', d2: '10', d3: '20' }))
                     }}
                     className={`rounded-lg border py-1.5 text-[11px] font-semibold ${
                       anchorMode === 'deep_dip'
@@ -1298,9 +1123,7 @@ export function RightTradePanel({
                     type="button"
                     onClick={() => {
                       setAnchorMode('swing_high')
-                      setD1(6)
-                      setD2(13)
-                      setD3(21)
+                      setDraft(prev => ({ ...prev, d1: '6', d2: '13', d3: '21' }))
                     }}
                     className={`rounded-lg border py-1.5 text-[11px] font-semibold ${
                       anchorMode === 'swing_high'
@@ -1316,10 +1139,10 @@ export function RightTradePanel({
                   <div className="rounded-lg bg-[#0E1013] p-2">
                     <div className="mb-1 flex items-center justify-between text-[10px]">
                       <span className="text-[#848E9C]">參考高點（選填，留空自動抓 52W 高點）</span>
-                      {manualRefHigh && (
+                      {draft.manualRefHigh && (
                         <button
                           type="button"
-                          onClick={() => setManualRefHigh('')}
+                          onClick={() => setField('manualRefHigh', '')}
                           className="text-[#F96A24] hover:underline"
                         >
                           清除
@@ -1327,16 +1150,13 @@ export function RightTradePanel({
                       )}
                     </div>
                     <input
-                      type="number"
-                      min={0}
-                      step="any"
+                      {...botInput('manualRefHigh')}
+                      aria-label="參考高點"
                       placeholder={
                         priceReady && currentPrice > 0
                           ? `留空自動抓 52W（現價 ${fmtPrice(currentPrice, ccy)}）`
                           : '留空自動抓 52W 高點'
                       }
-                      value={manualRefHigh}
-                      onChange={(e) => setManualRefHigh(e.target.value)}
                       className="w-full rounded border border-[#2B2F36] bg-[#1B1D22] px-2 py-1 font-mono-num text-[11px] text-white placeholder:text-[#5E6673] focus:border-[#00B578] focus:outline-none"
                     />
                   </div>
@@ -1344,23 +1164,17 @@ export function RightTradePanel({
 
                 {/* 3 Tranches Compact Grid */}
                 <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-[#0E1013] p-2">
-                  {[
-                    { idx: 1, w: w1, setW: setW1, d: d1, setD: setD1 },
-                    { idx: 2, w: w2, setW: setW2, d: d2, setD: setD2 },
-                    { idx: 3, w: w3, setW: setW3, d: d3, setD: setD3 },
-                  ].map((c) => (
-                    <div key={c.idx} className="space-y-1">
-                      <div className="text-[10px] text-[#848E9C]">B{c.idx} 權重/跌幅</div>
+                  {([1, 2, 3] as const).map(idx => (
+                    <div key={idx} className="space-y-1">
+                      <div className="text-[10px] text-[#848E9C]">B{idx} 權重/跌幅</div>
                       <input
-                        type="number"
-                        value={c.w}
-                        onChange={(e) => c.setW(Number(e.target.value) || 0)}
+                        {...botInput(`w${idx}`)}
+                        aria-label={`第 ${idx} 批權重`}
                         className="w-full rounded border border-[#2B2F36] bg-[#1B1D22] px-1.5 py-1 font-mono-num text-[11px] text-white"
                       />
                       <input
-                        type="number"
-                        value={c.d}
-                        onChange={(e) => c.setD(Number(e.target.value) || 0)}
+                        {...botInput(`d${idx}`)}
+                        aria-label={`第 ${idx} 批跌幅`}
                         className="w-full rounded border border-[#2B2F36] bg-[#1B1D22] px-1.5 py-1 font-mono-num text-[11px] text-[#00B578]"
                       />
                     </div>
@@ -1374,27 +1188,21 @@ export function RightTradePanel({
                       <label>
                         <span className="text-[10px] text-[#848E9C]">TP1 +%</span>
                         <input
-                          type="number"
-                          value={tp1}
-                          onChange={(e) => setTp1(Number(e.target.value) || 15)}
+                          {...botInput('tp1')}
                           className="mt-0.5 w-full rounded border border-[#2B2F36] bg-[#1B1D22] px-1.5 py-1 font-mono-num text-[11px] text-[#F96A24]"
                         />
                       </label>
                       <label>
                         <span className="text-[10px] text-[#848E9C]">TP2 +%</span>
                         <input
-                          type="number"
-                          value={tp2}
-                          onChange={(e) => setTp2(Number(e.target.value) || 30)}
+                          {...botInput('tp2')}
                           className="mt-0.5 w-full rounded border border-[#2B2F36] bg-[#1B1D22] px-1.5 py-1 font-mono-num text-[11px] text-[#F96A24]"
                         />
                       </label>
                       <label>
-                        <span className="text-[10px] text-[#848E9C]">移動 -%</span>
+                        <span className="text-[10px] text-[#848E9C]">移動停損 -%</span>
                         <input
-                          type="number"
-                          value={trailingStop}
-                          onChange={(e) => setTrailingStop(Number(e.target.value) || 9)}
+                          {...botInput('trailingStop')}
                           className="mt-0.5 w-full rounded border border-[#2B2F36] bg-[#1B1D22] px-1.5 py-1 font-mono-num text-[11px] text-purple-400"
                         />
                       </label>
@@ -1402,15 +1210,16 @@ export function RightTradePanel({
                     <div>
                       <div className="flex justify-between text-[10px]">
                         <span className="text-[#848E9C]">利潤抽水比例</span>
-                        <span className="font-mono-num font-bold text-[#F96A24]">{skimRatio}%</span>
+                        <span className="font-mono-num font-bold text-[#F96A24]">{draft.skimRatio}%</span>
                       </div>
                       <input
                         type="range"
                         min={0}
                         max={100}
                         step={10}
-                        value={skimRatio}
-                        onChange={(e) => setSkimRatio(Number(e.target.value))}
+                        value={draft.skimRatio}
+                        onChange={(e) => setField('skimRatio', e.target.value)}
+                        onBlur={() => setBotTouched(true)}
                         className="grid-slider mt-1 w-full"
                       />
                     </div>
@@ -1425,11 +1234,16 @@ export function RightTradePanel({
                       onChange={(e) => setImmediateT1(e.target.checked)}
                       className="accent-[#F96A24]"
                     />
-                    建立後立即送出第 1 批（{w1}%）底倉委託
+                    建立後立即送出第 1 批（權重 {draft.w1}）底倉委託
                   </label>
                 )}
 
                 {/* Unchecking the box above does NOT prevent an immediate buy when a tranche is already triggered */}
+                {botTouched && parsedBot.error && (
+                  <div role="alert" className="rounded-lg bg-[#2A1014] px-2.5 py-2 text-[11px] text-[#FF8A93]">
+                    {parsedBot.error}
+                  </div>
+                )}
                 {botPreviewErr && (
                   <div className="rounded-lg border border-[#F23645]/50 bg-[#2A1014] px-2.5 py-2 text-[11px] text-[#FF8A93]">
                     無法試算：{botPreviewErr}（每 15 秒自動重試）
@@ -1458,18 +1272,18 @@ export function RightTradePanel({
                     {(botPreview.min_budget_usd ?? 0) > 0 ? (
                       <button
                         type="button"
-                        onClick={() => setBudgetUsd(botPreview.min_budget_usd ?? budgetUsd)}
+                        onClick={() => setField('budgetUsd', String(botPreview.min_budget_usd))}
                         className="w-full rounded-md bg-[#F96A24] py-1.5 text-[11px] font-bold text-white hover:bg-[#FF7A38]"
                       >
                         帶入最低預算 {fmtMoney(botPreview.min_budget_usd ?? 0, ccy)}
                       </button>
                     ) : (
-                      <div>{botPreview.untradable_reason}</div>
+                      <div>{orderNotice(botPreview.untradable_reason, undefined, '請核對預算與成分股價格。')}</div>
                     )}
                   </div>
                 ) : botPreview?.untradable_reason ? (
                   <div className="rounded-lg border border-[#F23645]/50 bg-[#2A1014] px-2.5 py-2 text-[11px] text-[#FF8A93]">
-                    {botPreview.untradable_reason}
+                    {orderNotice(botPreview.untradable_reason, undefined, '暫時無法建立，請核對預算與持倉。')}
                   </div>
                 ) : botPreview &&
                   botPreview.immediate_tranches.length > (anchorMode === 'deep_dip' && immediateT1 ? 1 : 0) ? (
@@ -1510,12 +1324,7 @@ export function RightTradePanel({
 
                 <button
                   type="button"
-                  disabled={
-                    killSwitch ||
-                    botSubmitting ||
-                    Boolean(botPreview?.untradable_reason) ||
-                    (isEtf && (!etfPreviewFresh || etfBudgetShort))
-                  }
+                  disabled={botSubmitting || !botReady}
                   onClick={handleCreateBot}
                   className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-2.5 text-xs font-bold text-white transition disabled:opacity-50 ${
                     killSwitch ? 'bg-[#F23645]' : 'bg-[#F96A24] hover:bg-[#FF7A38]'
@@ -1625,12 +1434,12 @@ export function RightTradePanel({
 
               {isTw && (
                 <div className="rounded bg-[#16181D] px-2 py-1 text-[10px] leading-relaxed text-[#848E9C]">
-                  {orderType === 'MKT' && willQueueForOpen
-                    ? '未開盤預約市價單：09:00 首筆真實成交後，依即時盤口與開盤價以保護性限價 ROD 自動成交，未成交將自動撤舊單追價至成交'
+                  {orderType === 'MKT' && queuedPreview
+                    ? `未開盤預約市價單：${nextOpen} 首筆真實成交後，依即時盤口與開盤價以保護性限價 ROD 送出，未成交將自動撤舊單追價`
                     : orderType === 'MKT' && !isTwCommonMultiple
                     ? '零股／整零混合市價：整股照市價送出，零股自動轉保護性限價 ROD（買不高於參考價 +1.5%、賣不低於 -1%，且不超出漲跌停）'
                     : orderType === 'LMT'
-                    ? '限價超出今日漲跌停時不會被拒：自動排入跨日佇列，價格進入漲跌停範圍當日 08:30 起掛出（最長 30 個交易日）'
+                    ? `${queuedPreview ? `預約於 ${nextOpen} 起掛出。` : ''}限價超出今日漲跌停時自動排入跨日佇列，待價格進入漲跌停範圍後掛出（最長 30 個交易日）`
                     : '收盤競價時段市價單自動轉為限價單'}
                 </div>
               )}
@@ -1665,8 +1474,9 @@ export function RightTradePanel({
                   )}
                 </div>
                 <input
-                  type="number"
-                  step="0.01"
+                  type="text"
+                  inputMode="decimal"
+                  onBlur={() => setSpotTouched(true)}
                   disabled={orderType === 'MKT'}
                   value={
                     orderType === 'MKT'
@@ -1687,14 +1497,14 @@ export function RightTradePanel({
                     {isTw ? '股數（以股為單位）' : '股數 (整股)'}
                   </span>
                   <input
-                    type="number"
-                    min={0}
-                    step={1}
-                    value={quantity}
+                    type="text"
+                    inputMode="numeric"
+                    value={quantityDraft}
                     onChange={(e) => {
-                      setQuantity(Math.max(0, Math.floor(Number(e.target.value) || 0)))
+                      setQuantityDraft(e.target.value)
                       setTargetUsd('')
                     }}
+                    onBlur={() => setSpotTouched(true)}
                     className="mt-1 w-full rounded-lg border border-[#2B2F36] bg-[#1B1D22] px-2.5 py-2 font-mono-num text-sm font-bold text-white focus:border-[#F96A24] focus:outline-none"
                   />
                 </label>
@@ -1703,9 +1513,9 @@ export function RightTradePanel({
                     {isTw ? '目標台幣反推' : '目標美元反推'}
                   </span>
                   <input
-                    type="number"
-                    min={0}
-                    step={isTw ? 10000 : 500}
+                    type="text"
+                    inputMode="decimal"
+                    onBlur={() => setSpotTouched(true)}
                     value={targetUsd}
                     onChange={(e) => handleUsdToShares(e.target.value)}
                     placeholder={
@@ -1719,6 +1529,12 @@ export function RightTradePanel({
                   />
                 </label>
               </div>
+
+              {spotTouched && spotInputError && (
+                <div role="alert" className="rounded bg-[#F23645]/15 px-2.5 py-1.5 text-[11px] text-[#FF8A93]">
+                  {spotInputError}
+                </div>
+              )}
 
               {/* Quick % Chips */}
               <div className="grid grid-cols-4 gap-1">
@@ -1747,7 +1563,7 @@ export function RightTradePanel({
                     ? cashBlockActive
                       ? `${fmtMoney(0, ccy)}（待餘額驗證或對齊）`
                       : `${fmtMoney(
-                          spotPreview?.broker_cash_usd ??
+                          buyReserve?.available ?? spotPreview?.broker_cash_usd ??
                             resolveEffectiveFreeCash({
                               brokerCashUsd: pools.broker_cash_usd,
                               stagedBuyReservedUsd,
@@ -1797,7 +1613,7 @@ export function RightTradePanel({
                 {isTw && fees?.tw_lot_summary_zh && (
                   <div className="flex items-start justify-between gap-1.5 rounded-md border border-[#00B578]/30 bg-[#0D1A15] px-2 py-1.5 text-[10px]">
                     <span className="text-[#7BE3B7] leading-snug">
-                      ✨ <strong>整股＋零股委託：</strong>
+                      ✨ <strong>{spotPreview?.t1_deferred_quantity ? '分日委託：' : '整股＋零股委託：'}</strong>
                       {fees.tw_lot_summary_zh}
                     </span>
                   </div>
@@ -1828,43 +1644,48 @@ export function RightTradePanel({
                   </div>
                 )}
 
-                <div className="flex items-center justify-between rounded-md bg-[#16181D] px-2.5 py-2">
-                  <span className="flex items-center gap-1 text-[11px] font-semibold text-white">
-                    {spotAction === 'BUY' ? (
-                      <>
-                        <ArrowUpRight className="h-3.5 w-3.5 text-[#F23645]" /> 預計實扣（出去）
-                      </>
-                    ) : (
-                      <>
-                        <ArrowDownLeft className="h-3.5 w-3.5 text-[#00B578]" /> 預計實拿（回來）
-                      </>
-                    )}
-                  </span>
-                  <span
-                    className={`font-mono-num text-sm font-bold ${
-                      spotAction === 'BUY' ? 'text-[#F96A24]' : 'text-[#00B578]'
-                    }`}
-                  >
-                    {spotAction === 'BUY' ? '-' : '+'}
-                    {fmtMoney(fees?.net_settlement_usd ?? 0, ccy)}
-                  </span>
-                </div>
+                {buyReserve ? (
+                  <dl className="space-y-1.5 rounded-md bg-[#16181D] px-2.5 py-2 text-[11px]">
+                    {buyReserve.rows.map(([label, value]) => (
+                      <div key={label} className="flex flex-wrap items-baseline justify-between gap-x-2">
+                        <dt className="text-[#B7BDC6]">{label}</dt>
+                        <dd className="ml-auto font-mono-num font-bold text-white">{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                ) : (
+                  <div className="flex items-center justify-between rounded-md bg-[#16181D] px-2.5 py-2">
+                    <span className="flex items-center gap-1 text-[11px] font-semibold text-white">
+                      {amounts.payable ? (
+                        <ArrowUpRight className="h-3.5 w-3.5 text-[#F23645]" />
+                      ) : (
+                        <ArrowDownLeft className="h-3.5 w-3.5 text-[#00B578]" />
+                      )}
+                      預計{amounts.label}
+                    </span>
+                    <span
+                      className={`font-mono-num text-sm font-bold ${
+                        amounts.payable ? 'text-[#F96A24]' : 'text-[#00B578]'
+                      }`}
+                    >
+                      {amounts.net}
+                    </span>
+                  </div>
+                )}
 
-                {spotAction === 'SELL' &&
-                  spotPreview?.estimated_realized_pnl_usd !== null &&
-                  spotPreview?.estimated_realized_pnl_usd !== undefined && (
-                    <div className="flex justify-between font-mono-num text-[11px] text-[#848E9C]">
-                      <span>預估扣費已實現損益</span>
-                      <span className={`font-bold ${colors.pnlText(spotPreview.estimated_realized_pnl_usd)}`}>
-                        {fmtSignedMoney(spotPreview.estimated_realized_pnl_usd, ccy)}
-                      </span>
-                    </div>
-                  )}
+                {amounts.pnl != null && spotPreview?.estimated_realized_pnl_usd != null && (
+                  <div className="flex justify-between font-mono-num text-[11px] text-[#848E9C]">
+                    <span>預估扣費已實現損益</span>
+                    <span className={`font-bold ${colors.pnlText(spotPreview.estimated_realized_pnl_usd)}`}>
+                      {amounts.pnl}
+                    </span>
+                  </div>
+                )}
 
                 {fees?.warning && (
                   <div className="flex items-start gap-1.5 rounded bg-[#F96A24]/12 p-2 text-[10px] text-[#F96A24]">
                     <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
-                    <span>{fees.warning}</span>
+                    <span>{orderNotice(fees.warning, undefined, '請先核對手續費與交割金額。')}</span>
                   </div>
                 )}
               </div>
@@ -1883,8 +1704,8 @@ export function RightTradePanel({
                     <div className="flex items-center gap-1 font-semibold text-amber-300">
                       <Clock className="h-3 w-3 shrink-0" />
                       {orderType === 'MKT'
-                        ? `排隊待 ${isTwPreopenMkt ? '今日 09:00 首筆成交後' : marketSession?.next_rth_exec_tw} 以開盤最佳價成交`
-                        : `排隊待 ${marketSession?.next_rth_exec_tw} ${isTw ? '起掛 ROD' : '開盤補償送單'}`}
+                        ? `排隊待 ${nextOpen}${isTw ? ' 首筆成交後' : ''} 以開盤最佳價送出`
+                        : `排隊待 ${nextOpen} ${isTw ? '起掛 ROD' : '開盤補償送單'}`}
                     </div>
                     <div className="mt-0.5 text-[10px] text-[#848E9C]">
                       {orderType === 'MKT'
@@ -1907,13 +1728,14 @@ export function RightTradePanel({
                 </label>
               )}
 
-              {spotAction === 'SELL' && isTw && Number(spotPreview?.t1_deferred_quantity ?? 0) > 0 && quantity > 0 && (
-                <div className="flex items-start gap-1.5 rounded bg-amber-500/12 px-2.5 py-1.5 text-[11px] text-amber-300">
-                  <Clock className="mt-0.5 h-3 w-3 shrink-0" />
-                  <span>
-                    其中 {Number(spotPreview?.t1_deferred_quantity ?? 0).toLocaleString()} 股屬今日買進（T+0），將自動排入次交易日
-                    08:30 出場；其餘 {Math.max(quantity - Number(spotPreview?.t1_deferred_quantity ?? 0), 0).toLocaleString()} 股立即送出
-                  </span>
+              {sellNotice && spotPreview && (
+                <div role="status" className={`flex items-start gap-1.5 rounded px-2.5 py-1.5 text-[11px] ${
+                  spotPreview.sufficient_shares ? 'bg-amber-500/12 text-amber-300' : 'bg-[#F23645]/15 text-[#FF8A93]'
+                }`}>
+                  {spotPreview.sufficient_shares
+                    ? <Clock className="mt-0.5 h-3 w-3 shrink-0" />
+                    : <ShieldAlert className="mt-0.5 h-3 w-3 shrink-0" />}
+                  <span>{sellNotice}</span>
                 </div>
               )}
 
@@ -1929,10 +1751,12 @@ export function RightTradePanel({
                 !spotPreview.sufficient_funds &&
                 quantity > 0 && (
                   <div className="space-y-1.5 rounded bg-[#F23645]/15 px-2.5 py-1.5 text-[11px] text-[#FF8A93]">
-                    <div>
+                    <div className="whitespace-pre-line">
                       🛡️{' '}
-                      {spotPreview.anti_default_block_reason ||
-                        `${cashPoolLabel(brokerType)}有效可用${isTw ? '台幣' : '美元'}不足（需 ${fmtMoney(fees?.net_settlement_usd ?? 0, ccy)}，可用 ${fmtMoney(spotPreview.effective_free_cash_usd ?? spotPreview.broker_cash_usd, ccy)}）`}
+                      {orderNotice(spotPreview.anti_default_block_reason, undefined,
+                        buyReserve
+                          ? `可用餘額不足，無法通過交割風控。\n${buyReserve.text}`
+                          : `${cashPoolLabel(brokerType)}有效可用${isTw ? '台幣' : '美元'}不足（需 ${fmtMoney(fees?.net_settlement_usd ?? 0, ccy)}，可用 ${fmtMoney(spotPreview.effective_free_cash_usd ?? spotPreview.broker_cash_usd, ccy)}）`)}
                     </div>
                     {spotPreview.anti_default_block_code === 'cash_mismatch' &&
                       isLiveAccount(brokerType) &&
@@ -1949,11 +1773,10 @@ export function RightTradePanel({
                 )}
 
               {!killSwitch &&
-                !spotPreview &&
-                spotPreviewErr &&
+                previewError &&
                 validInputsForPoll && (
                   <div className="space-y-1.5 rounded bg-[#F23645]/15 px-2.5 py-1.5 text-[11px] text-[#FF8A93]">
-                    <div>⚠️ 無法完成委託試算：{spotPreviewErr}（系統每 15 秒自動重試）</div>
+                    <div>⚠️ 無法完成委託試算：{previewError}（系統每 15 秒自動重試）</div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
@@ -1962,7 +1785,7 @@ export function RightTradePanel({
                       >
                         立即重新試算
                       </button>
-                      {orderType === 'MKT' && spotPreviewErr.includes('限價') && (
+                      {orderType === 'MKT' && previewError.includes('限價') && (
                         <button
                           type="button"
                           onClick={() => setOrderType('LMT')}
@@ -1980,7 +1803,7 @@ export function RightTradePanel({
                 disabled={!canSubmitSpot}
                 onClick={handlePlaceSpot}
                 className={`w-full rounded-lg py-2.5 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                  willQueueForOpen
+                  queuedPreview
                     ? 'bg-[#F96A24] text-white hover:bg-[#FF7A38]'
                     : spotAction === 'BUY'
                     ? colors.upSolid
@@ -1989,15 +1812,17 @@ export function RightTradePanel({
               >
                 {spotSubmitting
                   ? '處理中...'
-                  : willQueueForOpen && orderType === 'MKT'
-                  ? `預約開盤市價：${spotAction === 'BUY' ? '買進' : '賣出'} ${quantity.toLocaleString()} 股 ${symbol}（開盤後以最佳價成交）`
-                  : willQueueForOpen
-                  ? `預約開盤補償：${spotAction === 'BUY' ? '買進' : '賣出'} ${quantity.toLocaleString()} 股 ${symbol}（${
-                      marketSession?.next_rth_exec_tw || (isTw ? '次一交易日 08:30' : '下次開盤')
-                    }）`
-                  : spotAction === 'BUY'
-                  ? `買進 ${quantity.toLocaleString()} 股 ${symbol}（實扣 ${fmtMoney(fees?.net_settlement_usd ?? 0, ccy)}）`
-                  : `賣出 ${quantity.toLocaleString()} 股 ${symbol}（實拿 ${fmtMoney(fees?.net_settlement_usd ?? 0, ccy)}）`}
+                  : spotInputError
+                  ? '請確認限價與股數'
+                  : sellNotice && spotPreview?.sufficient_shares
+                  ? `確認賣出 ${quantity.toLocaleString()} 股 ${symbol}（含次一交易日預約）`
+                  : sellNotice
+                  ? '目前無法送出賣單'
+                  : queuedPreview && orderType === 'MKT'
+                  ? `預約開盤市價：${spotAction === 'BUY' ? '買進' : '賣出'} ${quantity.toLocaleString()} 股 ${symbol}（${nextOpen}）`
+                  : queuedPreview
+                  ? `預約開盤補償：${spotAction === 'BUY' ? '買進' : '賣出'} ${quantity.toLocaleString()} 股 ${symbol}（${nextOpen}）`
+                  : `${spotAction === 'BUY' ? '買進' : '賣出'} ${quantity.toLocaleString()} 股 ${symbol}（${amounts.label} ${amounts.net}）`}
               </button>
             </div>
           )}

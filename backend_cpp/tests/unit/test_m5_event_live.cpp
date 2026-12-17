@@ -31,11 +31,13 @@ broker::BrokerTradeStatus trade(const std::string& id, broker::TradeStatus st, S
     t.broker_order_id = id;
     t.symbol = "SMH";
     t.action = core::Action::Buy;
+    t.has_action = true;
+    t.order_datetime_ms = ny("2026-12-07", 11);
     t.status = st;
     t.order_qty = qty;
     t.filled_qty = filled;
     t.deals_qty = filled;
-    if (filled.is_positive()) t.avg_fill_price = px("94.9");
+    if (filled.is_positive()) t.avg_fill_price = px("94.5");  // valid against either burst tick
     return t;
 }
 

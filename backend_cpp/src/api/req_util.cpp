@@ -80,8 +80,7 @@ HttpError::HttpError(int status, Json detail, std::vector<Header> headers)
       headers_(std::move(headers)) {}
 
 HttpResponse HttpError::response() const {
-    Json body = Json::object();
-    body["detail"] = detail_;
+    const Json body = detail_.is_object() && detail_.contains("detail") ? detail_ : Json{{"detail", detail_}};
     HttpResponse r = HttpResponse::json(status_, body);
     for (const auto& h : headers_) r.set(h.name, h.value);
     return r;
@@ -315,6 +314,18 @@ std::int64_t BodyModel::integer(const char* key, std::optional<std::int64_t> def
         v_.add("int_type", loc(key), "Input should be a valid integer", *r);
         return def.value_or(0);
     }
+}
+
+std::optional<std::int64_t> BodyModel::opt_strict_int(const char* key, const NumBounds& b) {
+    const auto* value = raw(key);
+    if (value == nullptr || value->is_null()) return std::nullopt;
+    if (!value->is_number_integer() ||
+        (value->is_number_unsigned() && value->get<std::uint64_t>() > static_cast<std::uint64_t>(INT64_MAX))) {
+        v_.add("int_type", loc(key), "Input should be a valid integer", *value);
+        return std::nullopt;
+    }
+    if (!check_bounds(*value, loc(key), b)) return std::nullopt;
+    return value->get<std::int64_t>();
 }
 
 std::optional<std::int64_t> BodyModel::opt_int(const char* key, const NumBounds& b) {

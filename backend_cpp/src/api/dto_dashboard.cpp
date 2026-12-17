@@ -107,6 +107,7 @@ Json reconciliation(BrokerType aid, std::size_t open_orders, std::size_t needs_r
     cash["message"] = cash_msg;
     Json r = Json::object();
     r["status"] = st;
+    r["positions_verified"] = false;
     r["last_sync_at"] = nullptr;
     r["open_orders_count"] = open_orders;
     r["needs_review_count"] = needs_review;
@@ -198,10 +199,17 @@ Valued value_holding(const DashboardLive& live, const std::string& symbol, core:
 }  // namespace
 
 Json dashboard(storage::DataStore& store, BrokerType aid, std::int64_t now_utc_ms, const std::string& now_iso,
-               const DashboardLive* live) {
-    storage::LedgerDb& ledger = store.ledger(aid);
-    const storage::AppSettings s = store.settings_for(aid);
-    const storage::PortfolioSnapshot snap = ledger.portfolio_snapshot(now_iso);
+               const DashboardLive* live, bool read_only_snapshot,
+               const storage::AppSettings* settings_override, storage::LedgerDb* ledger_override,
+               const storage::PortfolioSnapshot* snap_override) {
+    storage::LedgerDb& ledger = ledger_override != nullptr ? *ledger_override : store.ledger(aid);
+    const storage::AppSettings s = settings_override != nullptr ? *settings_override : store.settings_for(aid);
+    std::optional<storage::PortfolioSnapshot> owned_snap;
+    if (snap_override == nullptr) {
+        owned_snap.emplace(read_only_snapshot ? ledger.portfolio_snapshot_readonly(now_iso)
+                                              : ledger.portfolio_snapshot(now_iso));
+    }
+    const storage::PortfolioSnapshot& snap = snap_override != nullptr ? *snap_override : *owned_snap;
     const auto open_orders = ledger.list_open_orders_safe().valid;
     const auto needs_review = ledger.list_needs_review_orders_safe().valid;
     const auto comps = ledger.list_compensation_orders_safe().valid;
@@ -426,6 +434,11 @@ Json dashboard(storage::DataStore& store, BrokerType aid, std::int64_t now_utc_m
             r["cash"]["local_reserved_buy_usd"] = money2(staged_reserved);
         }
         recon = std::move(r);
+    }
+    if (recon.value("status", "") == "matched" && !recon.value("positions_verified", false)) {
+        recon["status"] = "unverified";
+        recon["positions_verified"] = false;
+        recon["message"] = "券商庫存尚未確認，請重新同步。";
     }
     out["reconciliation"] = std::move(recon);
     Json guard = Json::object();

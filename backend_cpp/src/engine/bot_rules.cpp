@@ -1,8 +1,10 @@
 // GridTrader route C - M4-B shared grid-bot rules (see bot_rules.hpp).
 #include "engine/bot_rules.hpp"
 
+#include "broker/quote_safety.hpp"
 #include "core/civil_time.hpp"
 #include "engine/bot_legs.hpp"
+#include "engine/reservations.hpp"
 #include "market/lot.hpp"
 
 #include <algorithm>
@@ -125,17 +127,11 @@ Ratio pct_diff_2dp(Px a, Px b) {
     return Ratio::from_raw(core::checked_mul(hundredths, 1'000'000));
 }
 
-Shares remaining_tranche_shares(EngineContext& ctx, const storage::BotConfig& bot, const storage::TrancheState& tr) {
-    Shares open_unfilled;
-    for (const auto& o : open_buy_orders_for_tranche(ctx, bot.id, tr.index, bot.cycle_count)) open_unfilled = open_unfilled + remaining(o);
-    return max_shares(tr.planned_shares - tr.filled_shares - open_unfilled, Shares{});
-}
-
 Shares remaining_tier_shares(EngineContext& ctx, const storage::BotConfig& bot, const storage::TakeProfitTierState& t,
                              const std::string& exclude_order_id) {
     Shares open_unfilled;
-    for (const auto& o : open_tier_sell_orders(ctx, bot, t.tier)) {
-        if (o.id != exclude_order_id) open_unfilled = open_unfilled + remaining(o);
+    for (const auto& o : open_tier_sell_orders(ctx, bot, t.tier, true)) {
+        if (o.id != exclude_order_id) open_unfilled = open_unfilled + reserved_quantity(ctx, o);
     }
     return max_shares(t.planned_shares - t.filled_shares - open_unfilled, Shares{});
 }
@@ -189,30 +185,23 @@ bool quote_tradable(EngineContext& ctx, const feeds::Quote& q, bool require_rth_
     if (q.is_halted) return false;
     if (ctx.profile().paper) return q.price.is_positive();
     if (!q.price.is_positive() || q.is_override || q.is_stale || q.display_only || !feeds::is_tradable_source(q.source)) return false;
-    if (require_rth_ready && !q.rth_session_ready) return false;
+    if (require_rth_ready && (!q.rth_session_ready || !broker::quote_source_time_valid(q.ts_utc_ms, ctx.now_ms()))) return false;
     if (require_rth_ready && ctx.market() == core::Market::US) {
         // M5-Fix P1-E + P1-02: US live/sim RTH NEVER trades on Yahoo fallback, extended prints, or non-trigger-grade quotes.
         if (q.source != feeds::QuoteSource::ShioajiUs) return false;
         if (q.extended_session != feeds::ExtendedSession::None) return false;
         if (!feeds::quote_trigger_grade(q)) return false;
-        if (q.ts_utc_ms <= 0 || ctx.now_ms() - q.ts_utc_ms > 60'000 || q.ts_utc_ms - ctx.now_ms() > 60'000) return false;
-    } else if (require_rth_ready && q.source == feeds::QuoteSource::ShioajiTw) {
-        // P1-04: TW live/sim RTH requires valid non-future same-day Taipei timestamp within 15 min (thin TW stock window).
+        if (ctx.now_ms() - q.ts_utc_ms > core::kMsPerMinute) return false;
+    } else if (require_rth_ready) {
+        // Both the broker and TW Yahoo fallback must have printed during today's session.
         const std::string today = ctx.session().et_date_str;
-        if (today.empty() || q.ts_utc_ms <= 0) return false;
-        if (q.ts_utc_ms - ctx.now_ms() > 60'000 || ctx.now_ms() - q.ts_utc_ms > 15 * core::kMsPerMinute) return false;
-        if (quote_market_date(ctx, q.ts_utc_ms) != today) return false;
-    } else if (require_rth_ready && q.source == feeds::QuoteSource::Yahoo) {
-        // P2-4: a Yahoo fallback (TW only; US blocked above) must be today's regular-session print and <= 15 minutes old
-        const std::string today = ctx.session().et_date_str;
-        if (today.empty() || q.ts_utc_ms <= 0) return false;
-        if (q.ts_utc_ms - ctx.now_ms() > 60'000 || ctx.now_ms() - q.ts_utc_ms > 15 * core::kMsPerMinute) return false;
-        if (quote_market_date(ctx, q.ts_utc_ms) != today) return false;
+        if (today.empty() || quote_market_date(ctx, q.ts_utc_ms) != today) return false;
     }
     return true;
 }
 
 bool quote_exit_tradable(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
+    if (!ctx.profile().paper && !broker::quote_source_time_valid(q.ts_utc_ms, ctx.now_ms())) return false;
     if (quote_tradable(ctx, q, s.is_rth)) return true;
     if (ctx.profile().paper || !s.is_rth) return false;
     // V-P1-11 + P1-02/P1-04: NEVER bypass display_only, Synthetic, simtrade, extended, or future-ts quotes.
@@ -220,19 +209,20 @@ bool quote_exit_tradable(EngineContext& ctx, const feeds::Quote& q, const market
         q.extended_session != feeds::ExtendedSession::None || !q.price.is_positive()) {
         return false;
     }
-    if (q.ts_utc_ms > 0 && q.ts_utc_ms - ctx.now_ms() > 60'000) return false;
+    if (!s.et_date_str.empty() && quote_market_date(ctx, q.ts_utc_ms) != s.et_date_str) return false;
     if (ctx.market() == core::Market::US) {
         if (q.source != feeds::QuoteSource::ShioajiUs || !feeds::origin_trigger_grade(q.origin)) return false;
-        if (q.ts_utc_ms <= 0 || (!s.et_date_str.empty() && quote_market_date(ctx, q.ts_utc_ms) != s.et_date_str)) return false;
     } else if (q.source != feeds::QuoteSource::ShioajiTw) {
         return false;
     }
     if (!q.rth_session_ready) {
         if (ctx.market() != core::Market::TW) return false;
+        // Only the exact exchange limit can represent a locked book.
         bool locked_at_band = false;
         try {
             const auto [ld, lu] = ctx.broker().get_price_limits(q.symbol);
-            locked_at_band = (ld && ld->is_positive() && q.price <= *ld) || (lu && lu->is_positive() && q.price >= *lu);
+            locked_at_band = (q.tw_limit_down_locked && ld && q.price == *ld) ||
+                             (q.tw_limit_up_locked && lu && q.price == *lu);
         } catch (const std::exception&) {
             locked_at_band = false;
         }
@@ -248,9 +238,10 @@ bool quote_exit_tradable(EngineContext& ctx, const feeds::Quote& q, const market
 }
 
 bool quote_usable_for_valuation(EngineContext& ctx, const feeds::Quote& q) {
-    if (!q.price.is_positive()) return false;
+    if (!q.price.is_positive() || q.is_halted || q.is_simtrade) return false;
     if (ctx.profile().paper) return true;
-    if (q.is_override) return false;
+    if (q.is_override || q.display_only) return false;
+    if (q.is_stale && !us_thin_rth_tradable(ctx, q, ctx.session())) return false;
     return feeds::is_tradable_source(q.source) || q.source == feeds::QuoteSource::TwseMis;
 }
 
@@ -300,9 +291,6 @@ bool us_buy_trigger_ok(EngineContext& ctx, const feeds::Quote& q, const market::
     if (ctx.must_queue_for_rth(s, st)) return false;
     if (!s.is_rth || !s.can_execute_rth_now) return false;
     if (q.extended_session != feeds::ExtendedSession::None) return false;
-    if (q.ts_utc_ms <= 0 || ctx.now_ms() - q.ts_utc_ms > 15 * core::kMsPerMinute || q.ts_utc_ms - ctx.now_ms() > 60'000) {
-        return false;
-    }
     return quote_exit_tradable(ctx, q, s);
 }
 
@@ -312,10 +300,6 @@ bool us_buy_trigger_grade(EngineContext& ctx, const feeds::Quote& q, const marke
 
 bool us_thin_rth_tradable(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
     if (ctx.market() != core::Market::US || !s.is_rth || !s.can_execute_rth_now) return false;
-    if (quote_tradable(ctx, q, true)) return true;
-    if (q.ts_utc_ms <= 0 || ctx.now_ms() - q.ts_utc_ms > 15 * core::kMsPerMinute || q.ts_utc_ms - ctx.now_ms() > 60'000) {
-        return false;
-    }
     return quote_exit_tradable(ctx, q, s);
 }
 

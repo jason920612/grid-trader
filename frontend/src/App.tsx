@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { App as CapApp } from '@capacitor/app'
 import { StatusBar, Style } from '@capacitor/status-bar'
@@ -32,9 +32,10 @@ import {
   isRemoteHostedOrigin,
   needsExplicitServerUrl,
   type PendingOrderRecord,
-  reconcileUnknownOrderAlertsWithOrders,
+  reconcilePendingUnknownOrders,
   setSelectedAccountId,
   UNKNOWN_ORDER_EVENT,
+  unknownOrderLabel,
 } from './api'
 import { AccountSwitcher } from './components/AccountSwitcher'
 import { useAppDialog } from './components/AppDialogProvider'
@@ -73,7 +74,10 @@ import type {
   Quote,
   WatchlistItem,
 } from './types'
-import { formatMonitorStatusZh, shouldShowDeficitAckShortcut } from './utils/cashDisplay'
+import { brokerCashForReview, formatMonitorStatusZh, shouldShowDeficitAckShortcut } from './utils/cashDisplay'
+import { orderNotice } from './utils/orderNotice'
+import { applySyncReport, reconcileDashboard, reconcileStatus, type DashboardRefresh } from './utils/reconcileStatus'
+import { emptyTradingFeeds, refreshTradingFeeds, updateTradingFeeds } from './utils/tradingFeeds'
 import {
   expectedQuoteStreamForAccount,
   parseLiveQuoteBatch,
@@ -228,17 +232,11 @@ function useMobileKeyboardOpen(isDesktop: boolean) {
 }
 
 /** Strip ETFs deleted from this tab, then publish the rest as the only ids charts/tickets may request. */
-function admitSnapshot(
-  rawDash: DashboardSnapshot,
-  rawWatchlist: WatchlistItem[]
-): [DashboardSnapshot, WatchlistItem[]] {
+function admitDashboard(rawDash: DashboardSnapshot): DashboardSnapshot {
   const acct = rawDash.account?.account_id || rawDash.broker.broker_type
   const etfs = withoutDeletedCustomEtfs(acct, rawDash.custom_etfs || [], (e) => e.id)
   publishLiveCustomEtfs(acct, etfs)
-  return [
-    { ...rawDash, custom_etfs: etfs },
-    withoutDeletedCustomEtfs(acct, rawWatchlist, (w) => w.custom_etf_id),
-  ]
+  return { ...rawDash, custom_etfs: etfs }
 }
 
 export default function App() {
@@ -286,6 +284,10 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [globalDeficitAckOpen, setGlobalDeficitAckOpen] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
+  const [tradingFeeds, setTradingFeeds] = useState(emptyTradingFeeds)
+  const [failedFeeds, setFailedFeeds] = useState<string[]>([])
+  const currentServer = getServerUrl()
+  const reviewKeys = useMemo(() => new Map<string, string>(), [currentServer])
   const [toast, setToast] = useState<string | null>(null)
 
   const [needsPin, setNeedsPin] = useState(false)
@@ -298,7 +300,8 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null)
 
-  const notify = useCallback((msg: string) => {
+  const notify = useCallback((raw: string) => {
+    const msg = orderNotice(raw)
     setToast(msg)
     setTimeout(() => {
       setToast((cur) => (cur === msg ? null : cur))
@@ -307,8 +310,9 @@ export default function App() {
 
   const loadSeqRef = useRef(0)
   const appliedSeqRef = useRef(0)
+  const dashboardForOrders = useRef<Promise<DashboardSnapshot | null> | null>(null)
   const wsRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const activeAcctRef = useRef<BrokerType | ''>(getSelectedAccountId())
+  const activeAcctRef = useRef<BrokerType | ''>('')
   const priceOverridesRef = useRef<Record<string, number> | undefined>(undefined)
   const lastLiveClockMsRef = useRef(0)
 
@@ -319,27 +323,26 @@ export default function App() {
     }
     const seq = ++loadSeqRef.current
     const reqServerUrl = getServerUrl()
+    const stale = () => seq < appliedSeqRef.current || getServerUrl() !== reqServerUrl
     try {
-      const [rawDash, rawWl, acctsRes, protsRes] = await Promise.all([
-        api.getDashboard(),
-        api.getWatchlist(),
-        api.listAccounts().catch(() => null),
-        api.getPositionProtections().catch(() => null),
-      ])
-      // P2-3 / P2-5: Discard out-of-order responses AND any late response from a previous server!
-      if (seq < appliedSeqRef.current || getServerUrl() !== reqServerUrl) return
-      appliedSeqRef.current = seq
-      // Pin this browser tab to an explicit X-Account-Id on first successful load for cross-tab safety
+      const dashboardRequest = api.getDashboard()
+      // Start both feeds together. A failed dashboard must never substitute a
+      // previous refresh's ETF flags for the current orders.
+      dashboardForOrders.current = dashboardRequest.catch(() => null)
+      setRefreshKey(k => k + 1)
+      const watchlistRequest = api.getWatchlist().catch(() => null)
+      const accountsRequest = api.listAccounts().catch(() => null)
+      const protectionsRequest = api.getPositionProtections().catch(() => null)
+      const rawDash = await dashboardRequest
+      const resolvedId = rawDash.account?.account_id || (await accountsRequest)?.active_account_id || rawDash.broker.broker_type
+      // On first entry, choose an instrument in the account's market before mounting the ticket.
+      const initialWatchlist = activeAcctRef.current !== resolvedId ? await watchlistRequest : undefined
+      if (stale()) return
       const pinnedId = getSelectedAccountId()
-      const resolvedId =
-        rawDash.account?.account_id || acctsRes?.active_account_id || rawDash.broker.broker_type
-      if (!pinnedId && resolvedId) {
-        setSelectedAccountId(resolvedId)
-      } else if (pinnedId && resolvedId && pinnedId !== resolvedId) {
-        // P0-1: Refuse applying a mismatched-account payload over our pinned tab!
-        return
-      }
-      const [dash, wl] = admitSnapshot(rawDash, rawWl)
+      if (pinnedId && resolvedId && pinnedId !== resolvedId) return
+      if (!pinnedId && resolvedId) setSelectedAccountId(resolvedId)
+      appliedSeqRef.current = seq
+      const dash = admitDashboard(rawDash)
       if (resolvedId && activeAcctRef.current && activeAcctRef.current !== resolvedId) {
         setLiveQuotesBySymbol({})
         setLiveOrderBooks({})
@@ -347,71 +350,62 @@ export default function App() {
         setPositionProtections({})
         setProtectionModalSymbol(null)
         setScreenerModalOpen(false)
+        setTradingFeeds(emptyTradingFeeds)
+        setWatchlist([])
       }
-      if (resolvedId) {
-        activeAcctRef.current = resolvedId
+      if (initialWatchlist !== undefined) {
+        const first = initialWatchlist?.find(w => !w.is_custom_etf && w.category !== 'custom_etf')?.symbol
+        const tw = isTwAccount(resolvedId)
+        setActiveSymbol(cur => tw === /^\d{4,6}[A-Z]?$/.test(cur) ? cur : first || (tw ? '2330' : 'SMH'))
       }
+      activeAcctRef.current = resolvedId
       priceOverridesRef.current = dash.price_overrides
-      setDashboard(dash)
-      setWatchlist(wl)
-      if (Array.isArray(protsRes)) {
+      setDashboard(previous => reconcileDashboard(previous, dash))
+      if (dash.global_live_summary) setGlobalLiveSummary(dash.global_live_summary)
+      const validEtfIds = new Set((dash.custom_etfs || []).map(e => e.id))
+      setActiveCustomEtfId(id => id && validEtfIds.has(id) ? id : null)
+      setNeedsPin(false)
+      setLoadError(null)
+      if (dash.settings?.has_pin) void ensureDeviceSession(true)
+      setLastUpdatedAt(new Date().toLocaleTimeString('zh-TW', {
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+      }))
+      setServerConnectMode(cur => cur === 'switch' ? 'switch' : null)
+
+      // Optional feeds can arrive later. A failure keeps the last successful value for this account.
+      const markFeed = (name: string, ok: boolean) => {
+        setFailedFeeds(prev => {
+          if (ok === !prev.includes(name)) return prev
+          return ok ? prev.filter(f => f !== name) : [...prev, name]
+        })
+      }
+      void watchlistRequest.then(rows => {
+        if (stale()) return
+        markFeed('自選清單', Array.isArray(rows))
+        if (!Array.isArray(rows)) return
+        setWatchlist(withoutDeletedCustomEtfs(resolvedId, rows, w => w.custom_etf_id))
+      })
+      void accountsRequest.then(result => {
+        if (stale()) return
+        markFeed('帳號清單', Boolean(result?.accounts))
+        if (!result?.accounts) return
+        setAccounts(result.accounts)
+        setLegacyCredsWarning(Boolean(result.legacy_credentials_need_assignment))
+        if (!dash.global_live_summary && result.global_live_summary) setGlobalLiveSummary(result.global_live_summary)
+      })
+      void protectionsRequest.then(rows => {
+        if (stale()) return
+        markFeed('止盈止損設定', Array.isArray(rows))
+        if (!Array.isArray(rows)) return
         const nextMap: Record<string, PositionProtectionPlan> = {}
-        for (const p of protsRes) {
+        for (const p of rows) {
           if (p && p.symbol) nextMap[p.symbol.toUpperCase()] = p
         }
         setPositionProtections(nextMap)
-      }
-      // Align activeSymbol & activeCustomEtfId with the active account's market (US vs TW) and live ETF list
-      const nextIsTw = isTwAccount(resolvedId)
-      const firstRegularSym = wl.find((w) => !w.is_custom_etf && w.category !== 'custom_etf')?.symbol
-      const validEtfIds = new Set((dash.custom_etfs || []).map((e) => e.id))
-      setActiveCustomEtfId((curId) => {
-        if (curId && validEtfIds.has(curId)) return curId
-        return null
       })
-      setActiveSymbol((cur) => {
-        const curLooksTw = /^\d{4,6}[A-Z]?$/.test(cur)
-        if (nextIsTw && !curLooksTw) return firstRegularSym || '2330'
-        if (!nextIsTw && curLooksTw) return firstRegularSym || 'SMH'
-        return cur
-      })
-      if (acctsRes?.accounts) {
-        setAccounts(acctsRes.accounts)
-        setLegacyCredsWarning(Boolean(acctsRes.legacy_credentials_need_assignment))
-      }
-      if (dash.global_live_summary) {
-        setGlobalLiveSummary(dash.global_live_summary)
-      } else if (acctsRes?.global_live_summary) {
-        setGlobalLiveSummary(acctsRes.global_live_summary)
-      }
-      setNeedsPin(false)
-      setLoadError(null)
-      if (dash.settings?.has_pin) {
-        void ensureDeviceSession(true)
-      }
-      setLastUpdatedAt(
-        new Date().toLocaleTimeString('zh-TW', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false,
-        })
-      )
-      setServerConnectMode((cur) => (cur === 'switch' ? 'switch' : null))
-      if (resolvedId && getUnresolvedUnknownOrders().some((u) => u.accountId === resolvedId)) {
-        api
-          .getOrders(resolvedId)
-          .then((ords) => {
-            const cleared = reconcileUnknownOrderAlertsWithOrders(resolvedId, ords)
-            if (cleared.length > 0) {
-              notify(`已與券商 API 對帳確認，自動解除狀態不明警示：${formatReconciledAlertSummary(cleared)}`)
-            }
-          })
-          .catch(() => {})
-      }
-      setRefreshKey((k) => k + 1)
     } catch (err) {
-      if (seq < appliedSeqRef.current || getServerUrl() !== reqServerUrl) return
+      if (stale()) return
+      appliedSeqRef.current = seq
       const msg = (err as Error).message
       if (msg === 'UNAUTHORIZED_PIN') {
         setNeedsPin(true)
@@ -419,13 +413,50 @@ export default function App() {
       } else if (msg === 'NO_SERVER_URL') {
         setServerConnectMode('first_run')
         setLoadError(null)
-      } else if (msg === 'NETWORK_UNREACHABLE') {
-        setServerConnectMode((cur) => cur || 'unreachable')
+      } else if (msg === 'NETWORK_UNREACHABLE' && !activeAcctRef.current) {
+        setServerConnectMode(cur => cur || 'unreachable')
       } else {
-        setLoadError(msg || '載入資料失敗')
+        setLoadError(orderNotice(err, undefined, '無法更新帳戶資料，請稍後重試。'))
+        setDashboard(prev => prev && !isPaperAccount(prev.account?.account_id || prev.broker.broker_type)
+          ? applySyncReport(prev, null) : prev)
       }
     }
   }, [])
+
+  const feedAccount = dashboard?.account?.account_id || dashboard?.broker.broker_type
+  const effectiveDesktopRoute: AppRoute =
+    isDesktop && (route === 'home' || route === 'bots') ? 'trade' : route
+  const showHistory = effectiveDesktopRoute === 'trade' || effectiveDesktopRoute === 'wallet'
+  const readOrders = showHistory || unknownOrderAlerts.some(alert => alert.accountId === feedAccount)
+  useEffect(() => {
+    if (!feedAccount || !readOrders || needsPin || serverConnectMode) return
+    const server = getServerUrl()
+    const snapshot = dashboardForOrders.current
+    let alive = true
+    const current = () => alive && activeAcctRef.current === feedAccount && getServerUrl() === server
+    void refreshTradingFeeds(api, feedAccount, async update => {
+      if (!current()) return
+      setTradingFeeds(prev => updateTradingFeeds(prev, update))
+      if (update.feed === 'orders' && update.rows) {
+        const pending = getUnresolvedUnknownOrders().filter(r => r.accountId === feedAccount)
+        if (!pending.length) return
+        const hasEtf = pending.some(r => r.kind === 'etf')
+        const needsQueue = hasEtf || pending.some(r => r.kind === 'manual_bot')
+        // The dashboard only includes current reservations. The full list also
+        // identifies executed next-day sales and completed basket children.
+        const [dash, compensations] = await Promise.all([
+          hasEtf ? snapshot : null,
+          needsQueue ? api.getCompensationOrders(feedAccount).catch(() => null) : null,
+        ])
+        if (!current() || snapshot !== dashboardForOrders.current) return
+        const sameAccount = dash && (dash.account?.account_id || dash.broker.broker_type) === feedAccount
+        const cleared = reconcilePendingUnknownOrders(feedAccount, update.rows,
+          sameAccount ? dash.custom_etfs : undefined, Array.isArray(compensations) ? compensations : null)
+        if (cleared.length) notify(`已核對委託紀錄，自動解除狀態不明警示：${formatReconciledAlertSummary(cleared)}`)
+      }
+    }, showHistory)
+    return () => { alive = false }
+  }, [feedAccount, readOrders, showHistory, refreshKey, serverConnectMode, needsPin, notify])
 
   useEffect(() => {
     const syncAlerts = () => setUnknownOrderAlerts(getUnresolvedUnknownOrders())
@@ -498,7 +529,7 @@ export default function App() {
       disposed = true
       handle?.remove().catch(() => {})
     }
-  }, [screenerModalOpen, protectionModalSymbol, settingsOpen, selectedBotId, serverConnectMode, route])
+  }, [screenerModalOpen, protectionModalSymbol, globalDeficitAckOpen, settingsOpen, selectedBotId, serverConnectMode, route])
 
   // P2-13: WebSocket live push + pong watchdog + reconnect reload + foreground/30s fallback refresh
   useEffect(() => {
@@ -792,7 +823,7 @@ export default function App() {
             <div className="flex min-w-0 flex-1 items-start gap-2">
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
               <div>
-                ⚠️ 委託結果不明（{unknownOrderAlerts.map((u) => u.summary).join('、')}）— 連線恢復後請先檢查{orderCheckPlaceForAccounts(unknownOrderAlerts.map((u) => u.accountId))}，切勿重複送單！
+                ⚠️ 委託結果不明（{unknownOrderAlerts.map(unknownOrderLabel).join('、')}）— 連線恢復後請先檢查{orderCheckPlaceForAccounts(unknownOrderAlerts.map((u) => u.accountId))}，切勿重複送單！
               </div>
             </div>
           </div>
@@ -816,6 +847,8 @@ export default function App() {
             setActiveCustomEtfId(null)
             setManageEtfIntent(null)
             setDashboard(null)
+            setTradingFeeds(emptyTradingFeeds)
+            setFailedFeeds([])
             setWatchlist([])
             setAccounts([])
             setGlobalLiveSummary(null)
@@ -964,8 +997,22 @@ export default function App() {
         ['error', 'timeout', 'stale', 'stopped'].includes(a.monitor_status || ''))
   )
   const currentAccountSummary = accounts.find((a) => a.account_id === currentAccountId)
-  const effectiveDesktopRoute: AppRoute =
-    isDesktop && (route === 'home' || route === 'bots') ? 'trade' : route
+  const refreshCurrent: DashboardRefresh = async report => {
+    if (currentAccountId !== activeAcctRef.current || currentServer !== getServerUrl()) return
+    if (report !== undefined) {
+      // Invalidate dashboard reads that started before this sync, even if they finish later.
+      appliedSeqRef.current = ++loadSeqRef.current
+      setDashboard(prev => prev && applySyncReport(prev, report))
+    }
+    await loadAll()
+  }
+  const failed = [
+    ...(loadError ? ['帳戶總覽與對帳'] : []),
+    ...failedFeeds,
+    ...(readOrders && tradingFeeds.ordersFailed ? ['委託紀錄'] : []),
+    ...(showHistory && tradingFeeds.ledgerFailed ? ['資金流水帳'] : []),
+  ]
+  const reconciliation = reconcileStatus(dashboard.reconciliation, isPaperAccount(currentAccountId))
 
   const handleSwitchAccount = async (targetId: BrokerType, confirmLiveSwitch = false) => {
     setSwitchingToAccount(targetId)
@@ -989,7 +1036,12 @@ export default function App() {
       appliedSeqRef.current = bumped
       setSelectedAccountId(targetId)
       activeAcctRef.current = targetId
-      const [nextDash, nextWl] = admitSnapshot(rawNextDash, rawNextWl)
+      const nextDash = admitDashboard(rawNextDash)
+      dashboardForOrders.current = Promise.resolve(nextDash)
+      const nextWl = withoutDeletedCustomEtfs(targetId, rawNextWl, w => w.custom_etf_id)
+      setTradingFeeds(emptyTradingFeeds)
+      setLoadError(null)
+      setFailedFeeds([...(nextAccts ? [] : ['帳號清單']), ...(nextProts ? [] : ['止盈止損設定'])])
       priceOverridesRef.current = nextDash.price_overrides
       setLiveQuotesBySymbol({})
       setLiveOrderBooks({})
@@ -1613,6 +1665,24 @@ export default function App() {
         </div>
       )}
 
+      {failed.length > 0 && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-950/60 px-3.5 py-2 text-xs text-amber-100">
+          <span>{failed.join('、')}更新失敗。這些資料可能已過期，請重試後核對。</span>
+          <button type="button" onClick={() => void loadAll()}
+            className="inline-flex items-center gap-1 rounded border border-amber-400/40 px-2.5 py-1 font-semibold hover:bg-amber-500/20">
+            <RefreshCw className="h-3.5 w-3.5" /> 重試更新
+          </button>
+        </div>
+      )}
+      {effectiveDesktopRoute !== 'trade' && reconciliation.showPendingBanner && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-950/60 px-3.5 py-2 text-xs text-amber-100">
+          <span>{reconciliation.message}</span>
+          <button type="button" onClick={() => setRoute('trade')} className="rounded border border-amber-400/40 px-2.5 py-1">
+            前往交易頁重新對帳
+          </button>
+        </div>
+      )}
+
       {dashboard.anti_default_guard?.cash_block_active && (
         <div
           role="status"
@@ -1620,8 +1690,8 @@ export default function App() {
         >
           <span className="min-w-0 flex-1">
             🛡️ <strong>防違約安全閘門保護中：</strong>
-            {dashboard.anti_default_guard.cash_block_reason ||
-              `交割戶有效可用${currentIsTw ? '台幣' : '美元'}不足或餘額驗證異常，已暫停新買單。`}
+            {orderNotice(dashboard.anti_default_guard.cash_block_reason, undefined,
+              `交割戶有效可用${currentIsTw ? '台幣' : '美元'}不足或餘額驗證異常，已暫停新買單。`)}
             （賣出與停利不受影響，資金到位或對帳恢復後將自動解鎖）
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -1671,10 +1741,10 @@ export default function App() {
         >
           <div className="space-y-0.5">
             {dashboard.reconciliation?.corrupt_manual_positions_warning && (
-              <div>🚨 {dashboard.reconciliation.corrupt_manual_positions_warning}</div>
+              <div>🚨 {orderNotice(dashboard.reconciliation.corrupt_manual_positions_warning)}</div>
             )}
             {dashboard.reconciliation?.corrupt_custom_etfs_warning && (
-              <div>🚨 {dashboard.reconciliation.corrupt_custom_etfs_warning}</div>
+              <div>🚨 {orderNotice(dashboard.reconciliation.corrupt_custom_etfs_warning)}</div>
             )}
             {(dashboard.reconciliation?.corrupt_bots_count ?? 0) > 0 && (
               <div>
@@ -1708,7 +1778,7 @@ export default function App() {
                 {unhealthyMonitoredAccounts
                   .map(
                     (a) =>
-                      `${a.label}：${(a.summary_error || a.monitor_last_error || formatMonitorStatusZh(a.monitor_status)).slice(0, 120)}`
+                      `${a.label}：${orderNotice(a.summary_error || a.monitor_last_error, undefined, formatMonitorStatusZh(a.monitor_status)).slice(0, 120)}`
                   )
                   .join(' ｜ ')}
               </div>
@@ -1738,7 +1808,7 @@ export default function App() {
               </div>
               <div className="text-[11px] font-normal text-amber-200/90">
                 {unknownOrderAlerts
-                  .map((u) => `${u.summary}${u.reason ? `（${u.reason}）` : ''}`)
+                  .map((u) => `${unknownOrderLabel(u)}${u.reason ? `（${orderNotice(u.reason)}）` : ''}`)
                   .join('｜')}
               </div>
             </div>
@@ -1802,7 +1872,7 @@ export default function App() {
           <div className="flex min-w-0 flex-1 items-start gap-2">
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#FF5C6C]" />
             <div className="space-y-1">
-              {killErrorBanner && <div>{killErrorBanner}</div>}
+              {killErrorBanner && <div>{orderNotice(killErrorBanner)}</div>}
               {accounts.some((a) => a.kill_switch_in_memory_only) && (
                 <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-[#FF9CA4]">
                   <span>
@@ -1870,7 +1940,7 @@ export default function App() {
             deletingCustomEtfId={deletingCustomEtfId}
             onGoWallet={() => setRoute('wallet')}
             onOpenSettings={() => setSettingsOpen(true)}
-            onRefresh={loadAll}
+            onRefresh={refreshCurrent}
             onNotify={notify}
           />
         )}
@@ -1878,6 +1948,9 @@ export default function App() {
         {(effectiveDesktopRoute === 'trade' || (!isDesktop && route === 'trade')) && (
           <TradingTerminalView
             key={currentAccountId}
+            hideBalance={hideBalance}
+            feeds={tradingFeeds}
+            reviewKeys={reviewKeys}
             dashboard={dashboard}
             watchlist={watchlist}
             positionProtections={positionProtections}
@@ -1900,7 +1973,7 @@ export default function App() {
             onRightModeChange={setRightMode}
             colorScheme={settings.color_scheme}
             onSelectBotDetail={(b) => setSelectedBotId(b.id)}
-            onRefresh={loadAll}
+            onRefresh={refreshCurrent}
             onOpenWallet={() => setRoute('wallet')}
             onOpenCustomETF={() => setRoute('etf')}
             onManageCustomETF={handleManageCustomEtf}
@@ -1919,7 +1992,7 @@ export default function App() {
             manageIntent={manageEtfIntent}
             onConsumeManageIntent={() => setManageEtfIntent(null)}
             onEtfDeleted={handleCustomEtfDeleted}
-            onRefresh={loadAll}
+            onRefresh={refreshCurrent}
             onOpenTrade={openTradeFor}
             onNotify={notify}
           />
@@ -1984,6 +2057,7 @@ export default function App() {
         {(effectiveDesktopRoute === 'wallet' || (!isDesktop && route === 'wallet')) && (
           <WalletLedgerView
             key={currentAccountId}
+            feeds={tradingFeeds}
             dashboard={dashboard}
             globalLiveSummary={dashboard.global_live_summary ?? globalLiveSummary}
             hideBalance={hideBalance}
@@ -1992,7 +2066,7 @@ export default function App() {
             colorScheme={settings.color_scheme}
             refreshKey={refreshKey}
             onPatchPools={handlePatchPools}
-            onRefresh={loadAll}
+            onRefresh={refreshCurrent}
             onOpenTrade={openTradeFor}
             onOpenProtection={(sym) => setProtectionModalSymbol(sym.toUpperCase())}
             onOpenCustomETF={() => setRoute('etf')}
@@ -2042,6 +2116,7 @@ export default function App() {
         <BotDetailModal
           key={`${currentAccountId}:${selectedBot.id}`}
           bot={selectedBot}
+          compensationQueue={dashboard.compensation_queue}
           accountId={currentAccountId}
           isPaperMode={isPaperAccount(currentAccountId)}
           colorScheme={settings.color_scheme}
@@ -2123,11 +2198,7 @@ export default function App() {
           currency={currentCurrency}
           hideBalance={hideBalance}
           skimmedPool={dashboard.pools.skimmed_cash_pool_usd}
-          brokerCash={
-            dashboard.reconciliation?.cash?.effective_broker_cash_usd ??
-            dashboard.reconciliation?.cash?.broker_total_cash_usd ??
-            null
-          }
+          brokerCash={brokerCashForReview(dashboard.reconciliation)}
           localExpected={dashboard.reconciliation?.cash?.local_expected_broker_usd ?? null}
           diffAmount={
             dashboard.reconciliation?.cash?.adjusted_diff_usd ??
@@ -2139,8 +2210,8 @@ export default function App() {
           twT0PendingSide={dashboard.reconciliation?.cash?.tw_t0_pending_side ?? ''}
           onRefresh={loadAll}
           onAcknowledged={async (res) => {
-            await loadAll()
-            notify(res.message)
+            await refreshCurrent(res.reconciliation)
+            notify(hideBalance ? '已完成資金短少核對' : res.message)
           }}
         />
       )}

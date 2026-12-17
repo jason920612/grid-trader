@@ -1,5 +1,8 @@
 // GridTrader route C - M4-B compensation queue processor (see comp_exec.hpp).
+#include "engine/comp_budget.hpp"
+#include "engine/tw_schedule.hpp"
 #include "engine/comp_exec.hpp"
+#include "engine/working_evidence.hpp"
 
 #include "core/text.hpp"
 #include "engine/bot_eval_sell.hpp"
@@ -17,6 +20,7 @@
 #include "engine/previews.hpp"
 #include "engine/t1_lock.hpp"
 #include "storage/codec_comp.hpp"
+#include "storage/ledger_db_engine.hpp"
 
 #include <algorithm>
 #include <set>
@@ -96,7 +100,7 @@ LegRun submit_spot_legs(Pass& x, const QueuedCompensationOrder& item, Shares qty
         in.draft.tif = tif;
         in.draft.quantity = legs[i].quantity;
         in.draft.limit_price = legs[i].limit_price;
-        in.draft.mkt_reprice_anchor_price = mkt_anchor;
+        if (!immediate_tif(tif)) in.draft.mkt_reprice_anchor_price = mkt_anchor;
         in.draft.reprice_attempts = reprice_attempts;
         in.draft.idempotency_key = legs.size() > 1 ? "comp:" + item.id + "|twleg|" + std::to_string(i) : "comp:" + item.id;
         in.draft.note = legs.size() > 1 ? note + "（整股＋零股一次送齊 " + std::to_string(i + 1) + "/" + std::to_string(legs.size()) + "）" : note;
@@ -134,6 +138,11 @@ void settle(Pass& x, QueuedCompensationOrder& item, LegRun& run, Shares planned,
     if (run.unknown) {
         item.wait_code = "unknown_reconcile";
         close_row(x, item, CompStatus::Failed, "開盤" + act + "補償狀態不明（已鎖定待對帳，不重送）：" + run.message, true);
+        return;
+    }
+    if (run.kind == SubmitKind::Cancelled) {
+        if (auto o = find_existing_comp_order(ctx, item.id)) finalize_with_existing_order(ctx, item, *o);
+        else close_row(x, item, CompStatus::ExpiredUnfilled, run.message, false);
         return;
     }
     if (run.kind == SubmitKind::Blocked) {
@@ -249,13 +258,8 @@ void exec_buy(Pass& x, QueuedCompensationOrder& item, const feeds::Quote& quote,
         return;
     }
     Shares qty = item.quantity;
-    storage::TifType tif = normalize_tif_for_market(ctx.market(), item.tif);
+    const auto tif = normalize_tif_for_market(ctx.market(), item.tif);
     std::string trim;
-    if ((resting_at_cap || is_best_open_buy) && (tif == storage::TifType::Ioc || tif == storage::TifType::Fok)) {
-        tif = default_tif(ctx);
-        trim = is_best_open_buy ? ("（改為 " + std::string(storage::enum_name(tif)) + " 以最佳保護限價掛單並自動追價）")
-                                : ("（改為 " + std::string(storage::enum_name(tif)) + " 於上限掛單等回落）");
-    }
     if (is_best_open_buy && new_lmt.is_positive()) {
         // Anti-default cash safety: if opening price rose above free cash, safely trim qty to affordable shares
         // without overdrafting or bypassing unverifiable/mismatch balance guards!
@@ -287,12 +291,14 @@ void exec_buy(Pass& x, QueuedCompensationOrder& item, const feeds::Quote& quote,
         const std::int64_t per_share = core::mul_div_or_throw(new_lmt.raw(), Ratio::kScale + fee.raw(), Ratio::kScale, core::Round::Ceil);
         qty = min_shares(qty, Shares::of(item.budget_cap_usd.raw() / std::max<std::int64_t>(per_share, 100)));
     }
-    if (tw && (tif == storage::TifType::Ioc || tif == storage::TifType::Fok) && qty.is_positive() && qty.count() % Shares::kTwLot != 0) {
-        if (qty.count() >= Shares::kTwLot) {
-            qty = Shares::tw_lots(qty.count() / Shares::kTwLot);
-        } else {
-            tif = storage::TifType::Rod;  // P2-11: an odd remainder of an IOC / FOK rests as ROD
-        }
+    if (has_comp_budget_cap(ctx, item) && new_lmt.is_positive()) {
+        const auto cap = remaining_comp_budget(ctx, item, x.s);
+        qty = min_shares(qty, max_buyable_shares(ctx, new_lmt, cap, {}, {}, item.symbol, x.s));
+    }
+    if (tw && (tif == storage::TifType::Ioc || tif == storage::TifType::Fok) &&
+        (qty.count() % Shares::kTwLot || x.sess.is_closing_auction)) {
+        close_row(x, item, CompStatus::Failed, "零股或收盤集合競價不支援 IOC／FOK，未送單。請改選 ROD 或盤中整股。", true);
+        return;
     }
     if (!qty.is_positive()) {
         close_row(x, item, CompStatus::Failed, "開盤重算後預算不足 1 股，已終止補償", true);
@@ -345,7 +351,7 @@ void exec_buy(Pass& x, QueuedCompensationOrder& item, const feeds::Quote& quote,
         }
         std::optional<std::int64_t> tr_idx;
         if (item.leg_type == storage::LegType::Tranche) {
-            const bool is_rem = item.id.size() > 4 && item.id.compare(item.id.size() - 4, 4, "-rem") == 0;
+            const bool is_rem = item.id.ends_with("-rem") || item.id.ends_with("-retry");
             const auto* tr = find_tranche(*bot, item.leg_index);
             const bool status_ok = tr != nullptr && (tr->status == core::TrancheStatus::Waiting ||
                                                      (is_rem && tr->status == core::TrancheStatus::Submitted));
@@ -355,23 +361,16 @@ void exec_buy(Pass& x, QueuedCompensationOrder& item, const feeds::Quote& quote,
                                      " 狀態，略過重複買進", false);
             }
             const auto open_buys = open_buy_orders_for_tranche(ctx, bot->id, tr->index, bot->cycle_count);
-            if (is_rem) {
-                // P1-14: a TW split shortfall `-rem` row coexists with its already-Submitted Leg 0 sibling;
-                // defer if any sibling is unclear, otherwise send only the true remaining shortfall.
-                if (any_unclear(open_buys)) {
-                    requeue_waiting(ctx, item, "第 " + std::to_string(item.leg_index) + " 批首腿尚待券商確認，暫緩拆單補單", 60);
-                    return;
-                }
-                qty = min_shares(qty, remaining_tranche_shares(ctx, *bot, *tr));
-                if (!qty.is_positive()) {
-                    return close_row(x, item, CompStatus::CancelledUser,
-                                     "第 " + std::to_string(item.leg_index) + " 批剩餘缺口股數為 0，略過重複買進", false);
-                }
-            } else {
-                qty = min_shares(qty, max_shares(tr->planned_shares - tr->filled_shares, Shares{}));
-                if (!open_buys.empty() || !qty.is_positive()) {
-                    return close_row(x, item, CompStatus::CancelledUser, "第 " + std::to_string(item.leg_index) + " 批已有在途委託或已買滿，略過重複買進", false);
-                }
+            // Only split remainders may coexist with working siblings. Both paths
+            // must deduct observed but unbooked fills on terminal siblings.
+            if (is_rem && any_unclear(open_buys)) {
+                requeue_waiting(ctx, item, "第 " + std::to_string(item.leg_index) + " 批首腿尚待券商確認，暫緩拆單補單", 60);
+                return;
+            }
+            qty = min_shares(qty, remaining_tranche_shares(ctx, *bot, *tr));
+            if ((!is_rem && !open_buys.empty()) || !qty.is_positive()) {
+                return close_row(x, item, CompStatus::CancelledUser, "第 " + std::to_string(item.leg_index) +
+                                 (is_rem ? " 批剩餘缺口股數為 0，略過重複買進" : " 批已有在途委託或已買滿，略過重複買進"), false);
             }
             if (qty != item.quantity && item.planned_exec_qty != qty) {
                 item.planned_exec_qty = qty;
@@ -418,7 +417,7 @@ void exec_sell(Pass& x, QueuedCompensationOrder& item, const feeds::Quote& quote
                              false);
         }
         if (item.leg_type == storage::LegType::TpTier) {
-            const bool is_rem = item.id.size() > 4 && item.id.compare(item.id.size() - 4, 4, "-rem") == 0;
+            const bool is_rem = item.id.ends_with("-rem") || item.id.ends_with("-retry");
             const auto* tier = find_tier(*bot, item.leg_index);
             if (tier == nullptr || tier->status == core::TierStatus::Filled) {
                 return close_row(x, item, CompStatus::CancelledUser,
@@ -479,6 +478,10 @@ void exec_sell(Pass& x, QueuedCompensationOrder& item, const feeds::Quote& quote
                                                        core::Round::Ceil, false, std::nullopt));
             }
             if (f.is_positive()) floor = f;
+        } else if (!trailing && item.leg_type == storage::LegType::ManualBot &&
+                   item.order_type == storage::OrderKind::Lmt && item.min_sell_floor_price &&
+                   item.min_sell_floor_price->is_positive()) {
+            floor = *item.min_sell_floor_price;
         }
     } else if (item.order_type == storage::OrderKind::Lmt && item.min_sell_floor_price) {
         floor = *item.min_sell_floor_price;
@@ -545,8 +548,12 @@ void exec_sell(Pass& x, QueuedCompensationOrder& item, const feeds::Quote& quote
     }
     LegRun run;
     if (item.source == storage::CompSource::Spot) {
-        storage::TifType sell_tif = normalize_tif_for_market(ctx.market(), item.tif);
-        if (is_best_open_sell && (sell_tif == storage::TifType::Ioc || sell_tif == storage::TifType::Fok)) sell_tif = default_tif(ctx);
+        const auto sell_tif = normalize_tif_for_market(ctx.market(), item.tif);
+        if ((sell_tif == storage::TifType::Ioc || sell_tif == storage::TifType::Fok) &&
+            (qty.count() % Shares::kTwLot || x.sess.is_closing_auction)) {
+            close_row(x, item, CompStatus::Failed, "零股或收盤集合競價不支援 IOC／FOK，未送單。請改選 ROD 或盤中整股。", true);
+            return;
+        }
         const bool adjust_odd = (is_best_open_sell || trailing) && !x.preopen;
         run = submit_spot_legs(x, item, qty, new_lmt, sell_tif, "開盤補償｜" + desc + (item.note.empty() ? "" : "｜" + item.note), quote.price,
                                is_best_open_sell ? std::optional<Px>(open_price) : std::nullopt, 0, adjust_odd);
@@ -579,7 +586,9 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
     EngineContext& ctx = x.ctx;
     // V-P1-3: skip future-dated or backed-off rows BEFORE hitting SQLite order lookups (except cash-deferred rows
     // whose cash_epoch advanced since deferral).
-    if (!x.force && item.target_et_date && !x.sess.et_date_str.empty() && *item.target_et_date > x.sess.et_date_str) return;
+    if (rejection_cooling_down(ctx, item) || before_deferred_exit(ctx, item)) return;
+    if ((!x.force || item.wait_code == "t1_locked") && item.target_et_date &&
+        (x.sess.et_date_str.empty() || *item.target_et_date > x.sess.et_date_str)) return;
     if (!x.force && iso_in_future(ctx, item.next_retry_at)) {
         const auto cit = ctx.balance().comp_cash_defer_epoch.find(item.id);
         const bool cash_woken = (item.cash_deferred || item.wait_code == "cash_wait") &&
@@ -597,9 +606,11 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
         bool any_found = false;
         for (const auto& oid : item.rolled_order_ids) {
             if (const auto orig = ctx.db().get_order_by_id(oid)) {
+                if (storage::is_legacy_independent_split_link(item, *orig)) continue;
+                if (!core::is_terminal(orig->status) || outstanding_evidence(ctx, *orig)) return;
                 any_found = true;
                 orig_rem_sum = orig_rem_sum + remaining(*orig);
-            }
+            } else return;
         }
         if (any_found) {
             if (!orig_rem_sum.is_positive()) {
@@ -607,14 +618,8 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
                 return;
             }
             if (orig_rem_sum < item.quantity) {
-                const Shares old_qty = item.quantity;
-                if (item.action == core::Action::Buy && item.budget_cap_usd.is_positive()) {
-                    if (item.cap_mode != storage::CapMode::BestOpen && item.max_buy_limit_price && item.max_buy_limit_price->is_positive()) {
-                        item.budget_cap_usd = buy_cash_reserve_net(ctx, orig_rem_sum, *item.max_buy_limit_price, item.symbol, {}, x.s);
-                    } else if (old_qty.is_positive()) {
-                        item.budget_cap_usd = mul_frac_2dp(item.budget_cap_usd, orig_rem_sum.count(), old_qty.count());
-                    }
-                }
+                if (item.action == core::Action::Buy && item.budget_cap_usd.is_positive())
+                    item.budget_cap_usd = reduced_comp_budget(ctx, item, orig_rem_sum, x.s);
                 item.quantity = orig_rem_sum;
                 save(ctx, item);
             }
@@ -638,13 +643,8 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
         }
         if (bot && item.action == core::Action::Buy && bot_exit_active(*bot)) return;  // red-team P1-1
     }
-    const bool manual_intent = item.source == storage::CompSource::Spot || item.leg_type == storage::LegType::ManualBot;
-    const bool pprot_sl_preopen = x.preopen && item.action == core::Action::Sell && item.is_trailing_stop &&
-                                  item.id.rfind("comp-pprot-", 0) == 0;
-    const auto user_limit = item.action == core::Action::Buy ? item.max_buy_limit_price : item.min_sell_floor_price;
-    if (x.preopen && manual_intent && !pprot_sl_preopen && !x.force && (item.order_type == storage::OrderKind::Mkt || !user_limit)) {
-        // P1-9: a market intent waits for 09:00's first REAL trade instead of resting at yesterday's close
-        // (V-P1-13: protective stop-loss comp-pprot-* rows execute at 08:30 via today's limit-down instead).
+    const bool manual_intent = tw_manual_intent(item);
+    if (x.preopen && manual_intent && !tw_preopen_eligible(item, x.force)) {
         note_waiting(x, item, "preopen_wait", "台股盤前（08:30–09:00）尚無真實成交價：市價意圖延至 09:00 首筆真實成交後以保護限價送出");
         return;
     }
@@ -656,31 +656,15 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
     }
     const auto quote = safe_quote(ctx, item.symbol);
     if (!quote) return;
-    Px open_price;
-    if (x.preopen) {
-        Px ref;
-        try {
-            ref = ctx.broker().get_reference_price(item.symbol).value_or(Px{});
-        } catch (const std::exception&) {
-            ref = Px{};
-        }
-        if (!ref.is_positive() && !ctx.profile().paper) return;
-        open_price = ref.is_positive() ? ref : (quote->prev_close.is_positive() ? quote->prev_close : quote->price);
-        if (!open_price.is_positive() || quote->is_halted) return;
-    } else {
-        // V-P1-13 + P1-02 + CRO-P1-03 + P1-04 (D12): sell comps allow exit-grade; active/rolled/BestOpen buy comps allow US thin-RTH.
-        const bool buy_thin = item.source == storage::CompSource::Spot || item.cap_mode == storage::CapMode::BestOpen ||
-                              !item.rolled_order_ids.empty();
-        const bool tradable = item.action == core::Action::Sell
-                                  ? (quote_exit_tradable(ctx, *quote, x.sess) && us_exit_trigger_grade(ctx, *quote, x.sess))
-                                  : ((quote_tradable(ctx, *quote, true) && us_trigger_grade(ctx, *quote, x.sess)) ||
-                                     (buy_thin && x.sess.is_rth && us_thin_rth_tradable(ctx, *quote, x.sess)));
-        if (!tradable) return;
-        open_price = quote->price;
-    }
+    const auto open_price = stock_comp_open_price(ctx, item, *quote, x.sess);
+    if (!open_price) return;
     const bool trailing = item.is_trailing_stop || (item.source == storage::CompSource::Bot && item.action == core::Action::Sell &&
                                                     item.leg_type == storage::LegType::TpTier && item.leg_index == 3);
     if (item.action == core::Action::Buy && disposition_blocks_buy(ctx, item.symbol, item.quantity)) {
+        if (const auto disp = disposition_info(ctx, item.symbol); disp && disp->status_unknown) {
+            note_waiting(x, item, "disposition_status_unknown", item.symbol + " 處置狀態暫時無法確認，暫留佇列待連線恢復後自動評估");
+            return;
+        }
         note_waiting(x, item, "disposition_buy_hold", item.symbol + " 為需預收款之處置股，暫停買進（意圖保留，解除處置後自動恢復）");
         if (item.bot_id) {
             if (auto b = ctx.db().get_bot(*item.bot_id); b && !b->custom_etf_id) {
@@ -698,7 +682,7 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
         }
         if (!lk.sellable.is_positive()) {
             if (ctx.profile().tw() && lk.t0_locked.is_positive()) {
-                note_waiting(x, item, "t1_locked", "台股當日買進股數不可當日賣出，已保留賣出意圖，次一交易日 08:30 自動出場");
+                note_waiting(x, item, "t1_locked", "當日買進股數已保留，次一交易日 " + tw_comp_open_time(item) + " 起可送出");
             } else if (lk.reserved.is_positive() || (lk.broker_cap && !lk.broker_cap->is_positive())) {
                 item.next_retry_at = core::format_iso_utc(ctx.now_ms() + 60'000);
                 note_waiting(x, item, "shares_reserved", "手動現股目前全數由其他在途賣單圈存中，暫留佇列待釋放後重試");
@@ -714,22 +698,19 @@ void process_item(Pass& x, QueuedCompensationOrder item) {
         const Shares free = b ? bot_sell_lock(ctx, *b, item.id).sellable : Shares{};
         const bool holds = b && b->total_shares.is_positive();
         if (!free.is_positive() && holds) {
-            note_waiting(x, item, "t1_locked", "台股當日買進股數不可當日賣出，已保留賣出意圖，次一交易日 08:30 自動出場");
+            note_waiting(x, item, "t1_locked", "當日買進股數已保留，次一交易日 " + tw_comp_open_time(item) + " 起可送出");
             return;
         }
     }
-    if (!ctx.db().claim_compensation_order(item.id, CompStatus::Queued)) return;
+    if (!claim_active_compensation(ctx, item.id)) return;
     comp_transition(item, CompStatus::Processing);  // mirrors the atomic claim (Queued -> Processing) in memory
     item.cash_deferred = false;  // V-P1-02: mirror DB claim_compensation_order clear in memory so saves never resurrect stale flag
     item.wait_code.clear();      // V-P1-07: clear stale wait_code & old cash defer epoch on claim
     ctx.balance().comp_cash_defer_epoch.erase(item.id);
     if (item.planned_exec_qty) save(ctx, item);
     try {
-        if (item.action == core::Action::Buy) {
-            exec_buy(x, item, *quote, open_price, manual_intent);
-        } else {
-            exec_sell(x, item, *quote, open_price, manual_intent, trailing);
-        }
+        if (item.action == core::Action::Buy) exec_buy(x, item, *quote, *open_price, manual_intent);
+        else exec_sell(x, item, *quote, *open_price, manual_intent, trailing);
     } catch (const std::exception& e) {
         // P1-1: never blindly re-queue: an order that reached the broker finalizes the row
         if (auto existing = find_existing_comp_order(ctx, item.id)) {
@@ -757,16 +738,8 @@ std::vector<EngineEvent> run_pass(EngineContext& ctx, OrderGateway& gw, bool for
         for (auto& e : etf::process_custom_etf_compensations(ctx, gw, force)) events.push_back(std::move(e));
         for (auto& e : etf::process_etf_bot_compensations(ctx, gw, force)) events.push_back(std::move(e));
     }
-    std::vector<QueuedCompensationOrder> queued;
-    for (auto& c : ctx.db().list_compensation_orders(std::string("queued"))) {
-        if (c.custom_etf_id || c.source == storage::CompSource::CustomEtf) continue;  // ETF baskets: the ETF engine
-        if (!symbol.empty() && c.symbol != symbol) continue;
-        queued.push_back(std::move(c));
-    }
-    if (queued.empty()) return events;
-    if (!ctx.profile().paper && !ctx.broker().is_healthy()) return events;  // P1-2: never claim while disconnected
-    std::sort(queued.begin(), queued.end(),
-              [](const auto& a, const auto& b) { return a.created_at != b.created_at ? a.created_at < b.created_at : a.id < b.id; });
+    auto queued = queued_stock_comps(ctx, symbol);
+    if (queued.empty() || (!ctx.profile().paper && !ctx.broker().is_healthy())) return events;
     for (std::size_t i = 0; i < queued.size(); ++i) {
         auto live = ctx.db().get_compensation_order(queued[i].id);
         if (!live || live->status != CompStatus::Queued) continue;

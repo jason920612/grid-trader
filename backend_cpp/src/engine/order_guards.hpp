@@ -13,8 +13,7 @@
 //             order waits for 09:00's first real trade (no print exists yet).
 //   US        SinoPac US sub-brokerage: no BUY MKT, ATC is limit-only.
 // The 13:25-13:30 TW closing call auction (MKT / IOC / FOK refused) is checked at Python's exact point - right
-// before place_order, after the pending row exists - and is booked as a broker-style rejection
-// (closing_auction_block), so its parity with p0_guards (a `rejected` order row) is preserved.
+// before place_order. If the session changes after admission, roll the unsent pending row back.
 #pragma once
 
 #include "broker/broker_types.hpp"
@@ -44,9 +43,13 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
 // closing_auction_restricted).  nullopt when not applicable.
 std::optional<broker::BrokerOrderResult> closing_auction_block(EngineContext& ctx, storage::OrderKind order_type,
                                                                storage::TifType tif,
-                                                               const market::MarketSessionInfo& session);
+                                                               const market::MarketSessionInfo& session,
+                                                               bool market_reprice = false);
 
 // _normalize_tif_for_market: TW DAY / "" -> ROD, ATC refused (EngineError); US DAY / ATC kept, anything else DAY.
+inline bool immediate_tif(storage::TifType tif) {
+    return tif == storage::TifType::Ioc || tif == storage::TifType::Fok;
+}
 storage::TifType normalize_tif_for_market(core::Market market, storage::TifType tif);
 // _validate_symbol_for_market (P1-13): TW 4-6 digit codes (+ optional letter, .TW / .TWO stripped); US refuses TW codes.
 std::string validate_symbol_for_market(core::Market market, const std::string& symbol);

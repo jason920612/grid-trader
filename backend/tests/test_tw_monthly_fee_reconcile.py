@@ -8,15 +8,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.brokers.base import BrokerAccountBalance, BrokerAdapter, BrokerConnectionStatus, BrokerOrderRequest, BrokerOrderResult, BrokerPosition
+from backend.brokers.base import BrokerAccountBalance, BrokerConnectionStatus, BrokerOrderRequest, BrokerOrderResult, BrokerPosition
 from backend.brokers.shioaji_tw import ShioajiTWBroker
 from backend.database import Database
 from backend.brokers.paper import MarketDataProvider
 from backend.engine.strategy_engine import StrategyEngine
 from backend.models import AppSettings, Quote
+from backend.tests.live_identity import SyntheticBrokerAdapter
 
 
-class _FakeTwLiveBroker(BrokerAdapter):
+class _FakeTwLiveBroker(SyntheticBrokerAdapter):
     broker_type = "shioaji_tw_live"
     supports_live_balance_check = True
 
@@ -99,7 +100,7 @@ def _make_tw_live_engine(tmp_path: Path, bal: BrokerAccountBalance) -> tuple[Dat
     db.save_pools(pools, confirm_balance=True)
     broker = _FakeTwLiveBroker(bal)
     eng = StrategyEngine(db, MarketDataProvider(enable_live_yahoo=False, allow_overrides=False), auto_connect=False)
-    eng.broker = broker
+    broker.attach(eng)
     return db, eng, broker
 
 

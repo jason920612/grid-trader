@@ -18,14 +18,16 @@
 
 namespace gt::engine {
 
-enum class LegStatus : std::uint8_t { Submitted, CancelPending, Unknown };
+enum class LegStatus : std::uint8_t { Submitted, CancelPending, Unknown, Filled };
+
+std::string classic_level_hold_key(const storage::BotConfig& bot, std::int64_t index);
 
 std::vector<storage::OrderRecord> open_buy_orders_for_tranche(EngineContext& ctx, const std::string& bot_id,
                                                               std::int64_t tranche_index,
                                                               std::optional<std::int64_t> cycle_count,
                                                               const std::string& exclude_order_id = {});
 std::vector<storage::OrderRecord> open_tier_sell_orders(EngineContext& ctx, const storage::BotConfig& bot,
-                                                        std::int64_t tier_index);
+                                                        std::int64_t tier_index, bool include_unbooked = false);
 core::TierStatus idle_tier_status(EngineContext& ctx, const storage::BotConfig& bot,
                                   const storage::TakeProfitTierState& tier, const std::string& exclude_order_id = {});
 bool bot_exit_active(const storage::BotConfig& bot) noexcept;

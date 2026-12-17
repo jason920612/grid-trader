@@ -1,6 +1,7 @@
 // GridTrader route C - seqlock quote board (see quote_board.hpp).
 #include "market/quote_board.hpp"
 
+#include <algorithm>
 #include <thread>
 
 namespace gt::market {
@@ -211,7 +212,12 @@ bool QuoteBoard::apply_bidask(const core::Symbol& symbol, core::OrderLot lot, co
         rejected_simtrade_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if (max_ts_utc_ms > 0 && b.ts_utc_ms > max_ts_utc_ms) {
+    const auto valid = [](const BookLevel& level) {
+        return (level.price.is_zero() && level.volume == 0) || (level.price.is_positive() && level.volume > 0);
+    };
+    if (b.ts_utc_ms <= 0 || (max_ts_utc_ms > 0 && b.ts_utc_ms > max_ts_utc_ms) ||
+        (!b.bids.front().price.is_positive() && !b.asks.front().price.is_positive()) ||
+        !std::all_of(b.bids.begin(), b.bids.end(), valid) || !std::all_of(b.asks.begin(), b.asks.end(), valid)) {
         rejected_order_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,13 @@ def _make_rig(tmp_path: Path, account_id: str, cash: float):
 
     ccy = "TWD" if account_id.endswith("_tw_live") or account_id.endswith("_tw_sim") else "USD"
     st = _ScriptedBrokerState(account_id, ccy, cash)
+    synthetic = SimpleNamespace(account_type="S" if ccy == "TWD" else "H",
+                                broker_id="fixture", account_id="synthetic", signed=True)
+    setattr(eng.broker, "_tw_account" if ccy == "TWD" else "_us_account", synthetic)
+    eng.broker._api = SimpleNamespace()
+    eng.broker._connected = True
+    identity = eng.broker.order_account_identity()
+    assert identity
 
     eng.broker.is_healthy = lambda: True  # type: ignore[method-assign]
     eng.broker.supports_live_balance_check = lambda: True  # type: ignore[method-assign]
@@ -150,6 +158,8 @@ def _make_rig(tmp_path: Path, account_id: str, cash: float):
         st.sent_reqs.append(req)
         st.trade_statuses[bid] = BrokerOrderUpdate(
             broker_order_id=bid,
+            account_identity=identity,
+            trade_date_ymd=eng.get_market_session().et_date_str,
             symbol=req.symbol,
             action=req.action,
             status="submitted",
@@ -167,18 +177,21 @@ def _make_rig(tmp_path: Path, account_id: str, cash: float):
             message="ok",
         )
 
-    def _cancel(broker_order_id: str) -> tuple[bool, str]:
+    def _cancel(broker_order_id: str, *, verify=None) -> tuple[bool, str]:
         upd = st.trade_statuses.get(broker_order_id)
         if upd is not None:
+            if verify and not verify(upd):
+                return False, "unverified"
             if st.cancel_mode == "sync":
                 upd.status = "cancelled"
+                upd.cancel_quantity = upd.order_qty - upd.filled_qty
             elif st.cancel_mode == "filled_race":
                 upd.status = "filled"
                 upd.filled_qty = upd.order_qty
                 upd.avg_fill_price = 100.0
         return True, "cancel requested"
 
-    def _sync(broker_order_ids: list[str], *, force_refresh: bool = False):
+    def _sync(broker_order_ids: list[str], *, force_refresh: bool = False, force: bool = False):
         return {bid: st.trade_statuses[bid] for bid in broker_order_ids if bid in st.trade_statuses}
 
     eng.broker.get_account_balance = _get_balance  # type: ignore[method-assign]
@@ -270,7 +283,8 @@ def test_us_shioaji_offhours_buy_mkt_allowed_and_executes_as_marketable_lmt(tmp_
 # ------------------------------------------------------------------ 3. TW Pre-Open Wait, L1 Pricing & Cash Trim
 
 
-def test_tw_preopen_mkt_queues_uses_l1_book_and_trims_qty_on_gap_up(tmp_path: Path):
+@pytest.mark.parametrize("tif", ["ROD", "IOC"])
+def test_tw_preopen_mkt_queues_uses_l1_book_and_trims_qty_on_gap_up(tmp_path: Path, tif):
     ctx, eng, st = _make_rig(tmp_path, "shioaji_tw_live", cash=105_000.0)
     st.limits = (90.0, 110.0)
     tw_preopen = _session(
@@ -283,7 +297,7 @@ def test_tw_preopen_mkt_queues_uses_l1_book_and_trims_qty_on_gap_up(tmp_path: Pa
     eng.get_market_session = lambda *_a, **_k: s_box["s"]  # type: ignore[method-assign]
 
     res = eng.place_spot_order(
-        SpotOrderRequest(symbol="2317", action="BUY", quantity=1000, order_type="MKT", tif="IOC"),
+        SpotOrderRequest(symbol="2317", action="BUY", quantity=1000, order_type="MKT", tif=tif),
         idempotency_key="tw-preopen-mkt-1",
     )
     assert res["queued"] is True
@@ -297,6 +311,11 @@ def test_tw_preopen_mkt_queues_uses_l1_book_and_trims_qty_on_gap_up(tmp_path: Pa
     q_box["q"] = _live_quote("2317", 107.0, market="TW", prev_close=100.0, is_stale=False)
     st.best_ba["2317"] = (106.5, 108.0, 2.0)
     eng.process_compensation_queue()
+    if tif == "IOC":
+        # A protected IOC still requires a whole lot. Cash only covers odd lots.
+        assert not st.sent_reqs
+        assert ctx.db.get_compensation_order(res["compensation"]["id"]).tif == "IOC"
+        return
     assert len(st.sent_reqs) == 1
     sent = st.sent_reqs[0]
     assert sent.order_type == "LMT"
@@ -377,6 +396,7 @@ def test_best_open_reprice_sync_and_async_cancel_and_partial_fill(tmp_path: Path
     upd = st.trade_statuses[ord0.broker_order_id]
     upd.status = "cancelled"
     upd.filled_qty = 4
+    upd.cancel_quantity = upd.order_qty - upd.filled_qty
     upd.avg_fill_price = 100.20
     eng.sync_broker_orders(periodic=True)
     evs2 = eng._drive_open_mkt_reprices()

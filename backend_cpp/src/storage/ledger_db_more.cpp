@@ -1,5 +1,6 @@
 // GridTrader route C - account ledger, part 2: cashflow ledger, manual positions / realized PnL, compensation
 // queue, custom ETFs and the single-transaction portfolio snapshot (see ledger_db.hpp).
+#include "storage/owner_ledger.hpp"
 #include "storage/ledger_db.hpp"
 
 #include "core/text.hpp"
@@ -22,6 +23,21 @@ std::vector<CashflowEntry> LedgerDb::list_ledger(std::int64_t limit) {
     return query_models<CashflowEntry>(
         "SELECT data FROM cashflow_ledger ORDER BY created_at DESC LIMIT " + std::to_string(limit), {},
         codec::decode_cashflow);
+}
+
+std::int64_t LedgerDb::max_ledger_rowid() {
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    auto s = db_->prepare("SELECT COALESCE(MAX(rowid), 0) FROM cashflow_ledger");
+    return s.step() ? s.col_int(0) : 0;
+}
+
+std::vector<CashflowEntry> LedgerDb::list_ledger_after_rowid(std::int64_t after_rowid) {
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    auto s = db_->prepare("SELECT data FROM cashflow_ledger WHERE rowid > ? ORDER BY rowid ASC");
+    s.bind(1, after_rowid);
+    std::vector<CashflowEntry> out;
+    while (s.step()) out.push_back(codec::decode_cashflow(codec::parse_json(s.col_text(0))));
+    return out;
 }
 
 CashflowEntry LedgerDb::save_ledger_entry(const CashflowEntry& e) {
@@ -75,7 +91,7 @@ ManualPosition LedgerDb::save_manual_position(ManualPosition p, const std::strin
     db_->prepare("INSERT INTO manual_positions(symbol, data, updated_at) VALUES (?, ?, ?) "
                  "ON CONFLICT(symbol) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at")
         .bind_text(1, p.symbol)
-        .bind_text(2, codec::dump_json(codec::encode_manual_position(p)))
+        .bind_text(2, codec::dump_json(codec::owner_ledger_json(p)))
         .bind_text(3, p.updated_at)
         .run();
     tx.commit();
@@ -103,6 +119,44 @@ ManualRealizedPnl LedgerDb::save_manual_realized_pnl(const ManualRealizedPnl& e)
     return e;
 }
 
+// Pre-upgrade sale IDs were random. Preserve those rows, including their original timestamps.
+void LedgerDb::restate_manual_sales(const std::vector<ManualRealizedPnl>& sales) {
+    require_writable("restate_manual_sales");
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    SqliteTx tx(db());
+    std::map<std::string, std::vector<ManualRealizedPnl>> prior;
+    for (auto row : sales) {
+        if (!prior.contains(row.order_id)) {
+            auto& group = prior[row.order_id];
+            auto st = db_->prepare("SELECT data FROM manual_realized_pnl WHERE order_id=? ORDER BY rowid");
+            st.bind_text(1, row.order_id);
+            while (st.step()) {
+                auto old = codec::decode_manual_pnl(codec::parse_json(st.col_text(0)));
+                if (old.shares_sold.is_positive()) group.push_back(std::move(old));
+                else if (old.shares_sold.count() < 0 && !group.empty()) group.pop_back();
+            }
+        }
+        auto& group = prior.at(row.order_id);
+        auto it = std::find_if(group.begin(), group.end(), [&](const auto& old) { return old.id == row.id; });
+        if (it == group.end()) it = group.begin();
+        if (it == group.end()) {
+            save_manual_realized_pnl(row);
+            continue;
+        }
+        row.id = it->id;
+        row.created_at = it->created_at;
+        const auto updated = codec::encode_manual_pnl(row);
+        const bool changed = updated != codec::encode_manual_pnl(*it);
+        group.erase(it);
+        if (!changed) continue;
+        auto st = db_->prepare("UPDATE manual_realized_pnl SET realized_pnl_usd=?,data=? WHERE id=? AND order_id=?");
+        codec::bind_real(st, 1, row.realized_pnl_usd.raw(), Money::kDecimals);
+        st.bind_text(2, codec::dump_json(updated)).bind_text(3, row.id).bind_text(4, row.order_id).run();
+        if (db_->changes() != 1) throw codec::CodecError("Missing manual sale");
+    }
+    tx.commit();
+}
+
 Money LedgerDb::total_manual_realized_pnl() {
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     Money total;
@@ -122,6 +176,15 @@ Money LedgerDb::archived_custom_etf_realized_pnl() {
 }
 
 // ---------------------------------------------------------------------------------------- compensation queue
+std::vector<QueuedCompensationOrder> LedgerDb::list_compensation_orders_by_basket(const std::string& basket_id) {
+    if (basket_id.empty()) return {};
+    // Include finished siblings at any age. A malformed row must not silently free basket budget.
+    return query_models<QueuedCompensationOrder>(
+        "SELECT data FROM compensation_queue WHERE CASE WHEN json_valid(data) THEN "
+        "json_extract(data, '$.etf_basket_id') = ? ELSE 1 END ORDER BY created_at, id",
+        {basket_id}, codec::decode_comp);
+}
+
 std::vector<QueuedCompensationOrder> LedgerDb::list_compensation_orders(const std::optional<std::string>& status,
                                                                         std::int64_t limit) {
     // V-15: enforce Fail-Closed contract matching all other non-_safe LedgerDb APIs (throw CodecError on corrupt rows!)
@@ -323,6 +386,41 @@ bool LedgerDb::delete_custom_etf(const std::string& id) {
     const bool removed = db_->changes() > 0;
     tx.commit();
     return removed;
+}
+
+LedgerStamp LedgerDb::mutation_stamp() {
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!db_) return LedgerStamp{0, 0, true};
+    return db_->mutation_stamp();
+}
+
+PortfolioSnapshot LedgerDb::portfolio_snapshot_readonly(const std::string& now_iso) {
+    (void)now_iso;
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    PortfolioSnapshot s;
+    if (!db_) {
+        s.pools = codec::default_pools_for_account(mode_);
+        return s;
+    }
+    SqliteTx tx(*db_, TxMode::Deferred, RetryPolicy{1, {0, 0, 0}, 0});
+    if (const auto raw = get_kv("pools")) {
+        s.pools = codec::pools_from_text(*raw);
+        if (is_unfunded_blank_shioaji_sim(s.pools)) {
+            const AccountPools seed = codec::default_pools_for_account(mode_);
+            s.pools.version = std::max<std::int64_t>(s.pools.version, 1) + 1;
+            s.pools.total_capital_usd = seed.total_capital_usd;
+            s.pools.emergency_cash_usd = seed.emergency_cash_usd;
+            s.pools.broker_cash_usd = seed.broker_cash_usd;
+            s.pools.balance_confirmed = true;
+        }
+    } else {
+        s.pools = codec::default_pools_for_account(mode_);
+    }
+    s.bots = list_bots_safe();
+    s.manual_positions = list_manual_positions_safe();
+    s.custom_etfs = list_custom_etfs_safe();
+    tx.commit();
+    return s;
 }
 
 PortfolioSnapshot LedgerDb::portfolio_snapshot(const std::string& now_iso) {

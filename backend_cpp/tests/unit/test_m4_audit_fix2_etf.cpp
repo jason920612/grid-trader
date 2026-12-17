@@ -56,10 +56,16 @@ void report(Env& e, const storage::OrderRecord& o, broker::TradeStatus st, std::
     u.broker_order_id = o.broker_order_id;
     u.symbol = o.symbol;
     u.action = o.action;
+    u.has_action = true;
+    u.order_datetime_ms = e.clock.now_utc_ms();
     u.status = st;
     u.order_qty = o.quantity;
     u.filled_qty = Shares::of(filled);
-    if (filled > 0) u.avg_fill_price = o.limit_price;
+    if (filled > 0) {
+        u.avg_fill_price = o.limit_price;
+        u.deals_qty = Shares::of(filled);
+        u.exact_cum_gross = core::notional(o.limit_price, Shares::of(filled));
+    }
     e.mock->set_status(o.broker_order_id, st, o.quantity.count(), filled, u.avg_fill_price, o.symbol, o.action);
     (void)engine::process_single_order_update(*e.ctx, u);
 }
@@ -309,18 +315,29 @@ TEST_SUITE("m4.fix2.etf") {
             CHECK(e.saw("bot_deleted"));
         }
         SUBCASE("a failure on the second constituent rolls the whole delete back") {
-            auto broken = *e.ledger->get_bot(bot.id);
-            for (auto& c : broken.etf_constituents) {
-                if (c.symbol == "AVGO") c.avg_cost = Px::from_raw(std::numeric_limits<std::int64_t>::max() / 4);  // notional overflows
-            }
+            auto broken = bot;
+            REQUIRE(broken.etf_constituents.size() == 2);
             REQUIRE(broken.etf_constituents.front().symbol == "NVDA");
+            auto& c = broken.etf_constituents.back();
+            REQUIRE(c.symbol == "AVGO");
+            REQUIRE(c.shares.count() > 4);
+            // Force the legacy average-times-shares path after the first transfer.
+            c.pure_cost.reset();
+            c.total_cost_basis = Money{};
+            c.avg_cost = Px::from_raw(std::numeric_limits<std::int64_t>::max() / 4);
             e.ledger->save_bot(broken, e.ctx->now_iso());
             // the transfer itself refuses to run outside a transaction
             CHECK_THROWS_AS(etf::transfer_etf_bot_shares_to_manual(*e.ctx, broken), std::logic_error);
             // inside delete_bot: NVDA is written first, then AVGO's cost overflows (the transfer's own notional)
             CHECK(has(what_of([&] { (void)engine::delete_bot(*e.ctx, bot.id, true); }), "fixed-point mul"));
             CHECK(e.ledger->get_bot(bot.id).has_value());  // not deleted
-            CHECK(e.ledger->get_manual_position("NVDA")->shares == Shares::of(10));  // NVDA's move rolled back too
+            const auto restored = e.ledger->get_manual_position("NVDA");
+            REQUIRE(restored.has_value());
+            CHECK(restored->shares == mp.shares);
+            CHECK(restored->total_cost_basis == mp.total_cost_basis);
+            CHECK(restored->pure_cost == mp.pure_cost);
+            CHECK(restored->realized_pnl_usd == mp.realized_pnl_usd);
+            CHECK_FALSE(e.ledger->get_kv("manual_transfer_ckpt:NVDA").has_value());
             CHECK_FALSE(e.ledger->get_manual_position("AVGO").has_value());
         }
     }

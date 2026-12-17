@@ -215,6 +215,7 @@ export interface SpotPreviewResult {
   effective_free_cash_usd?: number
   broker_available_cash_usd?: number | null
   effective_required_usd?: number
+  buy_cash_reserve_usd?: number
   active_bots_reserve_usd?: number
   protect_active_bot_reserve?: boolean
   anti_default_block_code?: string
@@ -226,15 +227,80 @@ export interface SpotPreviewResult {
   sufficient_shares: boolean
   /** Sellable right now (excludes today's T+0 shares) */
   sufficient_shares_now?: boolean
+  insufficient_shares_reason?: string | null
   t0_locked_shares?: number
-  /** Red-team P1-16: TW shares bought today that will be queued for the next trading day's 08:30 exit */
+  immediate_quantity?: number
   t1_deferred_quantity?: number
+  target_et_date?: string
+  scheduled_open_tw?: string
   estimated_realized_pnl_usd: number | null
   max_buyable_shares: number
 }
 
+export interface SpotSplitExpectation {
+  expected_immediate_shares: number
+  expected_deferred_shares: number
+  expected_deferred_trade_date?: string
+}
+
+export interface SpotExecutionSummary {
+  executed_quantity: number
+  booked_notional_usd: number
+  booked_fee_usd: number
+  remaining_quantity: number
+  estimated_remaining_settlement_usd: number
+  estimate_unavailable?: boolean
+  unknown_shares?: number
+  canceled_shares?: number
+  rejected_shares?: number
+  blocked_shares?: number
+  unsent_shares?: number
+}
+
+export interface SpotOrderResult {
+  definitely_unsent?: boolean
+  detail?: string
+  order?: OrderRecord | null
+  split_orders?: OrderRecord[]
+  split_legs_count?: number
+  execution_summary?: SpotExecutionSummary
+  requested_quantity?: number
+  sent_quantity?: number
+  filled_quantity?: number
+  failed_quantity?: number
+  partial_failure?: boolean
+  partially_sent?: boolean
+  blocked?: { quantity?: number; block_code?: string; reason?: string }[]
+  submitted?: boolean
+  filled?: boolean
+  cancelled?: boolean
+  unknown?: boolean
+  message?: string
+  queued?: boolean
+  compensation?: Partial<QueuedCompensationOrder>
+  wait_code?: string
+  immediate_quantity?: number
+  t1_deferred_quantity?: number
+}
+
+// The server compares the complete revision, including the unformatted ledger amounts.
+export interface ReviewRevision {
+  order_id: string
+  updated_at: string
+  status: string
+  filled_qty: number
+  gross: number
+  fee: number
+  cumulative: number
+  fee_verified: boolean
+  tentative: boolean
+  reversed: boolean
+  snapshot?: string
+}
+
 export interface OrderRecord {
   id: string
+  intent_id?: string | null
   broker_order_id: string
   broker_type: BrokerType
   bot_id: string | null
@@ -253,10 +319,19 @@ export interface OrderRecord {
   filled_quantity?: number
   limit_price: number
   fill_price: number | null
+  tentative_fill_price?: boolean
+  review_kind?: 'cancel_unverified' | 'price_conflict' | 'deal_anomaly' | 'tentative_price' | string
+  pricing_requires_deals?: boolean
+  reject_category?: string
+  fee_manually_verified?: boolean
+  next_cancel_retry_at?: string | null
+  last_fractional_qty?: number | null
   manually_filled?: boolean
   manual_fill_reversed?: boolean
+  review_revision?: ReviewRevision
   notional_usd: number
   fee_usd: number
+  booked_fee_usd: number
   status:
     | 'pending_submit'
     | 'submitted'
@@ -435,6 +510,7 @@ export interface MarketSessionInfo {
 
 export interface QueuedCompensationOrder {
   id: string
+  idempotency_key?: string | null
   source: 'bot' | 'spot' | 'custom_etf'
   bot_id: string | null
   bot_name: string | null
@@ -450,7 +526,9 @@ export interface QueuedCompensationOrder {
   retry_count?: number
   next_retry_at?: string | null
   quantity: number
+  planned_exec_qty?: number | null
   budget_cap_usd: number
+  basket_budget_usd?: number
   original_trigger_price: number
   max_chase_pct: number
   max_drop_pct?: number
@@ -482,6 +560,8 @@ export interface QueuedCompensationOrder {
     | 'cancelled_gap_drop' // legacy rows only
     | 'expired_unfilled'
     | 'cancelled_user'
+    | 'cancelled'
+    | 'expired'
     | 'failed'
   resolution_note: string
   created_at: string
@@ -552,8 +632,9 @@ export interface CashReconciliationReport {
   message: string
 }
 
-export interface ReconciliationReport {
-  status: 'matched' | 'mismatch' | 'paper_simulated' | 'unavailable'
+export interface AccountReconciliation {
+  status: 'matched' | 'mismatch' | 'paper_simulated' | 'unavailable' | 'unverified'
+  positions_verified?: boolean
   last_sync_at: string | null
   open_orders_count: number
   needs_review_count?: number
@@ -567,6 +648,8 @@ export interface ReconciliationReport {
   paper_demo_warning?: string
   message: string
 }
+
+export type ReconciliationReport = AccountReconciliation
 
 export interface AccountInfo {
   account_id: BrokerType
@@ -820,19 +903,55 @@ export interface ETFBudgetShortfall {
   one_share_cost_usd: number
 }
 
-export interface BotManualOrderResult {
+export interface ManualOrderLeg {
   event?: string
-  order?: OrderRecord
-  message?: string
+  status?: string
+  comp_id?: string | null
+  idempotency_key?: string | null
   unknown?: boolean
+  symbol?: string
+  quantity?: number
+  filled_quantity?: number
+  filled_shares?: number
+  retry_queued?: boolean
+  message?: string
+  order?: OrderRecord | null
+  orders?: OrderRecord[]
+}
+
+export type ManualCompensation = Partial<QueuedCompensationOrder> & { limit_price?: number | null }
+
+export interface BotManualOrderResult extends ManualOrderLeg {
+  split_results?: ManualOrderLeg[]
   partial_failure?: boolean
   requested_quantity?: number
   sent_quantity?: number
   failed_quantity?: number
+  split_orders?: OrderRecord[]
+  split_legs_count?: number
+  t1_queued_quantity?: number
+  t1_compensation?: ManualCompensation | null
+  today_compensation?: ManualCompensation | null
+  compensation?: ManualCompensation | null
+  idempotent_replay?: boolean
+  queued?: boolean
   // Custom ETF bots only
   etf_basket?: boolean
+  etf_basket_id?: string | null
+  basket_id?: string | null
+  has_pending_gap_intent?: boolean
+  idempotency_key?: string
+  planned_count?: number
+  unknown_count?: number
+  queued_count?: number
+  queued_comp_ids?: string[]
+  queued_shares?: number
+  queued_compensations?: ManualCompensation[]
+  skipped_count?: number
+  skipped_halted_symbols?: string[]
+  skipped_symbols?: string[]
   ticker?: string
-  legs?: Omit<CustomETFTradeLegResult, 'order' | 'message'>[]
+  legs?: (Omit<CustomETFTradeLegResult, 'order' | 'message'> & ManualOrderLeg)[]
 }
 
 export interface BipartisanThemeConstituent {
@@ -914,6 +1033,9 @@ export interface CustomETFItem {
   open_orders_count: number
   needs_review_count: number
   queued_comps_count?: number
+  has_cancellable_remainder?: boolean
+  has_pending_resume?: boolean
+  has_unclear_orders?: boolean
 }
 
 export interface CustomETFPlannedLeg {
@@ -927,6 +1049,7 @@ export interface CustomETFPlannedLeg {
   limit_price: number
   tradable: boolean
   held_shares: number
+  current_shares?: number
   free_sell_shares: number
   planned_shares: number
   estimated_notional_usd: number
@@ -963,9 +1086,13 @@ export interface CustomETFTradePreview {
   anti_default_block_code?: string
   anti_default_block_reason?: string
   sufficient_funds: boolean
+  has_untradable?: boolean
   has_untradable_quotes?: boolean
   open_orders_count: number
   queued_comps_count?: number
+  has_cancellable_remainder?: boolean
+  has_pending_resume?: boolean
+  has_unclear_orders?: boolean
   will_queue_for_open?: boolean
   scheduled_open_tw?: string
   warnings: string[]
@@ -973,19 +1100,30 @@ export interface CustomETFTradePreview {
 
 export interface CustomETFTradeLegResult {
   symbol: string
+  idempotency_key?: string | null
   action: 'BUY' | 'SELL'
   quantity: number
+  filled_shares?: number
+  working_shares?: number
   limit_price: number
   fill_price: number | null
   status: string
   order: OrderRecord | null
   compensation_id?: string | null
+  compensation_idempotency_key?: string | null
   compensation_status?: string | null
   message: string
 }
 
 export interface CustomETFTradeResult {
   event?: string
+  idempotency_key?: string
+  intent_id?: string | null
+  cancelled?: boolean
+  resumable?: boolean
+  has_pending_resume?: boolean
+  has_cancellable_remainder?: boolean
+  has_unclear_orders?: boolean
   etf_id: string
   ticker: string
   action: 'BUY' | 'SELL' | 'REBALANCE'
@@ -993,11 +1131,15 @@ export interface CustomETFTradeResult {
   queued_count?: number
   etf_basket_id?: string | null
   scheduled_open_tw?: string | null
-  compensations?: QueuedCompensationOrder[]
+  compensations?: (Omit<QueuedCompensationOrder, 'status'> & { status: string; order?: OrderRecord | null })[]
   legs: CustomETFTradeLegResult[]
   planned_count: number
   filled_count: number
   submitted_count: number
+  partially_filled_count?: number
+  working_count?: number
+  filled_shares?: number
+  working_shares?: number
   unknown_count: number
   rejected_count: number
   cancelled_count: number
@@ -1280,7 +1422,7 @@ export interface AcknowledgeCashDeficitResult {
   shortfall_for_open_orders_usd: number
   ledger_entry_id: string
   message: string
-  reconciliation?: Record<string, unknown>
+  reconciliation?: AccountReconciliation
 }
 
 // Stage 2: Pionex-Style Classic Spot Grid Bot + Profit Extraction

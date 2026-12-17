@@ -84,6 +84,20 @@ export function isEtfBotOrder(
   )
 }
 
+export function trancheStatusLabel(
+  tr: Pick<TrancheState, 'status' | 'etf_basket_id' | 'filled_shares'>, isPaper: boolean
+) {
+  switch (tr.status) {
+    case 'filled': return '已成交'
+    case 'staged': return '逼近預掛中'
+    case 'submitted': return isPaper ? '模擬委託中' : '券商委託中'
+    case 'cancel_pending': return '撤單確認中'
+    case 'unknown': return '狀態不明（待查）'
+    case 'skipped':
+      return tr.etf_basket_id && (tr.filled_shares ?? 0) === 0 ? '已取消（不自動補買）' : '已略過'
+  }
+}
+
 /** Money still needed for a batch. ETF batches are priced per constituent, never total shares x NAV. */
 export function estimateTrancheRemainingCost(
   tranche: Pick<TrancheState, 'allocated_usd' | 'planned_shares' | 'filled_shares' | 'etf_legs'>,

@@ -246,6 +246,8 @@ TEST_SUITE("wave0.p7.fixes") {
             tr.broker_order_id = o.broker_order_id;
             tr.symbol = "NVDA";
             tr.action = Action::Buy;
+            tr.has_action = true;
+            tr.order_datetime_ms = ny("2026-12-08", 11, 0);
             tr.status = broker::TradeStatus::Unknown;
             tr.status_detail = broker::kInactivePending;
             tr.order_qty = sh(5);
@@ -324,6 +326,8 @@ TEST_SUITE("wave0.p7.fixes") {
             upd.broker_order_id = o.broker_order_id;
             upd.symbol = "NVDA";
             upd.action = Action::Sell;
+            upd.has_action = true;
+            upd.order_datetime_ms = e.clock.now_utc_ms();
             upd.status = broker::TradeStatus::Filled;
             upd.order_qty = sh(10);
             upd.filled_qty = sh(10);
@@ -366,6 +370,7 @@ TEST_SUITE("wave0.p7.fixes") {
             t_stale.broker_order_id = "BRK-STALE";
             t_stale.symbol = "NVDA";
             t_stale.action = Action::Buy;
+            t_stale.has_action = true;
             t_stale.order_qty = sh(10);
             t_stale.limit_price = px("100");
             t_stale.order_datetime_ms = e.ctx->now_ms();
@@ -375,6 +380,7 @@ TEST_SUITE("wave0.p7.fixes") {
             t_nots.broker_order_id = "BRK-NOTS";
             t_nots.symbol = "AAPL";
             t_nots.action = Action::Buy;
+            t_nots.has_action = true;
             t_nots.order_qty = sh(5);
             t_nots.limit_price = px("200");
             t_nots.status = broker::TradeStatus::Submitted;  // missing order_datetime_ms!
@@ -388,6 +394,7 @@ TEST_SUITE("wave0.p7.fixes") {
             t_mkt_missing_kind.broker_order_id = "BRK-MKT-NO-TYPE";
             t_mkt_missing_kind.symbol = "MSFT";
             t_mkt_missing_kind.action = Action::Sell;
+            t_mkt_missing_kind.has_action = true;
             t_mkt_missing_kind.order_qty = sh(5);
             t_mkt_missing_kind.order_datetime_ms = e.ctx->now_ms();
             t_mkt_missing_kind.status = broker::TradeStatus::Submitted;  // missing order_type!
@@ -408,6 +415,7 @@ TEST_SUITE("wave0.p7.fixes") {
             manual_app.broker_order_id = "BRK-APP-1";
             manual_app.symbol = "2330";
             manual_app.action = Action::Buy;
+            manual_app.has_action = true;
             manual_app.order_qty = sh(100);
             manual_app.limit_price = px("1000");
             manual_app.order_datetime_ms = e.ctx->now_ms();
@@ -502,6 +510,9 @@ TEST_SUITE("wave0.p7.fixes") {
 
             feeds::Quote locked_dn = mid;
             locked_dn.price = px("900");  // locked at limit-down!
+            locked_dn.tw_limit_down_locked = true;
+            CHECK_FALSE(engine::quote_exit_tradable(*e.ctx, locked_dn, sess));  // H10: ts_utc_ms == 0 rejected!
+            locked_dn.ts_utc_ms = e.ctx->now_ms();
             CHECK(engine::quote_exit_tradable(*e.ctx, locked_dn, sess));
         }
 
@@ -627,6 +638,8 @@ TEST_SUITE("wave0.p7.fixes") {
             cxl.broker_order_id = ord.broker_order_id;
             cxl.symbol = "NVDA";
             cxl.action = Action::Sell;
+            cxl.has_action = true;
+            cxl.order_datetime_ms = e.clock.now_utc_ms();
             cxl.status = broker::TradeStatus::Cancelled;
             cxl.order_qty = sh(10);
             (void)engine::process_single_order_update(*e.ctx, cxl);

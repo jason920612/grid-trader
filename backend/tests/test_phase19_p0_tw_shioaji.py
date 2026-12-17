@@ -58,6 +58,7 @@ SIM_TW = AppSettings(broker_type="shioaji_tw_sim", shioaji_simulation=True, shio
 def _tw_broker(monkeypatch, settings=SIM_TW, api=None, sj=None):
     sj = sj or _build_fake_shioaji_sdk()
     api = api or _FakeShioajiAPI(signed=True)
+    api.stock_account.broker_id = "test-branch"
     api.ensure_tw_contract("2330", ref=1000.0, limit_up=1100.0, limit_down=900.0)
     api.ensure_tw_contract("00878", ref=22.8, limit_up=25.05, limit_down=20.55)
     sj.Shioaji = lambda simulation=True: api
@@ -97,7 +98,8 @@ def test_p0_1_inactive_maps_to_unknown_never_cancelled(monkeypatch, tmp_path: Pa
         assert ShioajiTWBroker._map_status(raw, 0, 1) == "unknown"
         assert ShioajiUSBroker._map_status(raw, 0, 1) == "unknown"
     assert map_shioaji_status("Cancelled", 0, 1) == "cancelled"
-    assert map_shioaji_status("PendingSubmit", 0, 1) == "submitted"
+    assert map_shioaji_status("PendingSubmit", 0, 1) == "unknown"
+    assert map_shioaji_status("PreSubmitted", 0, 1) == "submitted"
 
     b, api, _ = _tw_broker(monkeypatch)
     upd = b._parse_trade_to_update(_trade("TW-9", "Inactive", lot="Common", qty=1))
@@ -125,7 +127,8 @@ def test_p0_2_unfetched_balance_never_treated_as_zero(monkeypatch):
     assert balance_fetch_ok(types.SimpleNamespace(acc_balance=1))[0] is True  # legacy object w/o status
 
     b = ShioajiTWBroker(LIVE_TW, MarketDataProvider(enable_live_yahoo=False))
-    b._connected, b._tw_account = True, types.SimpleNamespace(account_id="S1")
+    b._connected = True
+    b._tw_account = types.SimpleNamespace(account_type="S", broker_id="test", account_id="mock", signed=True)
     settle = lambda acct: []  # noqa: E731
     b._api = types.SimpleNamespace(account_balance=lambda a: types.SimpleNamespace(acc_balance=0, status="Unfetch", errmsg=""), settlements=settle)
     assert b.get_account_balance() is None
@@ -136,7 +139,8 @@ def test_p0_2_unfetched_balance_never_treated_as_zero(monkeypatch):
     assert bal is not None and bal.available_cash_usd == 500000.0
 
     us = ShioajiUSBroker(AppSettings(broker_type="shioaji_live", shioaji_simulation=False), MarketDataProvider(enable_live_yahoo=False))
-    us._connected, us._us_account = True, types.SimpleNamespace(account_id="H1")
+    us._connected = True
+    us._us_account = types.SimpleNamespace(account_type="H", broker_id="test", account_id="mock", signed=True)
     us._api = types.SimpleNamespace(
         account_balance=lambda a, currency=None: types.SimpleNamespace(currency="USD", balance=Decimal("0"), buying_power=Decimal("0"), status="Unfetch"),
         settlements=settle,
@@ -224,6 +228,8 @@ def test_p0_5_us_list_trades_account_filter_and_cancel_failure():
     us = ShioajiUSBroker(AppSettings(broker_type="shioaji_live", shioaji_simulation=False), MarketDataProvider(enable_live_yahoo=False))
     mine, other = _trade("A", "Submitted", acct="H1", code="SMH"), _trade("B", "Submitted", acct="H2", code="SMH")
     us._connected, us._us_account = True, types.SimpleNamespace(account_id="H1")
+    for account in (us._us_account, mine.order.account, other.order.account):
+        account.account_type, account.broker_id, account.signed = "H", "test-branch", True
     us._api = types.SimpleNamespace(update_status=lambda acct=None: None, list_trades=lambda: [mine, other],
                                     cancel_order=lambda tr: types.SimpleNamespace(status=types.SimpleNamespace(status="Failed", msg="刪單失敗")))
     ok, trades = us._refresh_broker_trades()

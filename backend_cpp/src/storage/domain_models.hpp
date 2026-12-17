@@ -169,6 +169,7 @@ struct EtfConstituent {
     Money total_cost_basis;
     Money realized_pnl_usd;
     Money fees_paid_usd;
+    std::optional<Money> pure_cost{};  // Remaining gross principal, before fees. Absent on legacy rows.
 };
 
 struct ClassicGridLevel {
@@ -259,6 +260,7 @@ struct BotConfig {
     std::optional<ClassicGridConfig> classic_grid;
     std::string created_at;
     std::string updated_at;
+    std::optional<Money> pure_cost{};  // Remaining gross principal, before fees. Absent on legacy rows.
 };
 
 // --------------------------------------------------------------------------------------------- order models
@@ -288,6 +290,11 @@ struct OrderRecord {
     Px limit_price;
     std::optional<Px> fill_price;
     bool tentative_fill_price{false};
+    bool pricing_requires_deals{false};
+    std::string review_kind;
+    std::optional<core::RejectCategory> reject_category{};
+    bool fee_manually_verified{false};
+    bool legacy_without_fills{false};  // Set only for imported orders predating the execution ledger.
     bool manually_filled{false};
     bool manual_fill_reversed{false};
     std::optional<std::string> manual_fill_snapshot_json;
@@ -328,6 +335,11 @@ struct OrderFill {
     Money notional_usd;
     Money fee_usd;
     std::string created_at;
+    // Legacy rows have no attribution. New sell executions retain the actual allocation at booking.
+    std::optional<Shares> owned_qty{};
+    Shares excess_qty{};
+    Money excess_cash_delta{};
+    std::optional<std::string> deal_seq{};
 };
 
 struct CashflowEntry {
@@ -356,6 +368,7 @@ struct ManualPosition {
     Money total_cost_basis;
     Money realized_pnl_usd;
     std::string updated_at;
+    std::optional<Money> pure_cost{};  // Remaining gross principal, before fees. Absent on legacy rows.
 };
 
 struct ManualRealizedPnl {
@@ -428,6 +441,7 @@ struct QueuedCompensationOrder {
     Shares quantity;
     std::optional<Shares> planned_exec_qty;
     Money budget_cap_usd;
+    std::optional<Money> basket_budget_usd{};
     Px original_trigger_price;
     Ratio max_chase_pct = Ratio::from_units(2);
     Ratio max_drop_pct = Ratio::from_units(2);

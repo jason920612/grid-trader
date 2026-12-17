@@ -1,5 +1,21 @@
 import type { BotItem, CurrencyType } from '../types'
-import { fmtBotPrice, fmtPrice } from '../utils/format'
+import { fmtBotPrice, fmtPrice } from '../utils/format.ts'
+
+const trancheStatusLabels = new Map([
+  ['pending', '等待觸價'],
+  ['waiting', '等待觸價'],
+  ['staged', '預約準備中'],
+  ['submitted', '掛單中'],
+  ['filled', '已成交'],
+  ['cancel_pending', '撤單確認中，系統將自動更新'],
+  ['cancelled', '已撤銷'],
+  ['needs_review', '待核對，請至委託紀錄確認'],
+  ['unknown', '委託確認中，系統將自動對帳'],
+])
+
+function trancheStatusLabel(status: string) {
+  return trancheStatusLabels.get(status) ?? '狀態更新中'
+}
 
 interface PriceLadderProps {
   bot: BotItem
@@ -67,7 +83,7 @@ export function PriceLadder({ bot, currency = 'USD' }: PriceLadderProps) {
           return (
             <div
               key={`b-${tr.index}`}
-              title={`買進第 ${tr.index} 批 (${tr.weight_pct}%): ${fmtBotPrice(bot, p, currency)} (${tr.status})`}
+              title={`買進第 ${tr.index} 批 (${tr.weight_pct}%): ${fmtBotPrice(bot, p, currency)} (${trancheStatusLabel(tr.status)})`}
               className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2"
               style={{ left: `${left}%` }}
             >

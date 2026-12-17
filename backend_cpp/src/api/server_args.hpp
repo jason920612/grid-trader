@@ -13,6 +13,7 @@
 // larger value is a usage error (exit 2), whatever the order of the two flags.
 #pragma once
 
+#include "broker/shioaji_transport.hpp"
 #include "core/enums.hpp"
 #include "storage/secrets_store.hpp"
 
@@ -30,6 +31,8 @@ struct ServerArgs {
     std::optional<std::string> static_dir;
     std::string sidecar_dir = "broker_sidecar";
     std::string python_bin = "python";
+    broker::ShioajiTransportKind shioaji_transport{broker::ShioajiTransportKind::Python};
+    std::string shioaji_bin;
     core::EvalMode eval_mode{core::EvalMode::Poll10s};
     long long poll_ms = 10'000;
     bool monitor{true};

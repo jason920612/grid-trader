@@ -245,6 +245,18 @@ add_library(gt_broker STATIC
   src/broker/paper_broker.hpp src/broker/paper_broker.cpp
   src/broker/ibkr_stub.hpp src/broker/ibkr_stub.cpp
   src/broker/shioaji_quota.hpp src/broker/shioaji_quota.cpp
+  src/broker/shioaji_transport.hpp
+  src/broker/us_halt_book.hpp
+  src/broker/native/native_http_client.hpp src/broker/native/native_http_client.cpp
+  src/broker/native/native_report_identity.hpp src/broker/native/native_report_identity.cpp
+  src/broker/native/native_scheduler.hpp src/broker/native/native_scheduler.cpp
+  src/broker/native/native_process.hpp src/broker/native/native_process.cpp
+  src/broker/native/native_process_win.cpp src/broker/native/native_process_posix.cpp
+  src/broker/native/native_sse.hpp src/broker/native/native_sse.cpp
+  src/broker/native/native_protocol.hpp src/broker/native/native_protocol_data.cpp
+  src/broker/native/native_order_verify.cpp src/broker/native/native_protocol_orders.cpp
+  src/broker/native/native_transport.hpp src/broker/native/native_transport.cpp
+  src/broker/native/native_session.cpp src/broker/native/native_session_streams.cpp
   src/broker/sidecar_process.hpp src/broker/sidecar_process_internal.hpp src/broker/sidecar_process.cpp
   src/broker/sidecar_process_win.cpp src/broker/sidecar_process_posix.cpp
   src/broker/sidecar_rpc.hpp src/broker/sidecar_rpc.cpp
@@ -252,9 +264,11 @@ add_library(gt_broker STATIC
   src/broker/shioaji_common.hpp src/broker/shioaji_common.cpp src/broker/shioaji_wire.cpp
   src/broker/shioaji_tw.hpp src/broker/shioaji_tw.cpp src/broker/shioaji_tw_orders.cpp
   src/broker/shioaji_us.hpp src/broker/shioaji_us.cpp src/broker/shioaji_book.cpp
+  src/broker/shioaji_quote_guards.cpp src/broker/shioaji_deals.cpp
+  src/broker/shioaji_place.cpp src/broker/shioaji_cancel.cpp
   src/broker/broker_factory.hpp src/broker/broker_factory.cpp
   src/broker/unconfigured_broker.hpp src/broker/unconfigured_broker.cpp)
-target_link_libraries(gt_broker PUBLIC gt_feeds gt_storage gt_market gt_core gt_json PRIVATE gt_asio Threads::Threads)
+target_link_libraries(gt_broker PUBLIC gt_feeds gt_storage gt_market gt_core gt_json PRIVATE gt_asio gt_curl Threads::Threads)
 gt_strict_warnings(gt_broker)
 add_dependencies(gt_broker gt_policy_checks)
 
@@ -290,6 +304,10 @@ add_library(gt_engine STATIC
   src/engine/settlement_fallback.cpp
   src/engine/settlement_fallback.hpp
   src/engine/tw_settlement.cpp
+  src/engine/tw_fee_rebates.cpp
+  src/engine/tw_schedule.hpp
+  src/engine/comp_budget.cpp
+  src/engine/comp_budget.hpp
   src/engine/us_settlement.cpp
   src/engine/us_settlement.hpp
   src/engine/classic_grid.cpp
@@ -307,6 +325,8 @@ add_library(gt_engine STATIC
   src/engine/comp_exec.hpp
   src/engine/comp_finalize.cpp
   src/engine/comp_finalize.hpp
+  src/engine/comp_rejection.cpp
+  src/engine/comp_rejection.hpp
   src/engine/comp_queue.cpp
   src/engine/comp_queue.hpp
   src/engine/corp_action_check.cpp
@@ -336,6 +356,7 @@ add_library(gt_engine STATIC
   src/engine/monitor.cpp
   src/engine/monitor.hpp
   src/engine/order_cancel.cpp
+  src/engine/order_cancel_api.cpp
   src/engine/order_cancel.hpp
   src/engine/order_gateway_result.cpp
   src/engine/order_gateway.cpp
@@ -344,7 +365,12 @@ add_library(gt_engine STATIC
   src/engine/order_guards.hpp
   src/engine/order_sync.cpp
   src/engine/order_sync.hpp
+  src/engine/sync_slices.cpp
+  src/engine/sync_slices.hpp
   src/engine/order_updates.cpp
+  src/engine/working_evidence.hpp
+  src/engine/order_evidence.cpp
+  src/engine/rolled_comp_fills.cpp
   src/engine/order_updates.hpp
   src/engine/pools.cpp
   src/engine/pools.hpp
@@ -362,15 +388,23 @@ add_library(gt_engine STATIC
   src/engine/reservations.cpp
   src/engine/reservations.hpp
   src/engine/review_resolution.cpp
+  src/engine/review_verification.cpp
   src/engine/review_resolution.hpp
   src/engine/spot_orders.cpp
+  src/engine/spot_receipt.cpp
+  src/engine/spot_receipt.hpp
   src/engine/spot_orders.hpp
   src/engine/subscriptions.cpp
   src/engine/subscriptions.hpp
   src/engine/t1_lock.cpp
   src/engine/t1_lock.hpp
+  src/engine/buy_cost_replay.cpp
   src/engine/tentative_price.cpp
   src/engine/tentative_price.hpp
+  src/engine/us_fee_timeline.cpp
+  src/engine/downstream_snapshot.cpp
+  src/engine/owner_replay.cpp
+  src/engine/us_fee_timeline.hpp
   src/engine/trailing_exit.cpp
   src/engine/trailing_exit.hpp
   src/engine/tw_resting.cpp
@@ -429,7 +463,7 @@ target_sources(gt_engine PRIVATE src/engine/account_ops.hpp src/engine/account_o
 # >>> M4-C2 ops-orders sources (owned by the ops-orders agent: edit only between these two marker lines)
 # M4-C2 bot / spot previews and the manual-fill reversal: target_sources(gt_engine PRIVATE ...).
 target_sources(gt_engine PRIVATE src/engine/previews.cpp src/engine/previews.hpp src/engine/reverse_fill.cpp
-  src/engine/reverse_fill.hpp)
+  src/engine/reverse_fill.hpp src/engine/reverse_snapshot.cpp src/engine/reverse_snapshot.hpp)
 # <<< M4-C2 ops-orders sources
 
 # >>> M4-C2 synth (owned by the synth agent: edit only between these two marker lines)
@@ -731,7 +765,18 @@ if(GT_BUILD_TESTS)
   #   test_m5fix_orders  P1-C P2-11 (ETF queue guard)  broker-app cancel roll guard, kill-sweep isolation
   #   test_m5fix_broker  P1-E P2-7 P2-10 P2-12         US trigger grade source, adapter caches, UTF-8, subscriptions
   #   test_m5fix_ops     P1-F P2-3 P2-6 P2-9 P2-17     cross-engine lock, dispatcher, CLI, startup / shutdown order
-  foreach(_gt_fix test_m5_audit_fix test_m5fix_cash test_m5fix_exits test_m5fix_orders test_m5fix_broker test_m5fix_ops test_live_quote_push test_position_protections test_screener_watchlist test_wave0_p0_fixes test_wave0_p1_fixes test_wave0_p2_fixes test_wave0_p3_fixes test_wave0_p4_fixes test_wave0_p5_fixes test_wave0_p5_ops_api test_wave0_p6_fixes test_wave0_p7_fixes test_wave0_p8_fixes test_wave0_p9_fixes test_wave0_p10_fixes test_wave0_p11_fixes test_stage2_classic_grid test_classic_grid_ai test_orderbook_audit_fixes test_self_healing_reconcile test_settlement_recovery test_settlement_fallback test_settlement_p1_fixes test_bot_reserve_guard test_d12_audit_fixes test_audit_20261215_fixes test_audit_20261215_p1_fixes)
+  foreach(_gt_fix test_m5_audit_fix test_m5fix_cash test_m5fix_exits test_m5fix_orders test_m5fix_broker test_m5fix_ops test_live_quote_push test_position_protections test_screener_watchlist test_wave0_p0_fixes test_wave0_p1_fixes test_wave0_p2_fixes test_wave0_p3_fixes test_wave0_p4_fixes test_wave0_p5_fixes test_wave0_p5_ops_api test_wave0_p6_fixes test_wave0_p7_fixes test_wave0_p8_fixes test_wave0_p9_fixes test_wave0_p10_fixes test_wave0_p11_fixes test_stage2_classic_grid test_classic_grid_ai test_orderbook_audit_fixes test_self_healing_reconcile test_settlement_recovery test_settlement_fallback test_settlement_p1_fixes test_bot_reserve_guard test_d12_audit_fixes test_audit_20261215_fixes test_audit_20261215_p1_fixes test_native_shioaji_transport test_native_shioaji_v181_guards test_native_shioaji_r3_redteam test_native_shioaji_r4_redteam test_native_shioaji_r5_redteam test_native_shioaji_r5_accounting test_native_shioaji_r6_wave8_broker test_native_shioaji_r6_wave8_engine test_native_shioaji_r7_wave9_broker test_native_shioaji_r7_wave9_engine test_native_shioaji_r8_wave10_broker test_native_shioaji_r8_wave10_engine test_native_shioaji_r9_wave11_broker test_native_shioaji_r9_wave11_engine test_native_shioaji_r10_wave12_broker test_native_shioaji_r10_wave12_engine test_native_shioaji_r11_wave13_broker test_native_shioaji_r11_wave13_engine test_native_shioaji_r12_wave14_broker test_native_shioaji_r12_wave14_engine test_native_shioaji_r13_wave15_broker test_native_shioaji_r13_wave15_engine test_native_shioaji_r14_wave16_broker test_native_shioaji_r14_wave16_engine test_native_shioaji_r15_wave17_engine
+          test_native_shioaji_r16_wave18_broker test_native_shioaji_r16_wave18_engine test_native_shioaji_r17_wave19_broker test_native_shioaji_r17_wave19_engine
+          test_native_shioaji_r18_wave20_broker test_native_shioaji_r18_wave20_engine
+          test_native_shioaji_r19_wave21_engine test_native_shioaji_r20_wave22_engine test_native_shioaji_r21_wave23_engine
+          test_wave24_broker_safety test_wave24_engine_accounting
+          test_wave25_broker_quote_safety test_wave25_engine_accounting_etf
+          test_wave26_broker_quote_safety test_wave26_engine_etf_accounting
+          test_wave27_broker_cancel_quote test_wave27_engine_etf_routes
+          test_wave28_broker_cancel_quote test_wave28_engine_etf_routes
+          test_wave29_broker_cancel_quote test_wave29_engine_etf_routes
+          test_wave30_broker_quote_cancel test_wave30_engine_etf_routes
+          test_wave31_broker_quote_cancel test_wave31_engine_etf_routes)
     add_executable(${_gt_fix} tests/unit/${_gt_fix}.cpp tests/unit/m5_support.hpp tests/unit/m4a_support.hpp
       tests/unit/m4b_support.hpp tests/unit/m4c_api_support.hpp tests/unit/m2_http_client.hpp tests/unit/m2_http_client.cpp
       tests/unit/m3_mock_http.hpp tests/unit/m3_env.hpp)
@@ -773,8 +818,114 @@ if(GT_BUILD_TESTS)
   add_test(NAME d12_audit_fixes COMMAND test_d12_audit_fixes)
   add_test(NAME audit_20261215_fixes COMMAND test_audit_20261215_fixes)
   add_test(NAME audit_20261215_p1_fixes COMMAND test_audit_20261215_p1_fixes)
-  set_tests_properties(m5_audit_fix m5fix_cash m5fix_exits m5fix_orders m5fix_broker m5fix_ops live_quote_push position_protections screener_watchlist wave0_p0_fixes wave0_p1_fixes wave0_p2_fixes wave0_p3_fixes wave0_p4_fixes wave0_p5_fixes wave0_p5_ops_api wave0_p6_fixes wave0_p7_fixes wave0_p8_fixes wave0_p9_fixes wave0_p10_fixes wave0_p11_fixes stage2_classic_grid classic_grid_ai orderbook_audit_fixes self_healing_reconcile settlement_recovery settlement_fallback settlement_p1_fixes bot_reserve_guard d12_audit_fixes audit_20261215_fixes audit_20261215_p1_fixes PROPERTIES TIMEOUT 900)
-  list(APPEND _gt_cpp_tests m5_audit_fix m5fix_cash m5fix_exits m5fix_orders m5fix_broker m5fix_ops live_quote_push position_protections screener_watchlist wave0_p0_fixes wave0_p1_fixes wave0_p2_fixes wave0_p3_fixes wave0_p4_fixes wave0_p5_fixes wave0_p5_ops_api wave0_p6_fixes wave0_p7_fixes wave0_p8_fixes wave0_p9_fixes wave0_p10_fixes wave0_p11_fixes stage2_classic_grid classic_grid_ai orderbook_audit_fixes self_healing_reconcile settlement_recovery settlement_fallback settlement_p1_fixes bot_reserve_guard d12_audit_fixes audit_20261215_fixes audit_20261215_p1_fixes)
+  add_test(NAME native_shioaji_transport COMMAND test_native_shioaji_transport)
+  add_test(NAME native_shioaji_v181_guards COMMAND test_native_shioaji_v181_guards)
+  add_test(NAME native_shioaji_r3_redteam COMMAND test_native_shioaji_r3_redteam)
+  add_test(NAME native_shioaji_r4_redteam COMMAND test_native_shioaji_r4_redteam)
+  add_test(NAME native_shioaji_r5_redteam COMMAND test_native_shioaji_r5_redteam)
+  add_test(NAME native_shioaji_r5_accounting COMMAND test_native_shioaji_r5_accounting)
+  add_test(NAME native_shioaji_r6_wave8_broker COMMAND test_native_shioaji_r6_wave8_broker)
+  add_test(NAME native_shioaji_r6_wave8_engine COMMAND test_native_shioaji_r6_wave8_engine)
+  add_test(NAME native_shioaji_r7_wave9_broker COMMAND test_native_shioaji_r7_wave9_broker)
+  add_test(NAME native_shioaji_r7_wave9_engine COMMAND test_native_shioaji_r7_wave9_engine)
+  add_test(NAME native_shioaji_r8_wave10_broker COMMAND test_native_shioaji_r8_wave10_broker)
+  add_test(NAME native_shioaji_r8_wave10_engine COMMAND test_native_shioaji_r8_wave10_engine)
+  add_test(NAME native_shioaji_r9_wave11_broker COMMAND test_native_shioaji_r9_wave11_broker)
+  add_test(NAME native_shioaji_r9_wave11_engine COMMAND test_native_shioaji_r9_wave11_engine)
+  add_test(NAME native_shioaji_r10_wave12_broker COMMAND test_native_shioaji_r10_wave12_broker)
+  add_test(NAME native_shioaji_r10_wave12_engine COMMAND test_native_shioaji_r10_wave12_engine)
+  add_test(NAME native_shioaji_r11_wave13_broker COMMAND test_native_shioaji_r11_wave13_broker)
+  add_test(NAME native_shioaji_r11_wave13_engine COMMAND test_native_shioaji_r11_wave13_engine)
+  add_test(NAME native_shioaji_r12_wave14_broker COMMAND test_native_shioaji_r12_wave14_broker)
+  add_test(NAME native_shioaji_r12_wave14_engine COMMAND test_native_shioaji_r12_wave14_engine)
+  add_test(NAME native_shioaji_r13_wave15_broker COMMAND test_native_shioaji_r13_wave15_broker)
+  add_test(NAME native_shioaji_r13_wave15_engine COMMAND test_native_shioaji_r13_wave15_engine)
+  add_test(NAME native_shioaji_r14_wave16_broker COMMAND test_native_shioaji_r14_wave16_broker)
+  add_test(NAME native_shioaji_r14_wave16_engine COMMAND test_native_shioaji_r14_wave16_engine)
+  add_test(NAME native_shioaji_r15_wave17_engine COMMAND test_native_shioaji_r15_wave17_engine)
+  add_test(NAME native_shioaji_r16_wave18_engine COMMAND test_native_shioaji_r16_wave18_engine)
+  set_tests_properties(native_shioaji_r16_wave18_engine PROPERTIES TIMEOUT 900)
+  list(APPEND _gt_cpp_tests native_shioaji_r16_wave18_engine)
+  add_test(NAME native_shioaji_r16_wave18_broker COMMAND test_native_shioaji_r16_wave18_broker)
+  set_tests_properties(native_shioaji_r16_wave18_broker PROPERTIES TIMEOUT 900)
+  list(APPEND _gt_cpp_tests native_shioaji_r16_wave18_broker)
+  add_test(NAME native_shioaji_r17_wave19_broker COMMAND test_native_shioaji_r17_wave19_broker)
+  set_tests_properties(native_shioaji_r17_wave19_broker PROPERTIES TIMEOUT 900)
+  list(APPEND _gt_cpp_tests native_shioaji_r17_wave19_broker)
+  add_test(NAME native_shioaji_r17_wave19_engine COMMAND test_native_shioaji_r17_wave19_engine)
+  set_tests_properties(native_shioaji_r17_wave19_engine PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests native_shioaji_r17_wave19_engine)
+  add_test(NAME native_shioaji_r18_wave20_broker COMMAND test_native_shioaji_r18_wave20_broker)
+  set_tests_properties(native_shioaji_r18_wave20_broker PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests native_shioaji_r18_wave20_broker)
+  add_test(NAME native_shioaji_r18_wave20_engine COMMAND test_native_shioaji_r18_wave20_engine)
+  set_tests_properties(native_shioaji_r18_wave20_engine PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests native_shioaji_r18_wave20_engine)
+  add_test(NAME native_shioaji_r19_wave21_engine COMMAND test_native_shioaji_r19_wave21_engine)
+  set_tests_properties(native_shioaji_r19_wave21_engine PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests native_shioaji_r19_wave21_engine)
+  add_test(NAME native_shioaji_r20_wave22_engine COMMAND test_native_shioaji_r20_wave22_engine)
+  set_tests_properties(native_shioaji_r20_wave22_engine PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests native_shioaji_r20_wave22_engine)
+  add_test(NAME native_shioaji_r21_wave23_engine COMMAND test_native_shioaji_r21_wave23_engine)
+  set_tests_properties(native_shioaji_r21_wave23_engine PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests native_shioaji_r21_wave23_engine)
+  add_test(NAME wave24_broker_safety COMMAND test_wave24_broker_safety)
+  set_tests_properties(wave24_broker_safety PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave24_broker_safety)
+  add_test(NAME wave24_engine_accounting COMMAND test_wave24_engine_accounting)
+  set_tests_properties(wave24_engine_accounting PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave24_engine_accounting)
+  add_test(NAME wave25_broker_quote_safety COMMAND test_wave25_broker_quote_safety)
+  set_tests_properties(wave25_broker_quote_safety PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave25_broker_quote_safety)
+  add_test(NAME wave25_engine_accounting_etf COMMAND test_wave25_engine_accounting_etf)
+  set_tests_properties(wave25_engine_accounting_etf PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave25_engine_accounting_etf)
+  add_test(NAME wave26_broker_quote_safety COMMAND test_wave26_broker_quote_safety)
+  set_tests_properties(wave26_broker_quote_safety PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave26_broker_quote_safety)
+  add_test(NAME wave26_engine_etf_accounting COMMAND test_wave26_engine_etf_accounting)
+  set_tests_properties(wave26_engine_etf_accounting PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave26_engine_etf_accounting)
+  add_test(NAME wave27_broker_cancel_quote COMMAND test_wave27_broker_cancel_quote)
+  set_tests_properties(wave27_broker_cancel_quote PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave27_broker_cancel_quote)
+  add_test(NAME wave27_engine_etf_routes COMMAND test_wave27_engine_etf_routes)
+  set_tests_properties(wave27_engine_etf_routes PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave27_engine_etf_routes)
+  add_test(NAME wave28_broker_cancel_quote COMMAND test_wave28_broker_cancel_quote)
+  set_tests_properties(wave28_broker_cancel_quote PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave28_broker_cancel_quote)
+  add_test(NAME wave28_engine_etf_routes COMMAND test_wave28_engine_etf_routes)
+  set_tests_properties(wave28_engine_etf_routes PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave28_engine_etf_routes)
+  add_test(NAME wave29_broker_cancel_quote COMMAND test_wave29_broker_cancel_quote)
+  set_tests_properties(wave29_broker_cancel_quote PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave29_broker_cancel_quote)
+  add_test(NAME wave29_engine_etf_routes COMMAND test_wave29_engine_etf_routes)
+  set_tests_properties(wave29_engine_etf_routes PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave29_engine_etf_routes)
+  add_test(NAME wave30_broker_quote_cancel COMMAND test_wave30_broker_quote_cancel)
+  set_tests_properties(wave30_broker_quote_cancel PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave30_broker_quote_cancel)
+  add_test(NAME wave30_engine_etf_routes COMMAND test_wave30_engine_etf_routes)
+  set_tests_properties(wave30_engine_etf_routes PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave30_engine_etf_routes)
+  add_test(NAME wave31_broker_quote_cancel COMMAND test_wave31_broker_quote_cancel)
+  set_tests_properties(wave31_broker_quote_cancel PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave31_broker_quote_cancel)
+  add_test(NAME wave31_engine_etf_routes COMMAND test_wave31_engine_etf_routes)
+  set_tests_properties(wave31_engine_etf_routes PROPERTIES TIMEOUT 900 LABELS gate)
+  list(APPEND _gt_cpp_tests wave31_engine_etf_routes)
+  set_tests_properties(native_shioaji_r15_wave17_engine PROPERTIES TIMEOUT 900)
+  list(APPEND _gt_cpp_tests native_shioaji_r15_wave17_engine)
+  set_tests_properties(native_shioaji_r14_wave16_engine PROPERTIES TIMEOUT 900)
+  list(APPEND _gt_cpp_tests native_shioaji_r14_wave16_engine)
+  set_tests_properties(native_shioaji_r14_wave16_broker PROPERTIES TIMEOUT 900)
+  list(APPEND _gt_cpp_tests native_shioaji_r14_wave16_broker)
+  set_tests_properties(m5_audit_fix m5fix_cash m5fix_exits m5fix_orders m5fix_broker m5fix_ops live_quote_push position_protections screener_watchlist wave0_p0_fixes wave0_p1_fixes wave0_p2_fixes wave0_p3_fixes wave0_p4_fixes wave0_p5_fixes wave0_p5_ops_api wave0_p6_fixes wave0_p7_fixes wave0_p8_fixes wave0_p9_fixes wave0_p10_fixes wave0_p11_fixes stage2_classic_grid classic_grid_ai orderbook_audit_fixes self_healing_reconcile settlement_recovery settlement_fallback settlement_p1_fixes bot_reserve_guard d12_audit_fixes audit_20261215_fixes audit_20261215_p1_fixes native_shioaji_transport native_shioaji_v181_guards native_shioaji_r3_redteam native_shioaji_r4_redteam native_shioaji_r5_redteam native_shioaji_r5_accounting native_shioaji_r6_wave8_broker native_shioaji_r6_wave8_engine native_shioaji_r7_wave9_broker native_shioaji_r7_wave9_engine native_shioaji_r8_wave10_broker native_shioaji_r8_wave10_engine native_shioaji_r9_wave11_broker native_shioaji_r9_wave11_engine native_shioaji_r10_wave12_broker native_shioaji_r10_wave12_engine native_shioaji_r11_wave13_broker native_shioaji_r11_wave13_engine native_shioaji_r12_wave14_broker native_shioaji_r12_wave14_engine native_shioaji_r13_wave15_broker native_shioaji_r13_wave15_engine PROPERTIES TIMEOUT 900)
+  list(APPEND _gt_cpp_tests m5_audit_fix m5fix_cash m5fix_exits m5fix_orders m5fix_broker m5fix_ops live_quote_push position_protections screener_watchlist wave0_p0_fixes wave0_p1_fixes wave0_p2_fixes wave0_p3_fixes wave0_p4_fixes wave0_p5_fixes wave0_p5_ops_api wave0_p6_fixes wave0_p7_fixes wave0_p8_fixes wave0_p9_fixes wave0_p10_fixes wave0_p11_fixes stage2_classic_grid classic_grid_ai orderbook_audit_fixes self_healing_reconcile settlement_recovery settlement_fallback settlement_p1_fixes bot_reserve_guard d12_audit_fixes audit_20261215_fixes audit_20261215_p1_fixes native_shioaji_transport native_shioaji_v181_guards native_shioaji_r3_redteam native_shioaji_r4_redteam native_shioaji_r5_redteam native_shioaji_r5_accounting native_shioaji_r6_wave8_broker native_shioaji_r6_wave8_engine native_shioaji_r7_wave9_broker native_shioaji_r7_wave9_engine native_shioaji_r8_wave10_broker native_shioaji_r8_wave10_engine native_shioaji_r9_wave11_broker native_shioaji_r9_wave11_engine native_shioaji_r10_wave12_broker native_shioaji_r10_wave12_engine native_shioaji_r11_wave13_broker native_shioaji_r11_wave13_engine native_shioaji_r12_wave14_broker native_shioaji_r12_wave14_engine native_shioaji_r13_wave15_broker native_shioaji_r13_wave15_engine)
 
   add_test(NAME policy_no_float COMMAND "${Python3_EXECUTABLE}" -I -B "${_gt_float_script}" ${_gt_float_args})
   add_test(NAME policy_no_float_self_test COMMAND "${Python3_EXECUTABLE}" -I -B "${_gt_float_script}" --self-test)
@@ -804,6 +955,9 @@ if(GT_BUILD_TESTS)
     list(APPEND _gt_gate_tests check_glibc check_glibc_server)
   endif()
   set_tests_properties(${_gt_gate_tests} PROPERTIES LABELS gate)
+  set_tests_properties(m5_event_latency PROPERTIES RUN_SERIAL TRUE)
+  set_tests_properties(m2_http_ws m4c_api m4a_recovery m4_audit_fix2_api m4_audit_fix2_ops
+    wave0_p5_ops_api wave0_p6_fixes screener_watchlist PROPERTIES RESOURCE_LOCK http_ports)
 
   if(GT_SANITIZE)
     set_tests_properties(${_gt_cpp_tests} PROPERTIES ENVIRONMENT
@@ -827,7 +981,7 @@ if(GT_GLIBC_MAX AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "gt_dist is test-gated: configure with GT_BUILD_TESTS=ON")
   endif()
   add_custom_target(gt_dist
-    COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_BINARY_DIR}" -L gate --output-on-failure --no-tests=error
+    COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_BINARY_DIR}" -L gate --parallel 4 --output-on-failure --no-tests=error
     COMMAND sh "${PROJECT_SOURCE_DIR}/cmake/dist_install.sh" "$<TARGET_FILE:gridtrader_m0_probe>" "${GT_DIST_DIR}"
             "${GT_GLIBC_MAX}"
     COMMAND sh "${PROJECT_SOURCE_DIR}/cmake/dist_install.sh" "$<TARGET_FILE:gridtrader_cpp>" "${GT_DIST_DIR}"
@@ -836,9 +990,35 @@ if(GT_GLIBC_MAX AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             test_m2_storage test_m2_http_ws test_m3_feeds test_m3_brokers test_m3_sidecar test_m3_fixes
             test_m4a_calculator test_m4a_spine test_m4a_fills test_m4a_recovery test_m4b_bots test_m4b_intents_comp
             test_m4b_protections test_m4b_manager test_m4c_etf test_m4c_etf_bot test_m4c_notify test_m4c_api
-            test_m4c_ops_settings test_m4c_ops_orders test_m4c_synth test_m5_event bench_m5_event_latency
+            test_m4c_ops_settings test_m4c_ops_orders test_m4c_synth
+            test_m4_audit_fix1 test_m4_audit_fix1_broker test_m4_audit_fix1_etf
+            test_m4_audit_fix2 test_m4_audit_fix2_us test_m4_audit_fix2_ops test_m4_audit_fix2_api test_m4_audit_fix2_etf
+            test_m5_event bench_m5_event_latency
             test_m5_audit_fix test_m5fix_cash test_m5fix_exits test_m5fix_orders test_m5fix_broker test_m5fix_ops
-            test_live_quote_push test_position_protections test_screener_watchlist test_wave0_p0_fixes test_wave0_p1_fixes test_wave0_p2_fixes test_wave0_p3_fixes test_wave0_p4_fixes test_wave0_p5_fixes test_wave0_p5_ops_api test_wave0_p6_fixes test_wave0_p7_fixes test_wave0_p8_fixes test_wave0_p9_fixes test_wave0_p10_fixes test_wave0_p11_fixes test_stage2_classic_grid test_classic_grid_ai test_orderbook_audit_fixes test_self_healing_reconcile test_settlement_recovery test_settlement_fallback test_settlement_p1_fixes test_bot_reserve_guard test_d12_audit_fixes test_audit_20261215_fixes test_audit_20261215_p1_fixes
+            test_live_quote_push test_position_protections test_screener_watchlist test_wave0_p0_fixes test_wave0_p1_fixes test_wave0_p2_fixes test_wave0_p3_fixes test_wave0_p4_fixes test_wave0_p5_fixes test_wave0_p5_ops_api test_wave0_p6_fixes test_wave0_p7_fixes test_wave0_p8_fixes test_wave0_p9_fixes test_wave0_p10_fixes test_wave0_p11_fixes test_stage2_classic_grid test_classic_grid_ai test_orderbook_audit_fixes test_self_healing_reconcile test_settlement_recovery test_settlement_fallback test_settlement_p1_fixes test_bot_reserve_guard test_d12_audit_fixes test_audit_20261215_fixes test_audit_20261215_p1_fixes test_native_shioaji_transport test_native_shioaji_v181_guards test_native_shioaji_r3_redteam test_native_shioaji_r4_redteam test_native_shioaji_r5_redteam test_native_shioaji_r5_accounting test_native_shioaji_r6_wave8_broker test_native_shioaji_r6_wave8_engine test_native_shioaji_r7_wave9_broker test_native_shioaji_r7_wave9_engine test_native_shioaji_r8_wave10_broker test_native_shioaji_r8_wave10_engine test_native_shioaji_r9_wave11_broker test_native_shioaji_r9_wave11_engine test_native_shioaji_r10_wave12_broker test_native_shioaji_r10_wave12_engine test_native_shioaji_r11_wave13_broker test_native_shioaji_r11_wave13_engine test_native_shioaji_r12_wave14_broker test_native_shioaji_r12_wave14_engine test_native_shioaji_r13_wave15_broker test_native_shioaji_r13_wave15_engine
+            test_native_shioaji_r14_wave16_broker test_native_shioaji_r14_wave16_engine test_native_shioaji_r15_wave17_engine
+            test_native_shioaji_r16_wave18_broker test_native_shioaji_r16_wave18_engine
+            test_native_shioaji_r17_wave19_broker test_native_shioaji_r17_wave19_engine
+            test_native_shioaji_r18_wave20_broker test_native_shioaji_r18_wave20_engine
+            test_native_shioaji_r19_wave21_engine
+            test_native_shioaji_r20_wave22_engine
+            test_native_shioaji_r21_wave23_engine
+            test_wave24_broker_safety
+            test_wave24_engine_accounting
+            test_wave25_broker_quote_safety
+            test_wave25_engine_accounting_etf
+            test_wave26_broker_quote_safety
+            test_wave26_engine_etf_accounting
+            test_wave27_broker_cancel_quote
+            test_wave27_engine_etf_routes
+            test_wave28_broker_cancel_quote
+            test_wave28_engine_etf_routes
+            test_wave29_broker_cancel_quote
+            test_wave29_engine_etf_routes
+            test_wave30_broker_quote_cancel
+            test_wave30_engine_etf_routes
+            test_wave31_broker_quote_cancel
+            test_wave31_engine_etf_routes
     COMMENT "gt_dist: gate tests -> check_glibc (build tree) -> publish to ${GT_DIST_DIR}"
     USES_TERMINAL
     VERBATIM)

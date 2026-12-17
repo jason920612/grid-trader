@@ -745,7 +745,7 @@ TEST_CASE("Bank maintenance 0.00/0.00 blocks fallback, preserves ledger, and Rul
     e.mock->balance = make_us_outage_bal("0.00", "0.00");
     CHECK_FALSE(engine::evaluate_settlement_fallback(*e.ctx, *e.mock->balance, {true, true, std::nullopt, 0}).allowed);
     const Json r1 = engine::reconcile_positions(*e.ctx);
-    CHECK(r1.value("status", "") == "matched");
+    CHECK(r1.value("status", "") == "unverified");
     CHECK(r1["cash"].value("status", "") == "unverified");
     CHECK(r1["cash"].value("settlement_fallback", false) == false);
     CHECK(e.ctx->pools().broker_cash_usd == money("22937.67"));
@@ -768,7 +768,7 @@ TEST_CASE("Bank maintenance 0.00/0.00 blocks fallback, preserves ledger, and Rul
     bal_v0.settlement_rows = {broker::BrokerSettlement{"2026-12-14", money("-4838.77"), std::nullopt, "USD"}};
     e.mock->balance = bal_v0;
     const Json r2 = engine::reconcile_positions(*e.ctx);
-    CHECK(r2.value("status", "") == "matched");
+    CHECK(r2.value("status", "") == "unverified");
     CHECK(r2["cash"].value("status", "") == "unverified");
     CHECK_FALSE(engine::evaluate_buy_cash_gate(*e.ctx, money("100.00")).allowed);
     CHECK(engine::compute_safe_withdrawable(*e.ctx, true).value("broker_verified", true) == false);
@@ -779,6 +779,7 @@ TEST_CASE("Bank maintenance 0.00/0.00 blocks fallback, preserves ledger, and Rul
     bal_v0.total_cash = money("27776.44");
     e.mock->balance = bal_v0;
     const Json r3 = engine::reconcile_positions(*e.ctx);
+    CHECK(r3.value("status", "") == "matched");
     CHECK(r3["cash"].value("status", "") == "matched");
     CHECK(r3["cash"].value("effective_broker_cash_usd", 0.0) == doctest::Approx(22937.67));
     CHECK(engine::evaluate_buy_cash_gate(*e.ctx, money("100.00")).allowed);

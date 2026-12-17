@@ -301,9 +301,23 @@ TEST_SUITE("m3.fixes.orders_quotes") {
         CHECK(e.board.snapshot(core::Symbol("AAPL"), core::OrderLot::Common)->last == px("192"));
         e.inject(obj({{"fault", "push_tick"}, {"session_id", sid}, {"region", "US"}, {"code", "AAPL"}, {"close", "193"},
                       {"stale", true}}));
-        REQUIRE(cached_at("193"));
-        CHECK(us.get_cached_quote_with_age("AAPL").first->is_stale);
-        CHECK(e.board.snapshot(core::Symbol("AAPL"), core::OrderLot::Common)->last == px("192"));  // unchanged
+        // Wait for the next tick on the same stream before checking the protected AAPL cache.
+        REQUIRE_FALSE(us.get_cached_quote_with_age("MSFT").first.has_value());
+        e.inject(obj({{"fault", "push_tick"}, {"session_id", sid}, {"region", "US"}, {"code", "MSFT"}, {"close", "194"},
+                      {"stale", true}}));
+        REQUIRE(m3test::wait_for([&] {
+            const auto q = us.get_cached_quote_with_age("MSFT").first;
+            return q && q->price == px("194") && q->is_stale;
+        }));
+        CHECK_FALSE(e.board.snapshot(core::Symbol("MSFT"), core::OrderLot::Common));
+        const auto cached = us.get_cached_quote_with_age("AAPL").first;
+        REQUIRE(cached.has_value());
+        CHECK(cached->price == px("192"));
+        CHECK(cached->rth_session_ready);
+        CHECK_FALSE(cached->is_stale);
+        const auto board = e.board.snapshot(core::Symbol("AAPL"), core::OrderLot::Common);
+        REQUIRE(board.has_value());
+        CHECK(board->last == px("192"));
     }
 
     TEST_CASE("P1-10: US quiet hold on a closed market + ONE batched prefetch (Python quota savers)") {

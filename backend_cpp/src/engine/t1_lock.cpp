@@ -6,6 +6,7 @@
 #include "engine/reservations.hpp"
 
 #include <algorithm>
+#include <set>
 
 namespace gt::engine {
 namespace {
@@ -28,10 +29,18 @@ void fill_broker_side(EngineContext& ctx, SellLockReport& r) {
         return;
     }
     if (!it->second) return;
+    const auto sold = committed_sells_today_checked(ctx, r.symbol);
+    if (!sold) {
+        // P2-12: fail closed on DB read error instead of displaying committed_today == 0 / full sellable cap.
+        r.broker_yd = *it->second;
+        r.committed_today = Shares{};
+        r.broker_cap = Shares{};
+        return;
+    }
     const Shares eff_yd = tw_verified_odd_lot_yd_override(ctx, r.symbol, *it->second).value_or(*it->second);
     r.broker_yd = eff_yd;
-    r.committed_today = committed_sells_today(ctx, r.symbol);
-    r.broker_cap = max_shares(eff_yd - r.committed_today, Shares{});
+    r.committed_today = *sold;
+    r.broker_cap = max_shares(eff_yd - *sold, Shares{});
 }
 
 }  // namespace
@@ -43,60 +52,101 @@ const std::optional<YdMap>& tw_yd_map(EngineContext& ctx, bool force) {
     if (core::to_taipei(ctx.now_ms()).local.time.hour < 8) return kNone;  // books not rolled yet: never yesterday's yd
     const std::string today = tw_today(ctx);
     const std::int64_t now_m = ctx.mono_ms();
-    if (!force) {
-        if (c.date == today && c.map) return c.map;
-        if (c.date == today && c.fetched && now_m - c.mono_ms < 600'000) return kNone;
+    if (c.date != today) {
+        // New trading day (>= 08:00 Taipei): discard prior-day yd snapshot before refreshing today's positions.
+        c.date = today;
+        c.fetched = false;
+        c.map.reset();
+        c.qty.clear();
     }
-    c.date = today;
+    if (!force) {
+        if (c.map) return c.map;
+        if (c.fetched && now_m - c.mono_ms < 600'000) return kNone;
+    }
     c.mono_ms = now_m;
     c.fetched = true;
-    c.map.reset();
+    // R7-12: fetch into temporary map and swap ONLY on success so a transient force-refresh failure NEVER erases
+    // today's already-confirmed broker yd sell cap!
     std::optional<std::vector<broker::BrokerPosition>> positions;
     try {
         positions = ctx.broker().list_positions();
     } catch (const std::exception&) {
         positions.reset();
     }
-    if (!positions || positions->empty()) return kNone;
+    if (!positions || positions->empty()) return c.map ? c.map : kNone;
     const bool any_yd = std::any_of(positions->begin(), positions->end(), [](const auto& p) { return p.yd_quantity.has_value(); });
-    if (!any_yd) return kNone;
-    YdMap m;
-    c.qty.clear();
+    if (!any_yd) return c.map ? c.map : kNone;
+    // R8-06 + R9-09: merge per-symbol on the SAME Taipei trading day:
+    //  - preserve confirmed positive yd_quantity when a subsequent partial refresh omits yd_quantity for that symbol;
+    //  - preserve confirmed ZERO cap (absent from prior same-day verified snapshot) when a symbol bought intraday later
+    //    appears without yd_quantity (never downgrade confirmed 0 -> Unavailable!);
+    //  - evict symbols that completely disappeared from a healthy full snapshot (any_yd==true) so stale positive caps
+    //    never linger after full position exit!
+    const bool had_prior = c.map.has_value();
+    YdMap m = had_prior ? *c.map : YdMap{};
+    std::map<std::string, Shares> q = c.qty;
+    std::set<std::string> seen_now;
     for (const auto& p : *positions) {
         const std::string sym = core::text::ascii_upper(p.symbol);
-        m[sym] = p.yd_quantity;
-        c.qty[sym] = p.quantity;
+        seen_now.insert(sym);
+        if (p.yd_quantity.has_value()) {
+            m[sym] = p.yd_quantity;
+        } else if (m.find(sym) == m.end()) {
+            m[sym] = had_prior ? std::optional<Shares>(Shares{}) : std::nullopt;
+        }
+        q[sym] = p.quantity;
+    }
+    for (auto it = m.begin(); it != m.end();) {
+        it = seen_now.count(it->first) == 0 ? m.erase(it) : std::next(it);
+    }
+    for (auto it = q.begin(); it != q.end();) {
+        it = seen_now.count(it->first) == 0 ? q.erase(it) : std::next(it);
     }
     c.map = std::move(m);
+    c.qty = std::move(q);
     return c.map;
 }
 
-Shares committed_sells_today(EngineContext& ctx, const std::string& symbol_in) {
+std::optional<Shares> committed_sells_today_checked(EngineContext& ctx, const std::string& symbol_in) {
     const std::string symbol = core::text::ascii_upper(symbol_in);
     Shares committed;
-    for (const auto& o : ctx.db().list_reserved_orders()) {
-        if (core::text::ascii_upper(o.symbol) == symbol && o.action == core::Action::Sell) committed = committed + remaining(o);
-    }
     try {
+        for (const auto& o : ctx.db().list_reserved_orders()) {
+            if (core::text::ascii_upper(o.symbol) == symbol && o.action == core::Action::Sell) committed = committed + remaining(o);
+        }
         for (const auto& r : ctx.db().list_fills_since(core::format_iso_utc(start_of_tw_day_ms(ctx)), std::string("SELL"))) {
             if (r.symbol == symbol) committed = committed + r.qty;
         }
-    } catch (const std::exception&) {
+        return committed;
+    } catch (const std::exception& e) {
+        log_event(core::LogLevel::Error, "committed_sells_today_read_failed", {{"symbol", symbol}, {"error", e.what()}});
+        return std::nullopt;
     }
-    return committed;
+}
+
+Shares committed_sells_today(EngineContext& ctx, const std::string& symbol_in) {
+    return committed_sells_today_checked(ctx, symbol_in).value_or(Shares{});
+}
+
+BrokerSellCapResult broker_sell_cap_status(EngineContext& ctx, const std::string& symbol_in, bool force) {
+    const std::string symbol = core::text::ascii_upper(symbol_in);
+    const auto& m = tw_yd_map(ctx, force);
+    if (!m) return {BrokerSellCapResult::Status::Unavailable, Shares{}};
+    const auto it = m->find(symbol);
+    // V-P1-01: if tw_yd_map was verified with broker yd_quantity rows and this symbol is absent, its yd == 0
+    // (never return Unavailable to grant unlimited T+0 selling). A present row with nullopt yd remains unknown.
+    if (it == m->end()) return {BrokerSellCapResult::Status::Confirmed, Shares{}};
+    if (!it->second) return {BrokerSellCapResult::Status::Unavailable, Shares{}};
+    const auto sold = committed_sells_today_checked(ctx, symbol);
+    if (!sold) return {BrokerSellCapResult::Status::Error, Shares{}};  // M05 + P2-12: fail closed (Error -> 0)
+    const Shares eff_yd = tw_verified_odd_lot_yd_override(ctx, symbol, *it->second).value_or(*it->second);
+    return {BrokerSellCapResult::Status::Confirmed, max_shares(eff_yd - *sold, Shares{})};
 }
 
 std::optional<Shares> broker_sell_cap(EngineContext& ctx, const std::string& symbol_in, bool force) {
-    const std::string symbol = core::text::ascii_upper(symbol_in);
-    const auto& m = tw_yd_map(ctx, force);
-    if (!m) return std::nullopt;
-    const auto it = m->find(symbol);
-    // V-P1-01: if tw_yd_map was verified with broker yd_quantity rows and this symbol is absent, its yd == 0
-    // (never return nullopt to grant unlimited T+0 selling). A present row with nullopt yd remains unknown (unit guard).
-    if (it == m->end()) return Shares{};
-    if (!it->second) return std::nullopt;
-    const Shares eff_yd = tw_verified_odd_lot_yd_override(ctx, symbol, *it->second).value_or(*it->second);
-    return max_shares(eff_yd - committed_sells_today(ctx, symbol), Shares{});
+    const BrokerSellCapResult res = broker_sell_cap_status(ctx, symbol_in, force);
+    if (res.status == BrokerSellCapResult::Status::Unavailable) return std::nullopt;
+    return res.cap;
 }
 
 // CRO-P2-02: Shioaji TW list_positions(Unit.Share) truncates yd_quantity down to a 1,000-share multiple (yd % 1000 == 0)
@@ -157,6 +207,8 @@ bool odd_lot_yd_truncation_suspect(EngineContext& ctx, const std::string& symbol
     const std::string symbol = core::text::ascii_upper(symbol_in);
     const auto& c = ctx.yd();
     if (!c.map || !local_free.is_positive()) return false;
+    // P2-12: a DB read failure in committed_sells_today_checked (broker_sell_cap == 0) MUST NEVER be cleared by odd-lot rescue!
+    if (!committed_sells_today_checked(ctx, symbol).has_value()) return false;
     const auto it = c.map->find(symbol);
     const auto q = c.qty.find(symbol);
     // CRO-V-P2-01: when tw_verified_odd_lot_yd_override already applied, broker_sell_cap reflects exact
@@ -167,7 +219,11 @@ bool odd_lot_yd_truncation_suspect(EngineContext& ctx, const std::string& symbol
     const bool yd_zero = it != c.map->end() && it->second && !it->second->is_positive();
     const std::int64_t qty = q == c.qty.end() ? 0 : q->second.count();
     if (!yd_zero || qty <= 0 || qty >= Shares::kTwLot) return false;
-    return !t0_locked(ctx, T0Owner{std::nullopt, false, std::nullopt, symbol}).is_positive();
+    try {
+        return !t0_locked(ctx, T0Owner{std::nullopt, false, std::nullopt, symbol}).is_positive();
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 namespace {
@@ -241,6 +297,30 @@ std::string sell_lock_reason(const AccountProfile& p, const SellLockReport& r, S
     }
     msg += "）";
     return msg;
+}
+
+Shares t1_cap(EngineContext& ctx, Shares local_free, const std::string& symbol_in) {
+    if (ctx.market() != core::Market::TW) return max_shares(local_free, Shares{});
+    const std::string symbol = core::text::ascii_upper(symbol_in);
+    BrokerSellCapResult res = broker_sell_cap_status(ctx, symbol, false);
+    if (res.status == BrokerSellCapResult::Status::Error) return Shares{};  // M05: DB read error fails closed (0), never refetch!
+    auto& c = ctx.yd();
+    if (res.status == BrokerSellCapResult::Status::Confirmed && res.cap < local_free) {
+        // a broker cap below our own books may be a stale cache: re-verify once (60 s throttle)
+        const std::int64_t now_m = ctx.mono_ms();
+        if (!c.refetch_mono_ms || now_m - *c.refetch_mono_ms >= 60'000) {
+            c.refetch_mono_ms = now_m;
+            const BrokerSellCapResult refreshed = broker_sell_cap_status(ctx, symbol, true);
+            if (refreshed.status == BrokerSellCapResult::Status::Error) return Shares{};
+            if (refreshed.status == BrokerSellCapResult::Status::Confirmed) res = refreshed;
+            // M05: if refresh is Unavailable, KEEP the prior confirmed low cap (never overwrite with nullopt!)
+        }
+    }
+    std::optional<Shares> cap =
+        res.status == BrokerSellCapResult::Status::Confirmed ? std::optional<Shares>(res.cap) : std::nullopt;
+    // red-team P2-6: yd = 0 on a pure odd-lot holding with no buy today = Unit.Share truncation, not a T+0 lock
+    if (cap && !cap->is_positive() && odd_lot_yd_truncation_suspect(ctx, symbol, local_free)) cap.reset();
+    return max_shares(cap ? min_shares(local_free, *cap) : local_free, Shares{});
 }
 
 }  // namespace gt::engine

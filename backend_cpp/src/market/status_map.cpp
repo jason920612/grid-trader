@@ -18,25 +18,57 @@ std::string last_component_lower(std::string_view raw) {
     return s;
 }
 
+std::string compact_status_token(std::string_view raw) {
+    std::string base = core::text::ascii_lower(core::text::py_strip(raw));
+    if (base.starts_with("status.") || base.starts_with("orderstatus.")) base.erase(0, base.find('.') + 1);
+    std::string out;
+    out.reserve(base.size());
+    for (char c : base) {
+        if (c == '_' || c == '-' || c == ' ' || c == '\t') continue;
+        out.push_back(c);
+    }
+    return out;
+}
+
+bool partial_token(std::string_view token) {
+    return token == "partfilled" || token == "partiallyfilled";
+}
+
 }  // namespace
+
+bool is_partial_fill_status(std::string_view raw_status) {
+    return partial_token(compact_status_token(raw_status));
+}
 
 core::OrderStatus map_shioaji_status(std::string_view raw_status, core::Shares filled_qty, core::Shares order_qty) {
     using S = core::OrderStatus;
-    const std::string s = last_component_lower(raw_status);
+    const std::string s = compact_status_token(raw_status);
     const std::int64_t filled = filled_qty.count();
     const std::int64_t ordered = order_qty.count();
-    if (contains(s, "filled") && !contains(s, "part")) return S::Filled;
-    if (contains(s, "part")) return S::PartiallyFilled;
-    if (contains(s, "inactive")) return filled > 0 ? S::PartiallyFilled : S::Unknown;
-    if (contains(s, "cancel") || contains(s, "expire")) return S::Cancelled;
-    if (contains(s, "fail") || contains(s, "reject")) return S::Rejected;
+    // C01: exact normalized token matching so non-terminal PendingCancel/Cancelling NEVER maps to terminal Cancelled!
+    if (s == "filled") return S::Filled;
+    if (partial_token(s)) return filled > 0 ? S::PartiallyFilled : S::Unknown;
+    if (s == "inactive") return filled > 0 ? S::PartiallyFilled : S::Unknown;
+    if (s == "cancelled" || s == "canceled" || s == "expired") return S::Cancelled;
+    if (s == "failed" || s == "rejected") return S::Rejected;
+    if (s == "pendingcancel" || s == "pendingcancelation" || s == "pendingcancellation" || s == "cancelling" ||
+        s == "canceling" || s == "cancelsubmitted" || s == "cancelrequested" || s == "cancelsent" ||
+        s == "precancel" || s == "waitcancel" || s == "cancelpending") {
+        return filled > 0 ? S::PartiallyFilled : S::Submitted;
+    }
+    if (contains(s, "cancel") || contains(s, "expire")) return S::Unknown;
     if (ordered > 0 && filled >= ordered) return S::Filled;
     if (filled > 0) return S::PartiallyFilled;
-    return S::Submitted;
+    if (s == "submitted" || s == "presubmitted" || s == "working" || s == "open") return S::Submitted;
+    return S::Unknown;
 }
 
 bool is_inactive_status(std::string_view raw_status) {
-    return contains(core::text::ascii_lower(core::text::py_strip(raw_status)), "inactive");
+    return compact_status_token(raw_status) == "inactive";
+}
+
+bool is_pending_submit_status(std::string_view raw_status) {
+    return compact_status_token(raw_status) == "pendingsubmit";
 }
 
 std::pair<bool, std::string> balance_fetch_ok(std::optional<std::string_view> raw_status) {

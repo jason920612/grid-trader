@@ -4,6 +4,7 @@ import { api, createIdempotencyKey, isDefiniteRejectionError } from '../api'
 import type { AcknowledgeCashDeficitResult, BrokerType, CurrencyType } from '../types'
 import { fmtMoney, fmtSignedMoney } from '../utils/format'
 import { isTwT0UnconfirmedError } from '../utils/cashDisplay'
+import { orderNotice } from '../utils/orderNotice'
 
 interface CashDeficitAckModalProps {
   open: boolean
@@ -125,7 +126,7 @@ export function CashDeficitAckModal({
       await onAcknowledged(res)
       onClose()
     } catch (err) {
-      const errMsg = (err as Error).message || '對齊失敗，請稍後重試'
+      const errMsg = orderNotice(err, undefined, '帳款更新結果尚未確認，請重新整理後核對餘額。')
       if (isTwT0UnconfirmedError(errMsg)) {
         setT0Prompted(true)
         idemRef.current = null
@@ -290,7 +291,7 @@ export function CashDeficitAckModal({
                   <div className="font-semibold text-amber-200">
                     我已核對永豐網銀，確認今日台股到期交割已完成
                     {twT0PendingAmount && twT0PendingAmount > 0
-                      ? `（${fmtMoney(twT0PendingAmount, currency)} ${twT0PendingSide === 'recv' ? '應收入帳' : '應付扣款'}）`
+                      ? `（${hideBalance ? '••••' : fmtMoney(twT0PendingAmount, currency)} ${twT0PendingSide === 'recv' ? '應收入帳' : '應付扣款'}）`
                       : ''}
                   </div>
                   <div className="mt-0.5 text-[10px] text-amber-200/80">

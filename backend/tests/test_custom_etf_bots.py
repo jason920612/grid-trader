@@ -62,7 +62,7 @@ class Rig:
             bal = BrokerAccountBalance(currency=account_currency(acct), available_cash_usd=cash, total_cash_usd=cash)
             self.live = StrictLiveBroker({}, balance=bal)
             self.live.broker_type = acct
-            self.eng.broker = self.live
+            self.live.attach(self.eng)
         self.events: list[dict] = []
         self.eng.on_notify_events = self.events.extend
         self.script: dict[str, str] = {}
@@ -580,16 +580,16 @@ def test_unknown_is_locked_for_review_and_never_resent(rig: Rig):
         rig.due_now()
         rig.tick()
     assert [r.symbol for r in rig.sent].count("AVGO") == 1
-    assert rig.shares(bot.id)["AMD"] > 0  # the leg after the unclear one was only postponed
+    assert rig.shares(bot.id)["AMD"] == 0  # the entire basket waits for reconciliation
     rig.at("rth", TUE)
     rig.tick()
     assert [r.symbol for r in rig.sent].count("AVGO") == 1 and rig.bot(bot.id).tranches[0].status == "unknown"
 
-    rig.eng.resolve_review_order(order.id, "mark_filled", fill_price=50.0)  # human confirms it did fill
+    marked = rig.eng.resolve_review_order(order.id, "mark_filled", fill_price=50.0)  # human confirms it did fill
     b = rig.bot(bot.id)
-    assert rig.shares(bot.id)["AVGO"] == 89 and b.tranches[0].status == "filled"
+    assert rig.shares(bot.id)["AVGO"] == 89 and rig.shares(bot.id)["AMD"] == 0
     rig.assert_cash_conserved()
-    rig.eng.reverse_manual_fill(order.id)
+    rig.eng.reverse_manual_fill(order.id, expected_revision=marked["order"]["review_revision"])
     b = rig.bot(bot.id)
     assert rig.shares(bot.id)["AVGO"] == 0 and b.tranches[0].status == "unknown"
     assert b.total_shares == sum(rig.shares(bot.id).values())
@@ -607,6 +607,7 @@ def test_unknown_confirmed_by_broker_list_binds_automatically(tmp_path: Path):
     real = rig.live.__class__.place_order(rig.live, req)  # it had in fact reached the exchange
     upd = rig.live.order_updates[real.broker_order_id]
     upd.status, upd.filled_qty, upd.avg_fill_price, upd.limit_price = "filled", req.quantity, 50.0, req.limit_price
+    upd.trade_date_ymd = MON
     rig.live.list_all_trades = lambda: list(rig.live.order_updates.values())
     rig.tick()
     assert rig.db.get_order_by_id(lost.id).status == "filled" and rig.shares(bot.id)["AVGO"] == 89
@@ -658,11 +659,13 @@ def test_buy_paused_stops_buys_but_keeps_take_profit_and_sell_refills(tmp_path: 
 
 def test_user_cancel_locks_for_the_day_but_external_cancel_is_replaced(tmp_path: Path):
     rig = Rig(tmp_path, "shioaji_live")
-    bot = rig.eng.create_bot(rig.req())
+    # This test needs a second trigger while the first basket is still on user hold.
+    bot = rig.eng.create_bot(rig.req(anchor_mode="swing_high"))
     by_sym = {o.symbol: o for o in rig.db.list_open_orders()}
     res = rig.eng.cancel_order_by_id(by_sym["AVGO"].id)
     assert "不會自動重掛" in res["message"]
-    rig.live.order_updates[by_sym["AMD"].broker_order_id].status = "cancelled"  # from the SinoPac app
+    update = rig.live.order_updates[by_sym["AMD"].broker_order_id]  # from the SinoPac app
+    update.status, update.cancel_quantity = "cancelled", update.order_qty - update.filled_qty
     n = len(rig.sent)
     for _ in range(3):
         rig.tick()
@@ -685,10 +688,11 @@ def test_user_cancel_locks_for_the_day_but_external_cancel_is_replaced(tmp_path:
         rig.tick()
     assert len(rig.sent) == n and rig.gaps() == []
     rig.eng.toggle_bot_pause(bot.id, True)
-    rig.eng.toggle_bot_pause(bot.id, False)  # documented way to lift every lock: one batch per tick
+    rig.eng.toggle_bot_pause(bot.id, False)  # releases the working-order hold, never the cancelled refill
     rig.tick()
     rig.tick()
-    assert [r.symbol for r in rig.sent[n:]] == ["AVGO", "NVDA"]
+    assert [r.symbol for r in rig.sent[n:]] == ["AVGO"]
+    assert not rig.gaps()
 
 
 def test_kill_switch_stops_everything_and_refills_need_a_fresh_trigger(tmp_path: Path):
@@ -757,6 +761,7 @@ def test_partial_fills_and_late_price_correction_stay_exact(tmp_path: Path):
     assert row.total_cost_basis == pytest.approx(40 * 49.5 * 1.0008, abs=0.02)
     rig.assert_cash_conserved()
     upd.status = "cancelled"
+    upd.cancel_quantity = upd.order_qty - upd.filled_qty
     rig.eng.sync_broker_orders()
     rig.tick()  # notices the missing 49 shares
     rig.tick()  # sends them
@@ -1102,7 +1107,14 @@ def test_crash_between_orders_never_double_buys(tmp_path: Path):
         rig.due_now()
         rig.tick()
     assert [r.symbol for r in rig.sent].count("AVGO") == 1  # unclear: waits for a human
-    assert [r.symbol for r in rig.sent].count("AMD") == 1 and [r.symbol for r in rig.sent].count("NVDA") == 1
+    assert [r.symbol for r in rig.sent].count("AMD") == 0 and [r.symbol for r in rig.sent].count("NVDA") == 1
+    pending, = rig.db.list_reserved_orders()
+    assert pending.symbol == "AVGO" and pending.status in ("pending_submit", "unknown", "needs_review")
+    rig.eng.resolve_review_order(pending.id, "mark_filled", fill_price=50)
+    rig.tick()
+    rig.due_now()
+    rig.tick()
+    assert all([r.symbol for r in rig.sent].count(symbol) == 1 for symbol in rig.basket)
     assert rig.shares(bot.id)["AMD"] == 149
 
 

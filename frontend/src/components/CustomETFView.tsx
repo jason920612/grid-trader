@@ -19,6 +19,7 @@ import { api, createIdempotencyKey, isDefiniteRejectionError } from '../api'
 import { useAppDialog } from './AppDialogProvider'
 import { CustomETFChart } from './CustomETFChart'
 import { CustomETFTradePanel } from './CustomETFTradePanel'
+import { twEtfQueueHint } from '../utils/etfTif'
 import type {
   BipartisanETFTheme,
   ColorScheme,
@@ -566,11 +567,13 @@ export function CustomETFView({
       {isOffHours && (
         <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-950/35 px-3.5 py-2 text-xs text-amber-200">
           <Clock className="h-4 w-4 shrink-0 text-amber-400" />
-          目前為{isTw ? '台股非交易時段' : '非美股正規盤時段'}（{marketSession?.label_zh}），自組 ETF 可直接送出「{isTw ? '預約籃子' : '預約開盤補償籃子'}」，將於{' '}
-          <span className="font-mono-num font-bold text-amber-300">
-            {marketSession?.next_rth_exec_tw || (isTw ? '下次台股開盤' : '下次美股開盤')}
-          </span>{' '}
-          {isTw ? '起直接掛各成分股真實 ROD 限價單' : '開盤緩衝後依各成分股開盤價送出限價單'}（買進不高於價格上限、賣出不低於底線；跳空不撤單，掛在上限／底價等回落或反彈，未成交籃子跨日續掛）。
+          {isTw ? twEtfQueueHint : (
+            <span>
+              目前為非美股正規盤時段（{marketSession?.label_zh}），可預約自組 ETF 籃子。
+              系統將於 {marketSession?.next_rth_exec_tw || '下次美股開盤'} 緩衝後依各成分股開盤價送出限價單。
+              跳空時掛在上限或底價等待成交，未成交籃子跨日續掛。
+            </span>
+          )}
         </div>
       )}
 

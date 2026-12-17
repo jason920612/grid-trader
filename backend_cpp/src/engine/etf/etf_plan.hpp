@@ -35,6 +35,8 @@ struct TradeRequest {
     bool queue_for_open{false};
     std::string idempotency_key;
 };
+bool queue_trade(EngineContext& ctx, const TradeRequest& req, const market::MarketSessionInfo& session,
+                 const storage::AppSettings& settings);
 void validate_trade_request(const TradeRequest& req);  // models.TradeCustomETFRequest
 
 struct PlanLeg {
@@ -50,7 +52,7 @@ struct PlanLeg {
     Shares planned_shares;
     Money notional;
     Money fee;
-    Money net;
+    Money net, reserve_net;
     Ratio actual_weight_pct;
     std::string skipped_reason;
     // Python emits the FeeBreakdown TW lot fields only on priced (planned_shares > 0) rows: tw_lot_summary_zh (null
@@ -65,7 +67,7 @@ struct TradePlan {
     storage::EtfTradeAction action{storage::EtfTradeAction::Buy};
     storage::TifType tif{storage::TifType::Day};
     Ratio slippage_pct;
-    Money budget;
+    Money budget, total_buy_reserve;
     Ratio sell_ratio_pct;
     std::vector<PlanLeg> legs;
     Money total_buy_notional, total_sell_notional, total_fees, total_buy_net, total_sell_net, unallocated_cash;
@@ -77,8 +79,12 @@ struct TradePlan {
     bool blocked_only_by_bot_reserve{false};
     bool sufficient_funds{true};
     bool has_untradable{false};
+    std::vector<std::string> untradable_symbols;
     std::int64_t open_orders{0};
     std::int64_t queued_comps{0};
+    bool has_pending_resume{false};
+    bool has_cancellable_remainder{false};
+    bool has_unclear_orders{false};
     bool will_queue{false};
     std::string scheduled_open_tw;
     std::vector<std::string> warnings;

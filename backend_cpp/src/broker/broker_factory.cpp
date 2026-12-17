@@ -2,6 +2,7 @@
 #include "broker/broker_factory.hpp"
 
 #include "broker/ibkr_stub.hpp"
+#include "broker/native/native_transport.hpp"
 #include "core/crypto.hpp"
 #include "core/text.hpp"
 #include "broker/paper_broker.hpp"
@@ -19,7 +20,7 @@ BrokerFactory::~BrokerFactory() { shutdown(); }
 
 void BrokerFactory::shutdown() {
     std::map<core::BrokerType, Built> old_brokers;
-    std::array<std::shared_ptr<SidecarSupervisor>, 2> old_sidecars;
+    std::array<std::shared_ptr<IShioajiTransport>, 2> old_sidecars;
     std::vector<feeds::MarketDataProvider*> mds;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -88,14 +89,43 @@ SessionPool& BrokerFactory::session_pool(SidecarTier tier) { return pools_[tier 
 
 std::shared_ptr<SidecarSupervisor> BrokerFactory::supervisor(SidecarTier tier) const {
     const std::lock_guard<std::mutex> lock(mutex_);
+    return std::dynamic_pointer_cast<SidecarSupervisor>(sidecars_[tier == SidecarTier::Live ? 0 : 1]);
+}
+
+std::shared_ptr<IShioajiTransport> BrokerFactory::transport(SidecarTier tier) const {
+    const std::lock_guard<std::mutex> lock(mutex_);
     return sidecars_[tier == SidecarTier::Live ? 0 : 1];
 }
 
-tl::expected<std::shared_ptr<SidecarSupervisor>, std::string> BrokerFactory::ensure_sidecar(SidecarTier tier) {
+tl::expected<std::shared_ptr<IShioajiTransport>, std::string> BrokerFactory::ensure_transport(SidecarTier tier) {
     auto& slot = sidecars_[tier == SidecarTier::Live ? 0 : 1];
-    // P1-1: an existing supervisor is NEVER stopped or replaced - not even mid-restart (ready() == false): brokers
+    // P1-1: an existing transport is NEVER stopped or replaced - not even mid-restart (ready() == false): brokers
     // of this tier hold it, and its own watchdog brings the process back.  Only a tier without one gets a new one.
     if (slot) return slot;
+    if (cfg_.shioaji_transport == ShioajiTransportKind::Http) {
+        native::NativeTransportOptions no;
+        no.tier = tier;
+        no.shioaji_bin = cfg_.shioaji_bin;
+        if (no.shioaji_bin.empty() && !cfg_.python.empty()) {
+#if defined(_WIN32)
+            no.shioaji_bin = cfg_.python.parent_path() / "shioaji.exe";
+#else
+            no.shioaji_bin = cfg_.python.parent_path() / "shioaji";
+#endif
+        }
+        no.runtime_dir = cfg_.runtime_dir;
+        no.log_dir = cfg_.log_dir;
+        no.watchdog = cfg_.watchdog;
+        no.ping_interval_ms = cfg_.ping_interval_ms;
+        std::shared_ptr<IShioajiTransport> made = std::make_shared<native::NativeShioajiTransport>(std::move(no), clock_);
+        auto hello = made->start();
+        if (!hello) {
+            made->stop();
+            return tl::unexpected(core::text::sanitize_utf8(hello.error()));
+        }
+        slot = made;
+        return slot;
+    }
     SupervisorOptions o;
     o.process.tier = tier;
     o.process.python = cfg_.python;
@@ -108,7 +138,7 @@ tl::expected<std::shared_ptr<SidecarSupervisor>, std::string> BrokerFactory::ens
     }
     o.watchdog = cfg_.watchdog;
     o.ping_interval_ms = cfg_.ping_interval_ms;
-    auto made = std::make_shared<SidecarSupervisor>(o, clock_);
+    std::shared_ptr<IShioajiTransport> made = std::make_shared<SidecarSupervisor>(o, clock_);
     auto hello = made->start();
     if (!hello) {
         made->stop();  // nobody else ever saw it
@@ -157,7 +187,7 @@ tl::expected<std::shared_ptr<IBroker>, std::string> BrokerFactory::shared_broker
         if (creds->simulation != (tier == SidecarTier::Sim)) {
             return tl::unexpected(std::string("account mode does not match its sidecar tier (live / sim isolation)"));
         }
-        auto sc = ensure_sidecar(tier);
+        auto sc = ensure_transport(tier);
         if (!sc) return tl::unexpected(sc.error());
         const core::Market mkt = tw ? core::Market::TW : core::Market::US;
         // D05-P1-2: strict data-plane isolation between Live and Sim sidecar adapters

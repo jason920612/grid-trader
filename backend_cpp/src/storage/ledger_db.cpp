@@ -1,6 +1,8 @@
 // GridTrader route C - account ledger, part 1: open + migrations, kv / settings, pools, bots, signals, orders,
 // fills (see ledger_db.hpp).  SQL text mirrors backend/database.py statement for statement.
+#include "storage/execution_order.hpp"
 #include "storage/ledger_db.hpp"
+#include "storage/fill_attribution.hpp"
 
 #include "core/crypto.hpp"
 #include "core/text.hpp"
@@ -143,6 +145,15 @@ std::optional<std::string> LedgerDb::get_kv(const std::string& key) {
     SqliteStmt st = db_->prepare("SELECT value FROM kv_store WHERE key = ?");
     st.bind_text(1, key);
     return st.step() ? std::optional<std::string>(st.col_text(0)) : std::nullopt;
+}
+
+std::optional<std::pair<std::string, std::string>> LedgerDb::get_kv_with_updated_at(const std::string& key) {
+    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!db_) return std::nullopt;
+    SqliteStmt st = db_->prepare("SELECT value, updated_at FROM kv_store WHERE key = ?");
+    st.bind_text(1, key);
+    if (!st.step()) return std::nullopt;
+    return std::make_pair(st.col_text(0), st.col_text(1));
 }
 
 void LedgerDb::set_kv(const std::string& key, const std::string& value, const std::string& now_iso) {
@@ -435,13 +446,27 @@ SafeList<OrderRecord> LedgerDb::query_orders_safe(const std::string& sql, const 
 }
 
 // ------------------------------------------------------------------------------------------------------ orders
+namespace {
+// LIMIT applies only to the recent window. One predicate also returns unresolved
+// history, with each order appearing once even when it belongs to both sets.
+const std::string kOrderWindow =
+    " FROM orders WHERE id IN (SELECT id FROM orders ORDER BY created_at DESC, rowid DESC LIMIT ?) "
+    "OR status IN (" + std::string(kReservedStatuses) + ") "
+    "OR (CASE WHEN json_valid(data) THEN json_extract(data, '$.tentative_fill_price') END) IN (1,'true') "
+    "ORDER BY created_at DESC, rowid DESC";
+}
+
 std::vector<OrderRecord> LedgerDb::list_orders(std::int64_t limit) {
-    return query_models<OrderRecord>("SELECT data FROM orders ORDER BY created_at DESC LIMIT " + std::to_string(limit),
-                                     {}, codec::decode_order);
+    return list_recent_and_unresolved_orders(limit);
+}
+
+std::vector<OrderRecord> LedgerDb::list_recent_and_unresolved_orders(std::int64_t limit) {
+    return query_models<OrderRecord>(std::string("SELECT data") + kOrderWindow,
+                                     {std::to_string(limit)}, codec::decode_order);
 }
 
 SafeList<OrderRecord> LedgerDb::list_orders_safe(std::int64_t limit) {
-    return query_orders_safe("SELECT id, symbol, status, data FROM orders ORDER BY created_at DESC LIMIT " + std::to_string(limit), {});
+    return query_orders_safe(std::string("SELECT id, symbol, status, data") + kOrderWindow, {std::to_string(limit)});
 }
 
 std::vector<OrderRecord> LedgerDb::list_open_orders() {
@@ -455,15 +480,30 @@ SafeList<OrderRecord> LedgerDb::list_open_orders_safe() {
         std::string("SELECT id, symbol, status, data FROM orders WHERE status IN (") + kOpenStatuses + ") ORDER BY created_at ASC", {});
 }
 
-std::vector<OrderRecord> LedgerDb::list_reserved_orders() {
-    return query_models<OrderRecord>(std::string("SELECT data FROM orders WHERE status IN (") + kReservedStatuses +
-                                         ") ORDER BY created_at ASC",
-                                     {}, codec::decode_order);
+namespace {
+std::string reserved_filter(bool include_unbooked) {
+    // Either cumulative observation can retain a terminal order. Invalid observations must retain the lock.
+    static const std::string base = std::string(" FROM orders WHERE status IN (") + kReservedStatuses + ")";
+    static const std::string exposure = base + R"sql(
+        OR id IN (
+            SELECT o.id FROM kv_store k JOIN orders o ON o.id = substr(k.key, instr(k.key, ':') + 1)
+            WHERE (k.key GLOB 'cancel_observed_qty:*' OR k.key GLOB 'cancel_observed_qty_e8:*')
+              AND o.status IN ('cancelled','expired','rejected','filled')
+              AND CASE WHEN k.value IS NULL OR k.value = '' OR k.value GLOB '*[^0-9]*' THEN 1
+                       WHEN json_valid(o.data) THEN
+                    CAST(k.value AS INTEGER) > COALESCE(CAST(json_extract(o.data, '$.filled_quantity') AS INTEGER), 0)
+                        * CASE WHEN k.key GLOB 'cancel_observed_qty_e8:*' THEN )sql" +
+        std::to_string(core::Ratio::kScale) + " ELSE 1 END ELSE 1 END)";
+    return (include_unbooked ? exposure : base) + " ORDER BY created_at ASC";
+}
+}  // namespace
+
+std::vector<OrderRecord> LedgerDb::list_reserved_orders(bool include_unbooked) {
+    return query_models<OrderRecord>("SELECT data" + reserved_filter(include_unbooked), {}, codec::decode_order);
 }
 
-SafeList<OrderRecord> LedgerDb::list_reserved_orders_safe() {
-    return query_orders_safe(
-        std::string("SELECT id, symbol, status, data FROM orders WHERE status IN (") + kReservedStatuses + ") ORDER BY created_at ASC", {});
+SafeList<OrderRecord> LedgerDb::list_reserved_orders_safe(bool include_unbooked) {
+    return query_orders_safe("SELECT id, symbol, status, data" + reserved_filter(include_unbooked), {});
 }
 
 std::vector<OrderRecord> LedgerDb::list_needs_review_orders(const std::optional<std::string>& bot_id) {
@@ -497,8 +537,16 @@ std::optional<OrderRecord> LedgerDb::get_order_by_id(const std::string& id) {
 
 std::optional<OrderRecord> LedgerDb::get_order_by_broker_id(const std::string& broker_order_id) {
     if (broker_order_id.empty()) return std::nullopt;
-    return first(query_models<OrderRecord>("SELECT data FROM orders WHERE broker_order_id = ? LIMIT 1",
-                                           {broker_order_id}, codec::decode_order));
+    return first(query_models<OrderRecord>(
+        "SELECT data FROM orders WHERE broker_order_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        {broker_order_id}, codec::decode_order));
+}
+
+std::vector<OrderRecord> LedgerDb::list_orders_by_broker_id(const std::string& broker_order_id) {
+    if (broker_order_id.empty()) return {};
+    return query_models<OrderRecord>(
+        "SELECT data FROM orders WHERE broker_order_id = ? ORDER BY created_at DESC, rowid DESC",
+        {broker_order_id}, codec::decode_order);
 }
 
 std::optional<OrderRecord> LedgerDb::find_order_by_comp_id(const std::string& comp_id) {
@@ -518,7 +566,7 @@ std::optional<OrderRecord> LedgerDb::find_order_by_idempotency_key(const std::st
         {clean}, codec::decode_order));
 }
 
-OrderRecord LedgerDb::save_order(const OrderRecord& o) {
+OrderRecord LedgerDb::save_order(const OrderRecord& o, bool keep_deferred_t1) {
     require_writable("save_order");
     const std::string data = codec::order_to_text(o);
     (void)codec::order_from_text(data);
@@ -533,6 +581,10 @@ OrderRecord LedgerDb::save_order(const OrderRecord& o) {
     st.bind_text(5, o.symbol).bind_text(6, core::to_string(o.status));
     codec::bind_real(st, 7, o.notional_usd.raw(), Money::kDecimals);
     st.bind_text(8, data).bind_text(9, o.created_at).run();
+    if (!keep_deferred_t1 && o.leg_type == LegType::ManualBot && o.action == core::Action::Sell &&
+        (o.user_cancel_requested || o.cancel_attempts || o.status == core::OrderStatus::CancelPending ||
+         o.status == core::OrderStatus::Cancelled || o.status == core::OrderStatus::Rejected || o.status == core::OrderStatus::Expired))
+        delete_kv("deferred_t1_plan:" + o.id);
     tx.commit();
     return o;
 }
@@ -543,25 +595,34 @@ bool LedgerDb::delete_order(const std::string& id) {
     SqliteTx tx(db());
     db_->prepare("DELETE FROM orders WHERE id = ? AND status = 'pending_submit'").bind_text(1, id).run();
     const bool removed = db_->changes() > 0;
+    if (removed) delete_kv("deferred_t1_plan:" + id);
     tx.commit();
     return removed;
 }
 
 bool LedgerDb::record_order_fill(const OrderFill& f) {
     require_writable("record_order_fill");
+    if (f.fee_usd.is_negative()) throw std::invalid_argument("fee_usd must be >= 0");
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     SqliteTx tx(db());
     SqliteStmt st = db_->prepare(
-        "INSERT OR IGNORE INTO order_fills(id, order_id, broker_order_id, symbol, action, delta_qty, cum_filled_qty, "
-        "fill_price, notional_usd, fee_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        "INSERT INTO order_fills(id, order_id, broker_order_id, symbol, action, delta_qty, cum_filled_qty, "
+        "fill_price, notional_usd, fee_usd, created_at, owned_qty, excess_qty, excess_cash_delta, deal_seq) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(order_id, cum_filled_qty) DO NOTHING");
     st.bind_text(1, f.id.empty() ? "fill-" + random_hex(10) : f.id).bind_text(2, f.order_id);
     st.bind_text(3, f.broker_order_id).bind_text(4, f.symbol).bind_text(5, f.action);
     st.bind(6, f.delta_qty.count()).bind(7, f.cum_filled_qty.count());
     codec::bind_real(st, 8, f.fill_price.raw(), Px::kDecimals);  // round(fill_price, 4): Px is exact at 4 dp
     codec::bind_real(st, 9, core::round_to(f.notional_usd, 2, core::Round::HalfEven).raw(), Money::kDecimals);
     codec::bind_real(st, 10, core::round_to(f.fee_usd, 2, core::Round::HalfEven).raw(), Money::kDecimals);
+    bind_attribution(st, 12, f);
+    st.bind_opt_text(15, f.deal_seq && !f.deal_seq->empty() ? f.deal_seq : std::nullopt);
     st.bind_text(11, f.created_at).run();
     const bool inserted = db_->changes() == 1;
+    if (!inserted && !db_->prepare("SELECT 1 FROM order_fills WHERE order_id=? AND cum_filled_qty=?")
+                           .bind_text(1, f.order_id).bind(2, f.cum_filled_qty.count()).step())
+        throw SqliteError(SQLITE_CONSTRAINT, "Fill insert did not write an execution");
     tx.commit();
     return inserted;
 }
@@ -572,25 +633,48 @@ std::vector<OrderFill> LedgerDb::list_order_fills(const std::string& order_id) {
     if (!db_) return out;
     SqliteStmt st = db_->prepare(
         "SELECT id, order_id, broker_order_id, symbol, action, delta_qty, cum_filled_qty, fill_price, notional_usd, "
-        "fee_usd, created_at FROM order_fills WHERE order_id = ? ORDER BY cum_filled_qty ASC");
+        "fee_usd, created_at" + attribution_columns(*db_) +
+        " FROM order_fills WHERE order_id = ? ORDER BY cum_filled_qty ASC, rowid ASC");
     st.bind_text(1, order_id);
     while (st.step()) {
         OrderFill f{st.col_text(0), st.col_text(1), st.col_text(2), st.col_text(3), st.col_text(4),
                     Shares::of(st.col_int(5)), Shares::of(st.col_int(6)),
                     Px::from_raw(codec::column_real(st, 7, Px::kDecimals, "order_fills.fill_price")),
                     Money::from_raw(codec::column_real(st, 8, Money::kDecimals, "order_fills.notional_usd")),
-                    Money::from_raw(codec::column_real(st, 9, Money::kDecimals, "order_fills.fee_usd")), st.col_text(10)};
+                    read_fill_fee(st, 9), st.col_text(10)};
+        read_attribution(st, 11, f);
         out.push_back(std::move(f));
     }
     return out;
 }
 
-Money LedgerDb::monthly_traded_volume(const std::string& ym, const std::optional<std::string>& exclude) {
+Money LedgerDb::monthly_traded_volume(const std::string& ym_in, const std::optional<std::string>& exclude,
+                                      const std::optional<std::string>& as_of_order_id) {
     const std::lock_guard<std::recursive_mutex> lock(mutex_);
     Money total;
     if (!db_) return total;
-    // M5: the exact memo (see VolumeMemo) - only outside a transaction, keyed on every write this file has seen
-    const bool memo_ok = !db_->in_transaction();
+    const bool has_as_of = as_of_order_id.has_value() && !as_of_order_id->empty();
+    std::string ym = ym_in;
+    std::optional<std::string> ref_ts;
+    if (has_as_of) {
+        const auto fills = list_order_fills(*as_of_order_id);
+        if (!fills.empty()) {
+            ym = fills.front().created_at.substr(0, 7);
+            for (const auto& row : monthly_fee_slices(ym)) {
+                if (row.fill_id == fills.front().id) break;
+                if (row.order_id != exclude.value_or("")) total += row.gross;
+            }
+            return core::round_to(total, 2, core::Round::HalfEven);
+        }
+        auto q = db_->prepare("SELECT created_at FROM orders WHERE id = ?");
+        q.bind_text(1, *as_of_order_id);
+        if (q.step() && !q.col_text(0).empty()) {
+            ref_ts = q.col_text(0);
+            if (ref_ts->size() >= 7) ym = ref_ts->substr(0, 7);
+        }
+    }
+    // M5: the exact memo (see VolumeMemo) - only outside a transaction and without point-in-time filter
+    const bool memo_ok = !db_->in_transaction() && !has_as_of;
     std::int64_t changes = -1;
     std::int64_t version = -1;
     if (memo_ok) {
@@ -604,16 +688,33 @@ Money LedgerDb::monthly_traded_volume(const std::string& ym, const std::optional
     }
     const std::string ex = exclude.value_or("");
     const bool has_ex = exclude.has_value() && !ex.empty();
-    const std::string fills_sql = std::string("SELECT notional_usd FROM order_fills WHERE substr(created_at, 1, 7) = ?") +
-                                  (has_ex ? " AND order_id != ?" : "");
-    const std::string legacy_sql =
-        std::string("SELECT notional_usd FROM orders WHERE status IN ('filled', 'partially_filled') AND "
-                    "substr(created_at, 1, 7) = ?") +
-        (has_ex ? " AND id != ?" : "") + " AND id NOT IN (SELECT DISTINCT order_id FROM order_fills)";
-    for (const std::string& sql : {fills_sql, legacy_sql}) {
-        SqliteStmt st = db_->prepare(sql);
-        st.bind_text(1, ym);
-        if (has_ex) st.bind_text(2, ex);
+    {
+        std::string fills_sql = "SELECT notional_usd FROM order_fills WHERE substr(created_at, 1, 7) = ?";
+        if (has_ex) fills_sql += " AND order_id != ?";
+        if (ref_ts) {
+            fills_sql += " AND created_at < ?";
+        }
+        SqliteStmt st = db_->prepare(fills_sql);
+        int idx = 1;
+        st.bind_text(idx++, ym);
+        if (has_ex) st.bind_text(idx++, ex);
+        if (ref_ts) {
+            st.bind_text(idx++, *ref_ts);
+        }
+        while (st.step()) total += Money::from_raw(codec::column_real(st, 0, Money::kDecimals, "notional_usd"));
+    }
+    {
+        std::string legacy_sql =
+            "SELECT notional_usd FROM orders WHERE status IN ('filled', 'partially_filled') AND "
+            "substr(created_at, 1, 7) = ?";
+        if (has_ex) legacy_sql += " AND id != ?";
+        if (ref_ts) legacy_sql += " AND created_at < ?";
+        legacy_sql += " AND id NOT IN (SELECT DISTINCT order_id FROM order_fills)";
+        SqliteStmt st = db_->prepare(legacy_sql);
+        int idx = 1;
+        st.bind_text(idx++, ym);
+        if (has_ex) st.bind_text(idx++, ex);
+        if (ref_ts) st.bind_text(idx++, *ref_ts);
         while (st.step()) total += Money::from_raw(codec::column_real(st, 0, Money::kDecimals, "notional_usd"));
     }
     total = core::round_to(total, 2, core::Round::HalfEven);

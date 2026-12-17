@@ -3,6 +3,7 @@
 
 #include "api/dto.hpp"
 #include "core/crypto.hpp"
+#include "engine/review_resolution.hpp"
 #include "storage/idempotency.hpp"
 
 #include <exception>
@@ -57,13 +58,13 @@ WriteGuard::Slot::~Slot() {
 std::shared_ptr<WriteGuard::Slot> WriteGuard::acquire(core::BrokerType account, const std::optional<std::string>& key) {
     const std::lock_guard<std::mutex> lock(mu_);
     if (key && keys_.count({account, *key}) != 0) {
-        throw HttpError(409, "相同請求（X-Idempotency-Key）仍在處理中，請先檢查歷史委託紀錄，切勿重複送單");
+        throw HttpError(409, std::string("相同操作仍在處理中，請先重新整理並核對本機帳款與委託紀錄，切勿重複操作"),
+                        {Header{"X-Idempotency-State", "processing"}});
     }
     int& n = inflight_[account];
     if (n >= kMaxInflightPerAccount) {
-        throw HttpError(503,
-                        "帳號 " + std::string(core::to_string(account)) +
-                            " 寫入佇列忙碌或券商連線異常（不影響其他帳號），請先檢查委託狀態後再操作",
+        throw HttpError(503, Json{{"detail", "帳號 " + std::string(core::to_string(account)) +
+                            " 寫入佇列忙碌，本次操作尚未送出，請稍後再試。"}, {"definitely_unsent", true}},
                         {Header{"retry-after", "1"}});
     }
     ++n;
@@ -161,17 +162,47 @@ Json WriteGuard::run(engine::AccountActor& actor, core::BrokerType account, cons
         } catch (...) {
         }
     }
-    const std::string aid(core::to_string(account));
+    if (opts.local_review)
+        throw HttpError(504, "本機帳務核對逾時，入帳結果尚未確認。未向券商送單，請重新整理並核對帳款，勿重複補登。");
     if (opts.unknown_outcome_on_timeout) {
-        throw HttpError(504,
-                        "帳號 " + aid + " 送單／操作逾時（" + seconds_text(timeout) + "s）：結果不明，切勿盲目重複送單！" +
-                            (dto::is_live_account(account) ? "請先檢查歷史委託紀錄與永豐大戶投 App 確認狀態" : "請先檢查歷史委託紀錄確認狀態"),
+        throw HttpError(504, "等待 " + seconds_text(timeout) + " 秒仍未收到回應。委託結果不明，可能已送出。逾時不會解除圈存，請勿重複送單。" +
+                            (dto::is_live_account(account) ? "系統會自動對帳，請先至券商核對掛單和成交。" : "請重新整理委託紀錄。"),
                         {Header{"X-Order-Outcome", "unknown"}});
     }
-    throw HttpError(504, "帳號 " + aid + " 操作逾時（" + seconds_text(timeout) + "s），請先重新整理確認目前狀態");
+    throw HttpError(504, "操作逾時，系統可能仍在處理。請重新整理並核對帳款和委託狀態，勿重複操作。");
 }
 
 Json run_read(engine::AccountActor& actor, core::BrokerType account, StrandFn fn, std::int64_t timeout_ms) {
+    // 2026-12-15 live-incident fix: cancel unstarted read lambdas on HTTP timeout so bursts of timed-out
+    // GET /api/dashboard calls NEVER execute back-to-back zombie renders on the trading strand!
+    struct ReadState {
+        std::atomic<bool> cancelled{false};
+        std::promise<Json> prom;
+    };
+    auto st = std::make_shared<ReadState>();
+    std::future<Json> fut = st->prom.get_future();
+    actor.post_async([st, fn = std::move(fn)](engine::EngineContext& ctx, engine::OrderGateway& gw) {
+        if (st->cancelled.load(std::memory_order_acquire)) return;
+        try {
+            st->prom.set_value(fn(ctx, gw));
+        } catch (...) {
+            st->prom.set_exception(std::current_exception());
+        }
+    });
+    if (fut.wait_for(std::chrono::milliseconds(timeout_ms)) == std::future_status::ready) {
+        try {
+            return fut.get();
+        } catch (const std::future_error& e) {
+            rethrow_broken(e, account);
+        }
+    }
+    st->cancelled.store(true, std::memory_order_release);
+    throw HttpError(503, "帳號 " + std::string(core::to_string(account)) + " 讀取逾時（" + seconds_text(timeout_ms) +
+                             "s，不影響下單與其他帳號），請稍後重新整理");
+}
+
+Json run_read_uncancellable(engine::AccountActor& actor, core::BrokerType account, StrandFn fn, std::int64_t timeout_ms) {
+    // H01: urgent safety operations (single-account Kill Switch cancel sweep) MUST execute even if HTTP times out!
     auto prom = std::make_shared<std::promise<Json>>();
     std::future<Json> fut = prom->get_future();
     actor.post_async([prom = std::move(prom), fn = std::move(fn)](engine::EngineContext& ctx, engine::OrderGateway& gw) {
@@ -188,8 +219,8 @@ Json run_read(engine::AccountActor& actor, core::BrokerType account, StrandFn fn
             rethrow_broken(e, account);
         }
     }
-    throw HttpError(503, "帳號 " + std::string(core::to_string(account)) + " 讀取逾時（" + seconds_text(timeout_ms) +
-                             "s，不影響下單與其他帳號），請稍後重新整理");
+    throw HttpError(503, "帳號 " + std::string(core::to_string(account)) + " 緊急指令等待逾時（" + seconds_text(timeout_ms) +
+                             "s，背景仍持續執行中）");
 }
 
 // --------------------------------------------------------------------------------------------- replay cache
@@ -199,30 +230,49 @@ std::string request_fingerprint(const HttpRequest& req) {
     return core::crypto::hex_encode(core::crypto::ByteView(d.data(), d.size()));
 }
 
-bool WriteGuard::replay_seen(storage::LedgerDb& ledger, const std::string& key, const HttpRequest& req) {
+bool WriteGuard::replay_seen(storage::LedgerDb& ledger, const std::string& key, const HttpRequest& req,
+                             const std::string& review_digest) {
     const auto stored = storage::get_idempotency_result(ledger, replay_kv_key(key));
     if (!stored || !stored->is_object()) return false;
+    if (stored->contains("status") && stored->at("status") == "reversed") throw HttpError(409, engine::kReversedReview);
     const std::string fp = stored->value("request_sha256", std::string());
-    if (fp != request_fingerprint(req)) {
+    if (!review_digest.empty()) {
+        const auto target = ledger.get_order_by_id(stored->value("order_id", ""));
+        if (!target || fp != review_digest || !stored->contains("target_revision") ||
+            !stored->contains("result_revision") || stored->at("result_revision") != engine::review_revision(*target))
+            throw HttpError(409, "本機帳務核對內容或委託狀態已變更，本次未更動帳款。請重新整理並核對成交後再操作。");
+    } else if (fp != request_fingerprint(req)) {
         throw HttpError(409, "此 X-Idempotency-Key 已用於內容不同的請求，請勿重複使用識別碼（請重新整理頁面後再送出）");
     }
     return true;
 }
 
 void WriteGuard::replay_store(storage::LedgerDb& ledger, const std::string& key, const HttpRequest& req,
-                              const HttpResponse& resp, const std::string& now_iso) {
+                              const HttpResponse& resp, const std::string& now_iso, const std::string& review_digest) {
     if (resp.status < 200 || resp.status >= 300) return;
     Json payload = Json::object();
     payload["method"] = req.method;
     payload["path"] = req.path;
-    payload["request_sha256"] = request_fingerprint(req);
+    if (review_digest.empty()) payload["request_sha256"] = request_fingerprint(req);
+    else {
+        // Copy both revisions from the atomic ledger commit, never a later order snapshot.
+        const auto commit = storage::get_idempotency_result(ledger, key);
+        if (!commit || commit->value("kind", "") != "resolve_review" ||
+            commit->value("request_sha256", "") != review_digest) return;
+        for (const auto* field : {"request_sha256", "order_id", "target_revision", "result_revision"})
+            payload[field] = commit->at(field);
+    }
     payload["status"] = resp.status;
     try {
         payload["response"] = codec::parse_json(resp.body);
     } catch (const codec::CodecError&) {
         return;  // only JSON bodies are replayable
     }
-    storage::save_idempotency_result(ledger, replay_kv_key(key), payload, now_iso);
+    ledger.atomic([&] {
+        const auto old = storage::get_idempotency_result(ledger, replay_kv_key(key));
+        if (old && old->contains("status") && old->at("status") == "reversed") return;
+        storage::save_idempotency_result(ledger, replay_kv_key(key), payload, now_iso);
+    });
 }
 
 }  // namespace gt::api

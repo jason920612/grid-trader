@@ -35,6 +35,8 @@ std::string_view to_string(BrokerErrorCode v) noexcept {
         case BrokerErrorCode::RateLimited: return "rate_limited";
         case BrokerErrorCode::OutcomeUnknown: return "outcome_unknown";
         case BrokerErrorCode::ClosingAuctionRestricted: return "closing_auction_restricted";
+        case BrokerErrorCode::BrokerUnhealthy: return "broker_unhealthy";
+        case BrokerErrorCode::KillSwitch: return "kill_switch";
     }
     return "";
 }
@@ -84,12 +86,17 @@ core::Money fee_2dp(core::Money gross, core::Ratio pct) {
 }
 
 bool DispositionInfo::needs_prepay(core::Shares qty) const noexcept {
+    return needs_prepay_with_daily(qty, qty);
+}
+
+bool DispositionInfo::needs_prepay_with_daily(core::Shares single_qty, core::Shares daily_total_qty) const noexcept {
     if (!active()) return false;
     if (prepay_ratio.is_positive()) return true;
-    const std::int64_t q = qty.count() > 0 ? qty.count() : 0;
+    const std::int64_t sq = single_qty.count() > 0 ? single_qty.count() : 0;
+    const std::int64_t dq = daily_total_qty.count() > 0 ? daily_total_qty.count() : 0;
     // lots = q / 1000 > cap  <=>  q > cap * 1000 (exact)
-    if (max_lots_single_order > 0 && q > max_lots_single_order * 1000) return true;
-    return max_lots_total_orders > 0 && q > max_lots_total_orders * 1000;
+    if (max_lots_single_order > 0 && sq > max_lots_single_order * 1000) return true;
+    return max_lots_total_orders > 0 && dq > max_lots_total_orders * 1000;
 }
 
 CaStatus ca_status_fields(std::optional<std::int64_t> expire_utc_ms, bool expired_flag, std::int64_t now_utc_ms) {

@@ -1,5 +1,6 @@
 // GridTrader route C - M4-B Taiwan corporate-action guard (see corp_action_check.hpp).
 #include "engine/corp_action_check.hpp"
+#include "engine/corp_action_recovery.hpp"
 
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
@@ -58,36 +59,8 @@ void persist_scaling(EngineContext& ctx, const DayState& st, const std::vector<s
     save_day_set(ctx, kCorpCheckedKv, st.today, done);
 }
 
-// M5-Fix P1-D: the broker's daily K-bar close of EXACTLY `prev_d` (the last bar before today; a bar of any other date is
-// refused).  Raw exchange closes: the Yahoo parser reads `indicators.quote.close` (split- but never dividend-adjusted;
-// `adjclose` is never parsed); synthetic / unavailable series are refused.
-std::optional<Px> kbar_close(EngineContext& ctx, const std::string& sym, const std::string& prev_d) {
-    feeds::KbarsResult r;
-    try {
-        r = ctx.broker().get_kbars_with_source(sym, 10, false, false, {});
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
-    if (r.source == feeds::KbarSource::Simulated || r.source == feeds::KbarSource::Unavailable) return std::nullopt;
-    for (auto it = r.bars.rbegin(); it != r.bars.rend(); ++it) {
-        const std::string d = it->time.substr(0, 10);
-        if (d > prev_d) continue;  // today's bar
-        if (d != prev_d || !it->close.is_positive()) return std::nullopt;
-        return r2(it->close);
-    }
-    return std::nullopt;
-}
-
-using CloseMemo = std::map<std::string, std::optional<Px>>;
-
-// The previous trading day's close: the 13:35 record, else (M5-Fix P1-D) that day's K-bar; memoised per check.
-std::optional<Px> previous_close(EngineContext& ctx, const std::string& sym, const std::string& prev_d, CloseMemo& memo) {
-    if (const auto it = memo.find(sym); it != memo.end()) return it->second;
-    std::optional<Px> c = recorded_tw_close(ctx, sym, prev_d);
-    if (!c) c = kbar_close(ctx, sym, prev_d);
-    memo[sym] = c;
-    return c;
-}
+using corp_recovery::CloseMemo;
+using corp_recovery::previous_close;
 
 bool is_overnight_tw(const std::string& created_iso, const core::CivilDate& today_tw) {
     const auto ms = core::parse_iso8601_utc_ms(created_iso, core::NaiveTz::Utc);
@@ -219,25 +192,23 @@ std::optional<Ratio> etf_nav_ratio(EngineContext& ctx, const storage::BotConfig&
 // _apply_etf_bot_ex_dividend: NAV-denominated lines (unfired buy triggers, reference / trailing high, T1 anchor, the
 // Tier 3 line) x the NAV ratio at cents; the cost basis and the NAV-scale avg cost alignment are untouched.  M5-Fix
 // P2-15: scales + saves only - the caller commits it with its markers, then touches and emits the returned event.
-EngineEvent scale_etf_bot_for_ex_dividend(EngineContext& ctx, const std::string& bot_id, Ratio nav_ratio, const std::string& desc) {
-    auto bot = ctx.db().get_bot(bot_id);
-    if (!bot) throw EngineError("找不到機器人");
+EngineEvent scale_etf_bot_for_ex_dividend(EngineContext& ctx, storage::BotConfig& bot, Ratio nav_ratio, const std::string& desc) {
     const auto sc = [&](Px p) {
         if (!p.is_positive()) return p;
         const std::int64_t cents = core::mul_div_or_throw(p.raw(), nav_ratio.raw(), core::checked_mul(Ratio::kScale, 100), core::Round::HalfEven);
         return Px::from_raw(core::checked_mul(cents, 100));
     };
-    for (auto& tr : bot->tranches) {
+    for (auto& tr : bot.tranches) {
         if (tr.status == core::TrancheStatus::Waiting && !tr.etf_fired_date) tr.trigger_price = sc(tr.trigger_price);
     }
-    if (bot->t1_anchor_price) bot->t1_anchor_price = sc(*bot->t1_anchor_price);
-    bot->reference_high = sc(bot->reference_high);
-    bot->trailing_high_price = sc(bot->trailing_high_price);
-    if (bot->tp_tiers.size() >= 3 && bot->tp_tiers[2].target_price) bot->tp_tiers[2].target_price = sc(*bot->tp_tiers[2].target_price);
-    ctx.db().save_bot(*bot, ctx.now_iso());
-    Json p{{"bot_id", bot->id}, {"bot_name", bot->name}, {"symbol", bot->symbol},
+    if (bot.t1_anchor_price) bot.t1_anchor_price = sc(*bot.t1_anchor_price);
+    bot.reference_high = sc(bot.reference_high);
+    bot.trailing_high_price = sc(bot.trailing_high_price);
+    if (bot.tp_tiers.size() >= 3 && bot.tp_tiers[2].target_price) bot.tp_tiers[2].target_price = sc(*bot.tp_tiers[2].target_price);
+    ctx.db().save_bot(bot, ctx.now_iso());
+    Json p{{"bot_id", bot.id}, {"bot_name", bot.name}, {"symbol", bot.symbol},
            {"ratio", storage::codec::raw_to_json(core::mul_div_or_throw(nav_ratio.raw(), 1'000'000, Ratio::kScale, core::Round::HalfEven), 6)},
-           {"reason", "自組 ETF 機器人 " + bot->name + " 成分股 " + desc + " 今日除息：合成淨值係數 " + fmt_ratio4(nav_ratio) +
+           {"reason", "自組 ETF 機器人 " + bot.name + " 成分股 " + desc + " 今日除息：合成淨值係數 " + fmt_ratio4(nav_ratio) +
                       "，已將未觸發買點、移動停利高點與錨點等比換算，帳務成本不變"}};
     return make_event("ex_dividend_adjusted", std::move(p));
 }
@@ -247,12 +218,7 @@ EngineEvent etf_unknown_buy_pause(EngineContext& ctx, const std::string& bot_id,
     if (!bot) throw EngineError("找不到機器人");
     const std::string note = cash_only ? "成分股 " + desc + " 今日除息，但無法精算合成淨值調整係數"
                                        : "成分股 " + desc + " 參考價異動未列於除權息預告（或預告暫時無法取得）";
-    if (!bot->buy_paused) *bot = halt_bot_buys(ctx, bot_id, note + "，暫停買進待確認");
-    bot->buy_pause_reason = "corporate_action"; bot->corporate_action_note = note;
-    ctx.db().save_bot(*bot, ctx.now_iso());
-    notify_local_buy_reservation_released(ctx);
-    if (bot->total_shares.is_positive()) set_bot_corp_action_exit_freeze(ctx, *bot);  // V-P1-07
-    ctx.touch();
+    corp_recovery::hold_buys(ctx, *bot, note);
     Json p{{"bot_id", bot->id}, {"bot_name", bot->name}, {"symbol", bot->symbol},
            {"reason", "自組 ETF 機器人 " + bot->name + "：" + note +
                       (bot->total_shares.is_positive()
@@ -265,8 +231,9 @@ EngineEvent etf_unknown_buy_pause(EngineContext& ctx, const std::string& bot_id,
 
 // _handle_etf_bot_corporate_actions: any share-count change -> pause the whole bot; any unannounced change -> buy
 // pause; only pure cash dividends -> scale the NAV lines by the basket's exact NAV ratio (else a buy pause).
-EngineEvent handle_etf_bot_corporate_actions(EngineContext& ctx, DayState& st, const std::string& bot_id, const EtfActs& acts,
-                                             const std::string& prev_d, CloseMemo& memo) {
+void handle_etf_bot_corporate_actions(EngineContext& ctx, DayState& st, const std::string& bot_id, const EtfActs& acts,
+                                     const std::string& prev_d, CloseMemo& memo, bool incomplete,
+                                     std::set<std::string>& failed, std::vector<EngineEvent>& events) {
     std::string desc;
     bool rights = false, unknown = false;
     const EtfAct* widest = nullptr;
@@ -284,25 +251,42 @@ EngineEvent handle_etf_bot_corporate_actions(EngineContext& ctx, DayState& st, c
             widest = &a;
         }
     }
-    if (rights && widest != nullptr) return pause_for_corporate_action(ctx, bot_id, widest->reference, widest->close, "成分股 " + desc);
-    if (unknown) return etf_unknown_buy_pause(ctx, bot_id, desc, false);
-    const auto bot = ctx.db().get_bot(bot_id);
+    if (rights && widest != nullptr) {
+        events.push_back(pause_for_corporate_action(ctx, bot_id, widest->reference, widest->close, "成分股 " + desc));
+        return;
+    }
+    auto bot = ctx.db().get_bot(bot_id);
     if (!bot) throw EngineError("找不到機器人");
-    const auto nav_ratio = etf_nav_ratio(ctx, *bot, acts, prev_d, memo);
-    if (!nav_ratio) return etf_unknown_buy_pause(ctx, bot_id, desc, true);
+    const auto nav_ratio = unknown || incomplete ? std::nullopt : etf_nav_ratio(ctx, *bot, acts, prev_d, memo);
+    if (!nav_ratio) {
+        // Retry the whole affected basket together. Never omit an Unknown leg
+        // from the next NAV calculation just because it was already announced.
+        for (const auto& [sym, act] : acts) failed.insert(sym);
+        const auto notice = "etf:" + bot_id;
+        if (!st.unknown.contains(notice)) {
+            events.push_back(etf_unknown_buy_pause(ctx, bot_id, desc, !unknown));
+            st.unknown.insert(notice);
+            save_day_set(ctx, kCorpUnknownKv, st.today, st.unknown);
+        }
+        return;
+    }
     // M5-Fix P2-15: the NAV scaling and its "scaled today" markers commit together (no broker I/O inside)
     std::vector<std::string> pairs;
     for (const auto& [sym, a] : acts) pairs.push_back(bot_id + "|" + sym);
-    std::optional<EngineEvent> ev;
+    std::vector<EngineEvent> adjusted;
     ctx.db().atomic([&] {
-        ev = scale_etf_bot_for_ex_dividend(ctx, bot_id, *nav_ratio, desc);
+        adjusted.clear();
+        auto updated = *bot;
+        adjusted.push_back(scale_etf_bot_for_ex_dividend(ctx, updated, *nav_ratio, desc));
+        corp_recovery::recover(ctx, updated, adjusted);
         persist_scaling(ctx, st, pairs, {});
     });
     st.scaled.insert(pairs.begin(), pairs.end());
-    clear_bot_corp_action_exit_freeze(ctx, *bot);  // V-P1-07: NAV lines scaled -> lift this bot's exit freeze only
     ctx.touch();
-    ctx.emit_and_notify(*ev);
-    return *ev;
+    for (auto& ev : adjusted) {
+        ctx.emit_and_notify(ev);
+        events.push_back(std::move(ev));
+    }
 }
 
 EngineEvent scale_for_ex_dividend(EngineContext& ctx, storage::BotConfig& bot, Px reference, Px close) {
@@ -429,6 +413,7 @@ void handle_plain_owners(EngineContext& ctx, DayState& st, const std::vector<std
                     auto bot = ctx.db().get_bot(id);
                     if (!bot) continue;
                     evs.push_back(scale_for_ex_dividend(ctx, *bot, ref, close));
+                    corp_recovery::recover(ctx, *bot, evs);
                     pairs.push_back(id + "|" + sym);
                 }
                 persist_scaling(ctx, st, pairs, mark_done ? sym : std::string());
@@ -439,9 +424,6 @@ void handle_plain_owners(EngineContext& ctx, DayState& st, const std::vector<std
             for (auto& ev : evs) {
                 ctx.emit_and_notify(ev);
                 events.push_back(std::move(ev));
-            }
-            for (const auto& id : ids) {
-                if (const auto b = ctx.db().get_bot(id)) clear_bot_corp_action_exit_freeze(ctx, *b);
             }
             clear_corp_action_exit_freeze(ctx, sym);  // M5-Fix P1-D + V-P1-07: all bots on symbol scaled
             return;
@@ -626,7 +608,7 @@ std::optional<Px> recorded_tw_close(EngineContext& ctx, const std::string& symbo
 const std::optional<market::ExRightsSchedule>& ex_rights_schedule(EngineContext& ctx, const std::string& today_iso) {
     auto& c = ctx.runtime().ex_rights;
     const std::int64_t now_m = ctx.mono_ms();
-    const bool stale_fail = !c.data && (!c.fail_mono_ms || now_m - *c.fail_mono_ms >= 600'000);
+    const bool stale_fail = c.fail_mono_ms && now_m - *c.fail_mono_ms >= 600'000;
     if (!c.fetched || c.date != today_iso || stale_fail) {
         try {
             c.data = ctx.runtime().ex_rights_fetcher ? ctx.runtime().ex_rights_fetcher() : std::nullopt;
@@ -675,6 +657,7 @@ std::vector<EngineEvent> check_tw_corporate_actions(EngineContext& ctx) {
             try { ref = ctx.broker().get_reference_price(sym).value_or(Px{}); } catch (const std::exception&) { ref = Px{}; }
             const auto close = ref.is_positive() ? previous_close(ctx, sym, prev_d, memo) : std::nullopt;
             if (!ref.is_positive() || !close) {
+                failed.insert(sym);
                 // P1-2: missing ref/prev_close on overnight live/sim TW owners fails CLOSED until verified!
                 if (!ctx.profile().paper && !ctx.db().read_only() && owners.overnight.count(sym) != 0) {
                     try { ctx.db().set_kv("corp_action_pending_verify:" + core::text::ascii_upper(sym), st.today, ctx.now_iso()); } catch (const std::exception&) {}
@@ -691,18 +674,21 @@ std::vector<EngineEvent> check_tw_corporate_actions(EngineContext& ctx) {
             }
             const auto& schedule = ex_rights_schedule(ctx, st.today);
             const auto kind = effective_corporate_action_kind(market::classify_corporate_action(sym, st.today, schedule), ref, *close);
-            // M5-Fix P1-D: an "unknown" read off a FAILED schedule fetch is retried (not marked checked) until it answers
-            const bool final = kind != core::CorpActionKind::Unknown || schedule.has_value();
+            // A partial schedule can be filled in later. Reuse the failed-fetch
+            // backoff so an unlisted constituent does not stay frozen all day.
+            const bool final = kind != core::CorpActionKind::Unknown;
+            auto& retry = ctx.runtime().ex_rights.fail_mono_ms;
+            if (!final && !retry) retry = ctx.mono_ms();
             const auto etf_it = owners.etf.find(sym);
             const bool etf_owned = etf_it != owners.etf.end();
             const bool prot_owned = owners.prot.count(sym) != 0;
-            if (kind == core::CorpActionKind::Unknown) unknown_now.insert(sym);
             if (const auto it = owners.plain.find(sym); it != owners.plain.end()) {
                 handle_plain_owners(ctx, st, it->second, sym, kind, ref, *close, final && !etf_owned && !prot_owned, events);
             }
             if (prot_owned) {
                 handle_prot_owner(ctx, st, sym, kind, ref, *close, final && !etf_owned, events);
             }
+            if (!final) unknown_now.insert(sym);  // plain/protection notices succeeded, independently of ETF retries
             if (etf_owned) {
                 for (const auto& id : etf_it->second) {
                     if (etf_actions.count(id) == 0) etf_order.push_back(id);
@@ -717,16 +703,21 @@ std::vector<EngineEvent> check_tw_corporate_actions(EngineContext& ctx) {
             log_event(core::LogLevel::Error, "corporate_action_check_failed", {{"symbol", sym}, {"error", std::string(e.what())}});
         }
     }
+    std::set<std::string> incomplete;
+    for (const auto& sym : failed) {
+        if (const auto it = owners.etf.find(sym); it != owners.etf.end())
+            incomplete.insert(it->second.begin(), it->second.end());
+    }
     for (const auto& id : etf_order) {
         try {
             if (!ctx.db().get_bot(id)) continue;
             EtfActs acts;
             for (const auto& [sym, a] : etf_actions[id]) {
                 if (st.scaled.count(id + "|" + sym) != 0) continue;  // M5-Fix P2-15: already in this bot's NAV lines today
-                if (a.kind == core::CorpActionKind::Unknown && st.unknown.count(sym) != 0) continue;  // P1-D: handled earlier today
                 acts[sym] = a;
             }
-            if (!acts.empty()) events.push_back(handle_etf_bot_corporate_actions(ctx, st, id, acts, prev_d, memo));
+            if (!acts.empty()) handle_etf_bot_corporate_actions(ctx, st, id, acts, prev_d, memo,
+                                                               incomplete.contains(id), failed, events);
         } catch (const std::exception& e) {
             for (const auto& [sym, a] : etf_actions[id]) failed.insert(sym);
             log_event(core::LogLevel::Error, "corporate_action_etf_bot_failed", {{"bot_id", id}, {"error", std::string(e.what())}});
@@ -736,9 +727,7 @@ std::vector<EngineEvent> check_tw_corporate_actions(EngineContext& ctx) {
         if (failed.count(sym) == 0) newly_done.insert(sym);
     }
     std::set<std::string> unknown_all = st.unknown;
-    for (const auto& sym : unknown_now) {
-        if (failed.count(sym) == 0) unknown_all.insert(sym);
-    }
+    unknown_all.insert(unknown_now.begin(), unknown_now.end());
     if (unknown_all != st.unknown) save_day_set(ctx, kCorpUnknownKv, st.today, unknown_all);
     const std::size_t before = st.done.size();
     st.done.insert(newly_done.begin(), newly_done.end());
@@ -780,12 +769,7 @@ EngineEvent buy_pause_for_unknown_corporate_action(EngineContext& ctx, const std
     if (!bot) throw EngineError("找不到機器人");
     const std::string note = bot->symbol + " 今日參考價 NT$" + fmt2(reference) + " 與前收 NT$" + fmt2(close) + " 不符（係數 " + ratio4(reference, close) +
                              "），未列於除權息預告（或預告暫時無法取得）";
-    if (!bot->buy_paused) *bot = halt_bot_buys(ctx, bot_id, note + "，暫停買進待確認");
-    bot->buy_pause_reason = "corporate_action"; bot->corporate_action_note = note;
-    ctx.db().save_bot(*bot, ctx.now_iso());
-    notify_local_buy_reservation_released(ctx);
-    if (bot->total_shares.is_positive()) set_bot_corp_action_exit_freeze(ctx, *bot);  // V-P1-07
-    ctx.touch();
+    corp_recovery::hold_buys(ctx, *bot, note);
     Json p = bot_payload(*bot, reference, close);
     p["reason"] = note + (bot->total_shares.is_positive()
                               ? "：已暫停買進，並暫時凍結第 3 段移動停利「已武裝 → 出場中」觸發（避免未換算之除權息缺口誤觸停損；TP1／TP2 與已出場單照常），請確認價位後再恢復買進"

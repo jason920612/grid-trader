@@ -203,6 +203,7 @@ HttpResponse kill_switch(AppContext& ctx, const HttpRequest& req, const RoutePar
     Json res = Json::object();
     if (enabled) {
         (void)ctx.latch_kill_now(a);  // layer 1 first (latch + marker, no strand): no new order passes from here on
+        invalidate(ctx, a);           // AG-R10-P2-1: evict pre-kill cached dashboard immediately!
         res["ok"] = true;
         res["account_id"] = aid;
         res["kill_switch"] = true;
@@ -217,7 +218,8 @@ HttpResponse kill_switch(AppContext& ctx, const HttpRequest& req, const RoutePar
             res["error"] = prev.empty() ? msg : prev + "；" + msg;
         };
         try {
-            const Json r = ctx.read(
+            // H01: single-account Kill Switch sweep MUST NEVER be cancelled by HTTP wait timeout!
+            const Json r = ctx.read_uncancellable(
                 a, [](engine::EngineContext& e, engine::OrderGateway&) { return engine::engage_kill_switch(e, "帳號急停啟動，自動撤銷此帳號所有在途掛單釋放圈存資金"); },
                 15'000);
             const bool persisted = r.value("persisted", false);
@@ -243,8 +245,9 @@ HttpResponse kill_switch(AppContext& ctx, const HttpRequest& req, const RoutePar
             append_err("撤單等待逾時（急停已鎖定，背景仍持續撤單）");
         }
     } else {
-        // V-P1-22: route kill-switch UNLOCK through WriteGuard (`ctx.mutate`) so a 503/504 timeout cancels the queued
-        // unlock BEFORE it runs (JobState::phase==2) instead of silently unlocking live trading in the background!
+        // V-P1-22 + H02: route kill-switch UNLOCK through WriteGuard AND bind expected_epoch captured at HTTP receipt
+        // so a newer emergency kill engaged while this unlock was queued can NEVER be undone by a stale unlock!
+        const std::uint64_t unlock_epoch = ctx.actor(a).kill_epoch();
         MutationOptions uo;
         uo.unknown_outcome_on_timeout = false;
         uo.on_late = [&ctx, a](const Json&) {
@@ -252,8 +255,8 @@ HttpResponse kill_switch(AppContext& ctx, const HttpRequest& req, const RoutePar
             ctx.refresh(a);
         };
         try {
-            (void)ctx.mutate(a, uo, [](engine::EngineContext& e, engine::OrderGateway&) {
-                engine::unlock_kill_switch(e);
+            (void)ctx.mutate(a, uo, [unlock_epoch](engine::EngineContext& e, engine::OrderGateway&) {
+                engine::unlock_kill_switch(e, unlock_epoch);
                 e.touch();
                 return Json(true);
             });
@@ -540,40 +543,28 @@ HttpResponse broker_sync(AppContext& ctx, const HttpRequest& req, const RoutePar
         ctx.refresh(a, evs);
     };
     Json res = ctx.mutate(a, o, [](engine::EngineContext& e, engine::OrderGateway&) {
-        Json out = Json::object();
-        // P1-4 + REG-P1-01: never bypass !recovery_complete() on non-paper accounts; attempt full startup recovery first!
-        if (!e.profile().paper && !e.recovery_complete()) {
-            if (e.broker().session_connected_for_recovery()) (void)engine::run_startup_recovery(e);
-            if (!e.recovery_complete()) {
-                out["synced_events"] = Json::array();
-                Json rec = Json::object();
-                rec["last_sync_at"] = e.now_iso();
-                rec["status"] = "unavailable";
-                rec["mismatches"] = Json::array();
-                rec["message"] = "啟動復原尚未完成（可能存在損毀列或券商連線異常），已阻斷同步對帳以防狀態錯亂";
-                out["reconciliation"] = std::move(rec);
-                e.touch();
-                return out;
+        Json out{{"synced_events", Json::array()}};
+        const auto failed = [&](const std::string& message) {
+            out["reconciliation"] = engine::invalidate_reconciliation(e, message);
+            return out;
+        };
+        try {
+            if (!e.profile().paper && !e.recovery_complete()) {
+                if (e.broker().session_connected_for_recovery()) (void)engine::run_startup_recovery(e);
+                if (!e.recovery_complete())
+                    return failed("啟動復原尚未完成，已暫停對帳。請核對券商連線與本機帳本。");
             }
-        }
-        // V-14 + REG-P1-01: pass &sync_had_err so POST /api/broker/sync NEVER runs reconcile / auto_sync after order_settle_failed,
-        // and unlocks any pending strand resync once manual order sync succeeds cleanly!
-        bool sync_had_err = false;
-        const std::int64_t sync_gen = e.broker().session_generation();
-        out["synced_events"] = events_to_json(engine::sync_broker_orders(e, false, false, &sync_had_err));
-        if (!sync_had_err && !e.profile().paper) e.broker().complete_strand_resync(sync_gen);
-        if (sync_had_err && !e.profile().paper) {
-            Json rec = Json::object();
-            rec["last_sync_at"] = e.now_iso();
-            rec["status"] = "unavailable";
-            rec["mismatches"] = Json::array();
-            rec["message"] = "委託同步發生異常或存在損毀紀錄，已暫停庫存與資金對帳（防重複記帳）";
-            out["reconciliation"] = std::move(rec);
-        } else {
+            bool sync_had_err = false;
+            const auto sync_gen = e.broker().session_generation();
+            out["synced_events"] = events_to_json(engine::sync_broker_orders(e, false, false, &sync_had_err));
+            if (sync_had_err && !e.profile().paper)
+                return failed("委託同步發生異常或存在損毀紀錄，已暫停庫存與資金對帳（防重複記帳）");
+            if (!e.profile().paper) e.broker().complete_strand_resync(sync_gen);
             out["reconciliation"] = engine::reconcile_positions(e);
+            return out;
+        } catch (const std::exception&) {
+            return failed("委託同步尚未完成，請重新查詢並核對成交、庫存與帳款。");
         }
-        e.touch();
-        return out;
     });
     if (!res["synced_events"].empty()) ctx.notify_json(a, res["synced_events"]);
     invalidate(ctx, a);

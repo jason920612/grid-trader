@@ -209,7 +209,7 @@ bool AuthService::has_pin_enabled(const storage::AppSettings& s) noexcept {
 
 bool AuthService::is_emergency_kill_engage_request(const HttpRequest& req) noexcept {
     if (req.method != "POST") return false;
-    if (req.path == "/api/accounts/kill-all") return true;
+    if (req.path == "/api/accounts/kill-all") return req.body.size() <= 4096;
     if (req.path != "/api/kill-switch") return false;
     // V-P1-20: require a valid X-Account-Id AND explicit {"enabled": true} so missing-header 428 Oracles
     // and kill-switch disable requests NEVER receive emergency kill rate-limit or priority-lane privileges.
@@ -227,7 +227,21 @@ bool AuthService::is_emergency_kill_engage_request(const HttpRequest& req) noexc
 bool AuthService::allow_kill_priority_dispatch(const HttpRequest& req) {
     if (!is_emergency_kill_engage_request(req)) return false;
     // D07-P2-1: check X-Access-Pin rate-limit / PBKDF2 cap even if a fake X-Session-Token is also attached.
-    const std::string pin(py_strip(req.header("x-access-pin").value_or("")));
+    std::string pin(py_strip(req.header("x-access-pin").value_or("")));
+    crypto::WipeOnExit<std::string> wipe(pin);
+    if (req.path == "/api/accounts/kill-all") {
+        // A first PIN verification stays on the normal worker pool. Never run
+        // PBKDF2 here, and still require the full guard on the dispatch worker.
+        try {
+            const auto s = settings();
+            if (!has_pin_enabled(s)) return true;
+            const std::string token(py_strip(req.header("x-session-token").value_or("")));
+            if (!token.empty() && verify_session(s, token)) return true;
+            return !pin.empty() && !limiter_.is_limited(client_ip(req), mono_ms(), true) && pin_cached_valid(s, pin);
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
     if (!pin.empty()) {
         if (limiter_.is_limited(client_ip(req), mono_ms(), true)) return false;
         if (kill_pbkdf2_inflight_.load(std::memory_order_acquire) >= 1) return false;
@@ -275,19 +289,28 @@ bool AuthService::verify_pin_cached(const storage::AppSettings& s, std::string_v
 std::string AuthService::client_ip(const HttpRequest& req) const {
     const std::string& peer = req.peer_ip;
     if (peer == "127.0.0.1" || peer == "::1" || peer == "localhost") {
-        const std::string trust = core::text::ascii_lower(py_strip(env_("GRIDTRADER_TRUST_CF_HEADER").value_or("")));
-        if (trust == "1" || trust == "true" || trust == "yes") {
+        const auto trusted = [&](const char* key) {
+            const auto value = core::text::ascii_lower(py_strip(env_(key).value_or("")));
+            return value == "1" || value == "true" || value == "yes";
+        };
+        if (trusted("GRIDTRADER_TRUST_CF_HEADER")) {
             const std::string cf(py_strip(req.header("cf-connecting-ip").value_or("")));
             if (!cf.empty()) return cf;
         }
-        const std::string real(py_strip(req.header("x-real-ip").value_or("")));
-        if (!real.empty()) return real;
+        if (trusted("GRIDTRADER_TRUST_REVERSE_PROXY")) {
+            const std::string real(py_strip(req.header("x-real-ip").value_or("")));
+            if (!real.empty()) return real;
+        }
     }
     return peer.empty() ? std::string("unknown") : peer;
 }
 
 GuardResult AuthService::guard(const HttpRequest& req) {
     GuardResult g;
+    if (req.method == "POST" && req.path == "/api/accounts/kill-all" && req.body.size() > 4096) {
+        g.reject = HttpResponse::detail(413, "請求內容過大");
+        return g;
+    }
     storage::AppSettings s;
     try {
         s = settings();

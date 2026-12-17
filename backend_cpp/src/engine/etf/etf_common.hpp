@@ -52,6 +52,7 @@ std::vector<storage::OrderRecord> reserved_orders(EngineContext& ctx, const std:
 std::vector<storage::OrderRecord> tentative_orders(EngineContext& ctx, const std::string& etf_id, const std::string& symbol = {});
 std::vector<storage::QueuedCompensationOrder> active_comps(EngineContext& ctx, const std::string& etf_id,
                                                            const std::string& symbol = {});
+std::int64_t cancellable_remainders(EngineContext& ctx, const std::string& etf_id);
 Shares free_sell_shares(EngineContext& ctx, const storage::CustomEtf& etf, const std::string& symbol,
                         const std::string& exclude_comp_id = {});
 [[nodiscard]] bool reserved_status(core::OrderStatus s) noexcept;  // RESERVED_ORDER_STATUSES
@@ -62,6 +63,15 @@ std::string order_et_date(EngineContext& ctx, const storage::OrderRecord& o);
 QuoteMap fetch_quotes(EngineContext& ctx, const std::vector<std::string>& symbols);
 // Python Quote.price of a usable quote ("" / missing -> nullopt).
 std::optional<Px> usable_price(EngineContext& ctx, const QuoteMap& quotes, const std::string& symbol);
+
+inline std::int64_t share_increment(const AccountProfile& profile, storage::TifType tif) {
+    const bool immediate = tif == storage::TifType::Ioc || tif == storage::TifType::Fok;
+    return profile.tw() && immediate ? Shares::kTwLot : 1;
+}
+
+inline Shares tradable_quantity(Shares qty, std::int64_t increment) {
+    return Shares::of(qty.count() / increment * increment);
+}
 
 // _optimize_tw_legs quantities (TW minimum-cost whole + odd decomposition; US: one leg).
 std::vector<Shares> optimize_tw_legs(EngineContext& ctx, core::Action action, Shares qty, Px limit,

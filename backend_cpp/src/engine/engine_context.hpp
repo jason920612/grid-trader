@@ -71,6 +71,8 @@ struct FeeArgs {
     core::Tif tif{core::Tif::Rod};
     std::optional<core::OrderLot> actual_lot;
     std::optional<Money> monthly_base;  // precomputed monthly_traded_volume (reservation passes)
+    std::optional<Money> gross_override;  // NEW-P0-05: exact cumulative fill gross when exact_avg_fill_price > 4dp
+    std::optional<std::string> as_of_order_id;  // R6-P1-02: point-in-time monthly volume baseline for retroactive corrections
 };
 
 class EngineContext {
@@ -124,7 +126,8 @@ public:
     // _calc_fees: TW compute_tw_order_fees / US compute_order_fees with the month's executed volume.
     FeeQuote calc_fees(core::Action action, Shares qty, Px price, std::string_view symbol, const FeeArgs& args = {},
                        const storage::AppSettings* s = nullptr) const;
-    Money monthly_volume(const std::optional<std::string>& exclude_order_id = std::nullopt) const;
+    Money monthly_volume(const std::optional<std::string>& exclude_order_id = std::nullopt,
+                         const std::optional<std::string>& as_of_order_id = std::nullopt) const;
 
     // get_pools / save_pools with this account's clock.  M5-Fix P1-A: every pool write (each fill - a SELL credits cash -,
     // reverse fill, price correction, cash sync) also clears the cash-block back-off (cash_gate.hpp).

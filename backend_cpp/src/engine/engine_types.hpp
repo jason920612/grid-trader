@@ -172,6 +172,10 @@ void set_status(storage::OrderRecord& o, core::OrderStatus to);
 bool set_tranche_status(storage::TrancheState& t, core::TrancheStatus to) noexcept;
 bool set_tier_status(storage::TakeProfitTierState& t, core::TierStatus to) noexcept;
 
+Money held_gross(const storage::BotConfig& bot);
+Money held_gross(const storage::ManualPosition& pos);
+Money held_gross(const storage::EtfConstituent& row);
+Money gross_after_sale(Money gross, Shares before, Shares sold);
 Json order_json(const storage::OrderRecord& o);
 Json bot_json(const storage::BotConfig& b);
 Json pools_json(const storage::AccountPools& p);

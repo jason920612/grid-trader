@@ -129,6 +129,7 @@ CONTRACTS = {
 US_CONTRACTS = {
     # code: (name, exchange, reference_e4)
     "AAPL": ("Apple", "NASDAQ", 1905000),
+    "MSFT": ("Microsoft", "NASDAQ", 1950000),
     "SMH": ("VanEck Semiconductor ETF", "NASDAQ", 4492200),
     "TSLA": ("Tesla", "NASDAQ", 4140000),
 }
@@ -172,10 +173,13 @@ class FakeBroker:
                        "foreign_trade": False, "settlements_none": False, "us_snapshot_ts_ns": 0,
                        "settlements_failures": [], "settlements_calls": 0, "balance_delay_ms": 0,
                        "order_sync_failures": [],
-                       "us_account_absent": False, "fractional_us_trade": False, "order_sync_delay_ms": 0}
+                       "us_account_absent": False, "fractional_us_trade": False, "order_sync_delay_ms": 0,
+                       "order_place_delay_ms": 0}
         self.place_calls = 0  # every order.place that reached the fake (proves "never re-sent")
         self.login_seq = 0
         self.logins = {}  # sid -> number of fresh SDK logins (a reuse never counts)
+        self.reserved_stocks = {}
+        self.reserve_details = []
 
     # ---- plumbing --------------------------------------------------------------------------------------------
     def methods(self):
@@ -188,6 +192,8 @@ class FakeBroker:
             "quote.snapshots": ("quote", self.quote_snapshots),
             "order.place": ("order", self.order_place), "order.cancel": ("order", self.order_cancel),
             "order.sync": ("order", self.order_sync), "stock.reserve": ("order", self.stock_reserve),
+            "stock.reserve_summary": ("query", self.stock_reserve_summary),
+            "stock.reserve_detail": ("query", self.stock_reserve_detail),
             "account.positions": ("query", self.account_positions),
             "account.balance": ("query", self.account_balance),
             "account.settlements": ("query", self.account_settlements),
@@ -288,10 +294,11 @@ class FakeBroker:
                 reused = False
         for stop in old_subs:
             stop.set()
+        us_acct = None if self.config["us_account_absent"] else dict(US_ACCOUNT)
         if not reused:
             self.sc.emit("evt.session", {"session_id": sid, "kind": "relogin" if relogin else "opened",
-                                         "simulation": simulation, "login_id": login_id})
-        us_acct = None if self.config["us_account_absent"] else dict(US_ACCOUNT)
+                                         "simulation": simulation, "login_id": login_id,
+                                         "stock_account": dict(STOCK_ACCOUNT), "us_account": us_acct})
         accts = [dict(STOCK_ACCOUNT)] + ([us_acct] if us_acct is not None else [])
         return {"session_id": sid, "reused": reused, "relogin": relogin, "login_id": login_id,
                 "simulation": simulation, "accounts": accts,
@@ -426,14 +433,20 @@ class FakeBroker:
         if p_region(params) == "US":
             skip, missing = p_bool(params, "skip_missing", False), []
             with self.lock:
-                ts = self.config["us_snapshot_ts_ns"] or time.time_ns()
+                configured_ts = self.config["us_snapshot_ts_ns"]
+                ts = configured_ts or time.time_ns()
             for code in p_codes(params):
                 if skip and code not in US_CONTRACTS:
                     missing.append(code)
                     continue
                 c = self._us_contract(code)
-                out.append({"code": code, "close": c["reference"], "open": c["reference"], "volume": 0,
-                            "change_rate": "0", "reference": c["reference"], "ts": ts})
+                row = {"code": code, "close": c["reference"], "open": c["reference"], "volume": 0,
+                       "change_rate": "0", "reference": c["reference"], "ts": ts}
+                # The live simulator emits Regular ticks and books at any wall-clock hour.
+                # Leave an injected source timestamp unlabelled to exercise session inference.
+                if not configured_ts:
+                    row["session"] = "Regular"
+                out.append(row)
             return dict({"missing": missing} if skip else {}, snapshots=out)
         for code in p_codes(params):
             c = self._contract(code)
@@ -460,7 +473,8 @@ class FakeBroker:
                                     "time_in_force": o["time_in_force"], "order_lot": o.get("order_lot"),
                                     "order_cond": o.get("order_cond"), "custom_field": o["custom_field"] or "",
                                     "account": dict(account or STOCK_ACCOUNT)},
-                          "status": {"id": oid, "status": status, "msg": msg, "deals": []}}}
+                          "status": {"id": oid, "status": status, "msg": msg, "deal_quantity": 0, "cancel_quantity": 0,
+                                     "deals": []}}}
 
     def _order_event(self, sid, trade, op_type, op_code="00", op_msg=""):
         order = trade["trade"]["order"]
@@ -476,6 +490,7 @@ class FakeBroker:
             if trade["status"] in ("Cancelled", "Failed", "Inactive", "Filled"):
                 return
             trade["deal_quantity"] += qty
+            trade["trade"]["status"]["deal_quantity"] = trade["deal_quantity"]
             trade["status"] = "Filled" if trade["deal_quantity"] >= trade["order_quantity"] else "PartFilled"
             deal_no = len(trade["trade"]["status"]["deals"]) + 1
             order = trade["trade"]["order"]
@@ -507,8 +522,14 @@ class FakeBroker:
             o = validate_order_params(params)
             self._contract(o["code"])
         acct = US_ACCOUNT if kind == "us" else STOCK_ACCOUNT
+        if self.sc.is_kill_active(kind):
+            raise RpcError(sidecar.KILL_SWITCH, "全域急停（Kill Switch）已啟動，已於送出前攔截",
+                           self.sc.kill_error_data())
         with self.lock:
             self.place_calls += 1
+            place_delay_ms = int(self.config.get("order_place_delay_ms", 0) or 0)
+        if place_delay_ms > 0:
+            time.sleep(place_delay_ms / 1000.0)
         mode = self.config["order_mode"]
         if mode == "timeout":
             return NO_REPLY
@@ -529,7 +550,8 @@ class FakeBroker:
         trade = self._trade(sid, o, "PendingSubmit", "", acct)
         with self.lock:
             sess["orders"][trade["order_id"]] = trade
-        response = dict(trade)
+            # A timer can fill the order before the RPC thread serializes its acknowledgement.
+            response = sidecar.to_wire(trade)
         self._later(0.01, self._set_status, sid, trade, "Submitted", "New")
         if mode == "fill":
             self._later(0.03, self._deal, sid, trade, o["quantity"])
@@ -556,9 +578,12 @@ class FakeBroker:
             cancellable = trade["status"] in ("PendingSubmit", "PreSubmitted", "Submitted", "PartFilled")
             if cancellable:
                 trade["cancel_quantity"] = trade["order_quantity"] - trade["deal_quantity"]
+                trade["trade"]["status"]["cancel_quantity"] = trade["cancel_quantity"]
+                trade["status"] = trade["trade"]["status"]["status"] = "Cancelled"
+            response = sidecar.to_wire(trade)
         if cancellable:
-            self._set_status(sid, trade, "Cancelled", "Cancel")
-        return dict(trade)
+            self._order_event(sid, response, "Cancel")
+        return response
 
     def order_sync(self, params):
         _, sess = self._session(params)
@@ -574,14 +599,14 @@ class FakeBroker:
         if mode is not None:
             raise RpcError(sidecar.SDK_ERROR, mode, {"retryable": True, "outcome_unknown": False})
         with self.lock:
-            trades = [dict(t) for t in sess["orders"].values()]
+            trades = [sidecar.to_wire(t) for t in sess["orders"].values()]
             if self.config["fractional_us_trade"]:
                 trades.append({"order_id": "frac-us-1", "seqno": "888881", "ordno": "F001", "status": "Filled",
                                "status_code": "00", "msg": "", "order_quantity": 3, "deal_quantity": "2.5",
                                "cancel_quantity": 0,
                                "trade": {"contract": {"code": "AAPL"},
                                          "order": {"id": "frac-us-1", "action": "Buy", "price": "110", "quantity": 3,
-                                                   "account": {"account_id": US_ACCOUNT["account_id"], "account_type": "H"}},
+                                                   "account": {"account_id": US_ACCOUNT["account_id"], "broker_id": US_ACCOUNT["broker_id"], "account_type": "H"}},
                                          "status": {"id": "frac-us-1", "status": "Filled", "deal_quantity": "2.5",
                                                     "deals": [{"price": "100", "quantity": "0.5"},
                                                               {"price": "110", "quantity": "2.0"}]}}})
@@ -590,7 +615,7 @@ class FakeBroker:
                                "cancel_quantity": 0,
                                "trade": {"contract": {"code": "MSFT"},
                                          "order": {"id": "whole-us-1", "action": "Buy", "price": "110", "quantity": 3,
-                                                   "account": {"account_id": US_ACCOUNT["account_id"], "account_type": "H"}},
+                                                   "account": {"account_id": US_ACCOUNT["account_id"], "broker_id": US_ACCOUNT["broker_id"], "account_type": "H"}},
                                          "status": {"id": "whole-us-1", "status": "Filled", "deal_quantity": "3.0",
                                                     "deals": [{"price": "100", "quantity": "0.5"},
                                                               {"price": "110", "quantity": "2.5"}]}}})
@@ -610,10 +635,33 @@ class FakeBroker:
         code = p_str(params, "code", max_len=16)
         self._contract(code)
         share = p_int(params, "share", minimum=1, maximum=10000000)
-        if self.config["reserve_mode"] == "fail":  # ReserveOrderResp(status=False)
-            return {"response": {"response": {"status": False, "info": "預收券數量不足 (fake)"}, "error": None}}
-        return {"response": {"response": {"status": True, "info": "fake reserve %d shares of %s" % (share, code)},
+        if self.sc.is_kill_active("stock"):
+            raise RpcError(sidecar.KILL_SWITCH, "全域急停（Kill Switch）已啟動，已於送出前攔截",
+                           self.sc.kill_error_data())
+        with self.lock:
+            if self.config["reserve_mode"] == "fail":  # ReserveOrderResp(status=False)
+                self.reserve_details.append({"code": code, "share": share, "status": False,
+                                             "info": "預收券數量不足 (fake)", "order_datetime": taipei_iso()})
+                return {"response": {"response": {"status": False, "info": "預收券數量不足 (fake)"}, "error": None}}
+            self.reserved_stocks[code] = self.reserved_stocks.get(code, 0) + share
+            self.reserve_details.append({"code": code, "share": share, "status": True,
+                                         "info": "fake reserve %d shares of %s" % (share, code),
+                                         "order_datetime": taipei_iso()})
+        return {"response": {"response": {"status": True, "contract": {"code": code}, "share": share,
+                                          "info": "fake reserve %d shares of %s" % (share, code)},
                              "error": None}}
+
+    def stock_reserve_summary(self, params):
+        self._session(params)
+        with self.lock:
+            stocks = [{"contract": {"code": c}, "reserved_share": sh, "reserved_amount": 0}
+                      for c, sh in self.reserved_stocks.items() if sh > 0]
+        return {"stocks": stocks}
+
+    def stock_reserve_detail(self, params):
+        self._session(params)
+        with self.lock:
+            return {"stocks": list(self.reserve_details)}
 
     # ---- account.* ---------------------------------------------------------------------------------------------
     def account_positions(self, params):
@@ -708,6 +756,9 @@ class FakeBroker:
             dly = p_int(params, "order_sync_delay_ms", required=False, minimum=0, maximum=10000)
             if dly is not None:
                 self.config["order_sync_delay_ms"] = dly
+            pdly = p_int(params, "order_place_delay_ms", required=False, minimum=0, maximum=10000)
+            if pdly is not None:
+                self.config["order_place_delay_ms"] = pdly
             ts = p_int(params, "us_snapshot_ts_ns", required=False, minimum=0, maximum=2 ** 62)
             if ts is not None:
                 self.config["us_snapshot_ts_ns"] = ts

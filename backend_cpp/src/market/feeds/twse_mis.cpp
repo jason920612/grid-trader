@@ -43,10 +43,10 @@ std::vector<MisQuote> parse_twse_mis_payload(const FeedJson& payload, std::int64
         m.traded = last.has_value();
         if (!last) last = m.best_bid ? m.best_bid : m.best_ask;  // display only stand-in
         if (!last) continue;
-        std::int64_t ts = now_utc_ms;
+        std::int64_t ts = 0;
         if (const auto tl = row.find("tlong"); tl != row.end()) {
             if (const auto t = number_text(*tl)) {
-                if (const auto ms = py_int_of_float(*t); ms && *ms > 0) ts = *ms;
+                if (const auto ms = py_int_of_float(*t); ms && *ms > 0 && *ms <= now_utc_ms) ts = *ms;
             }
         }
         Quote& q = m.quote;
@@ -60,9 +60,9 @@ std::vector<MisQuote> parse_twse_mis_payload(const FeedJson& payload, std::int64
         q.ts_utc_ms = ts;
         q.source = QuoteSource::TwseMis;
         q.origin = QuoteOrigin::Snapshot;  // display only: never tradable anyway
-        q.is_stale = now_utc_ms - ts > 900'000;
+        q.is_stale = ts == 0 || now_utc_ms - ts > 900'000;
         q.high_52w_is_live = false;
-        q.rth_session_ready = field(row, "o").has_value();
+        q.rth_session_ready = !q.is_stale && field(row, "o").has_value();
         q.display_only = true;
         out.push_back(std::move(m));
     }

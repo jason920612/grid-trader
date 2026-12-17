@@ -24,13 +24,32 @@
 namespace gt::engine {
 
 struct CancelResult {
-    bool confirmed{false};  // broker confirmed cancelled / expired
-    bool pending{false};    // CancelPending (or no broker id yet), reservation kept
-    bool failed{false};     // the broker refused / timed out the cancel request (retry scheduled)
+    bool confirmed{false};                     // broker confirmed cancelled / expired
+    bool pending{false};                       // CancelPending (or no broker id yet), reservation kept
+    bool failed{false};                        // the broker refused / timed out the cancel request (retry scheduled)
+    bool broker_cancel_sent{false};            // R12-16: true ONLY when transport reports cancel actually dispatched
+    bool broker_cancel_outcome_unknown{false}; // R12-16: true when dispatch timed out / transport lost mid-flight
     std::vector<EngineEvent> events;
+    broker::CancelDispatchState dispatch{broker::CancelDispatchState::Unsent};
+    bool ledger_update_failed{false};
+
+    void set_dispatch(broker::CancelDispatchState state) noexcept {
+        dispatch = state;
+        broker_cancel_sent = state == broker::CancelDispatchState::Dispatched;
+        broker_cancel_outcome_unknown = state == broker::CancelDispatchState::Unknown;
+    }
 };
 
-CancelResult request_cancel_order(EngineContext& ctx, const std::string& order_id, const std::string& reason);
+void add_cancel_dispatch(Json& result, broker::CancelDispatchState state);
+std::string cancel_dispatch_message(broker::CancelDispatchState state);
+std::optional<storage::OrderRecord> find_cancel_order(EngineContext& ctx, const std::string& id);
+
+// Largest whole-share observation survives restarts and stale terminal callbacks.
+Ratio cancel_fill_floor(EngineContext& ctx, const storage::OrderRecord& order);
+void remember_observed_qty(EngineContext& ctx, const storage::OrderRecord& order, Ratio qty);
+
+CancelResult request_cancel_order(EngineContext& ctx, const std::string& order_id, const std::string& reason,
+                                  bool force_through_price_conflict = false);
 // M5-Fix P2-11: request_cancel_order for one order of a sweep (bot pause / buy halt): an order whose cancel flow throws
 // is logged and skipped (nullopt) so it never stops the cancels of the others.  (The kill sweep goes further: when the
 // ledger flow fails before the broker cancel went out it still cancels straight at the broker.)
@@ -44,20 +63,25 @@ Json emergency_cancel_all_open_orders(EngineContext& ctx, const std::string& rea
 // Kill switch engaged by the operator / risk monitor: latch, persist (marker fallback), withdraw + cancel everything.
 Json engage_kill_switch(EngineContext& ctx, const std::string& reason);
 // Explicit unlock: clears the DB flag, the latch (if no newer kill) and the marker.
-void unlock_kill_switch(EngineContext& ctx);
+void unlock_kill_switch(EngineContext& ctx, std::optional<std::uint64_t> expected_epoch = std::nullopt);
 
 std::string compute_cancel_retry_iso(EngineContext& ctx, std::int64_t attempts);
+bool cancel_cooldown_active(EngineContext& ctx, const storage::OrderRecord& o);
 std::optional<EngineEvent> maybe_emit_cancel_failed_alert(EngineContext& ctx, storage::OrderRecord& rec,
                                                           const std::string& fallback);
 std::vector<EngineEvent> cancel_old_cycle_open_orders(EngineContext& ctx, const std::string& bot_id, std::int64_t prev_cycle);
+void remember_cycle_cancel(EngineContext& ctx, const std::string& bot_id, const std::string& order_id);
+std::vector<EngineEvent> retry_cycle_cancels(EngineContext& ctx, const std::optional<std::string>& bot_id = std::nullopt);
 // _hold_bot_leg_after_user_cancel: a user cancel sticks for the rest of the trading day (ordinary leg: user_hold_date;
 // custom-ETF basket: only that constituent's etf_leg).  Returns the held-through trading date, if any.
 std::optional<std::string> hold_bot_leg_after_user_cancel(EngineContext& ctx, const storage::OrderRecord& order);
 std::optional<std::string> hold_bot_leg_after_user_cancel(EngineContext& ctx, const std::optional<std::string>& bot_id,
                                                           std::optional<storage::LegType> leg_type, std::int64_t leg_index,
                                                           std::optional<std::int64_t> cycle_count, const std::string& symbol);
-// Background retry of stuck CancelPending orders still working at the broker (at most one attempt per tick).
+// Background retry of stuck CancelPending / cancel-intended orders still working at the broker.
 std::vector<EngineEvent> retry_stuck_cancels(EngineContext& ctx,
                                              const std::map<std::string, broker::BrokerTradeStatus>& updates);
+std::vector<EngineEvent> retry_stuck_cancels_multi(
+    EngineContext& ctx, const std::map<std::string, std::vector<broker::BrokerTradeStatus>>& updates_multi);
 
 }  // namespace gt::engine

@@ -22,7 +22,7 @@ RecoveryReport run_startup_recovery(EngineContext& ctx) {
     // lock-free EventDispatcher filtering and all entry guards stay active immediately after restart.
     if (!ctx.kill().latched()) {
         try {
-            if (ctx.db().kill_switch_flag()) ctx.kill().engage();
+            if (ctx.db().kill_switch_flag()) ctx.kill().restore_persisted_latch();
         } catch (const std::exception& e) {
             log_event(core::LogLevel::Error, "startup_kill_flag_read_failed", {{"error", std::string(e.what())}});
             ctx.kill().engage();
@@ -91,7 +91,7 @@ RecoveryReport run_startup_recovery(EngineContext& ctx) {
         if (strict_broker_sync) {
             Json p = Json::object();
             p["corrupt_count"] = open_safe.corrupt.size();
-            p["reason"] = "啟動復原偵測到 " + std::to_string(open_safe.corrupt.size()) + " 筆損毀之在途委託列，已 Fail-Closed 鎖定交易閘門待人工核對";
+            p["reason"] = "啟動復原偵測到 " + std::to_string(open_safe.corrupt.size()) + " 筆在途委託資料損毀，圈存狀態尚待確認。已暫停交易，無法自動修復，請核對券商掛單與帳本。";
             rep.events.push_back(make_event("startup_recovery_corrupt_orders", std::move(p)));
             ctx.emit_and_notify(rep.events.back());
         }
@@ -125,16 +125,16 @@ RecoveryReport run_startup_recovery(EngineContext& ctx) {
         ctx.db().atomic([&] {
             set_status(*o, core::OrderStatus::Unknown);
             o->updated_at = ctx.now_iso();
-            o->note += " | 啟動復原：送單前已持久化但程序中斷，無法確認是否已送達" + std::string(ctx.profile().broker_zh()) +
-                       "，已鎖定圈存待對帳／人工核對（絕不自動重送）";
+            o->note += " | 重啟後無法確認委託是否送達，仍保留圈存。系統會自動對帳，不會重送。請至" +
+                       std::string(ctx.profile().broker_check_hint()) + "核對掛單與成交，確認前請勿重複下單。";
             ctx.db().save_order(*o);
             set_bot_leg_status(ctx, *o, LegStatus::Unknown, o->id);
         });
         ++rep.pending_to_unknown;
         Json p = Json::object();
         p["order"] = order_json(*o);
-        p["reason"] = "程序重啟時發現送單結果不明的委託（PendingSubmit），已鎖定批次待券商對帳確認，請至" +
-                      std::string(ctx.profile().broker_check_hint()) + "核對";
+        p["reason"] = "重啟後無法確認委託是否送達，仍保留圈存。系統會自動對帳，不會重送。請至" +
+                      std::string(ctx.profile().broker_check_hint()) + "核對委託及成交紀錄，確認前請勿重複下單。";
         rep.events.push_back(make_event("order_unknown", std::move(p)));
         ctx.emit_and_notify(rep.events.back());
     }
@@ -181,18 +181,20 @@ RecoveryReport run_startup_recovery(EngineContext& ctx) {
     }
     // D06-P2-1 + P2-25: sweep stale-cycle open bot orders (cycle_count is 1-indexed -> > 1, skip cooling CancelPending)
     try {
+        const auto migrated = retry_cycle_cancels(ctx);
+        rep.events.insert(rep.events.end(), migrated.begin(), migrated.end());
         std::map<std::string, std::int64_t> bot_cycles;
         for (const auto& b : ctx.db().list_bots_safe().valid) bot_cycles[b.id] = b.cycle_count;
         for (const auto& o : ctx.db().list_open_orders_safe().valid) {
             if (!o.bot_id) continue;
-            if (o.status == core::OrderStatus::CancelPending && iso_in_future(ctx, o.next_cancel_retry_at)) continue;
+            if (o.status == core::OrderStatus::CancelPending && cancel_cooldown_active(ctx, o)) continue;
             const auto it = bot_cycles.find(*o.bot_id);
             const bool stale_cycle = it != bot_cycles.end() &&
                                      ((o.cycle_count && *o.cycle_count < it->second) ||
                                       (!o.cycle_count && it->second > 1 && o.leg_type.has_value()));
             if (stale_cycle) {
                 try {
-                    auto cevs = request_cancel_order(ctx, o.id, "啟動復原：撤銷舊輪次遺留委託（cycle_count < bot.cycle_count）").events;
+                    auto cevs = request_cancel_order(ctx, o.id, "啟動復原時撤銷上一輪策略遺留的委託").events;
                     rep.events.insert(rep.events.end(), cevs.begin(), cevs.end());
                 } catch (const std::exception& ce) {
                     log_event(core::LogLevel::Error, "startup_stale_cycle_cancel_failed",

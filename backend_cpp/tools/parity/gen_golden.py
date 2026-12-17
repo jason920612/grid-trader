@@ -217,7 +217,9 @@ def tw_leg_shadow(sh, action, qty, price, lot, symbol, disc, odd_min, common_min
 def gen_fees_tw(r):
     out = []
     symbols = ["2330", "0050", "00679B", "2317", "006208", "6488"]
-    for i in range(2200):
+    for i in range(2202):
+        if i == 2200:
+            r = random.Random(21)  # Keep all later groups' seeded inputs unchanged.
         action = r.choice(["BUY", "SELL"])
         symbol = r.choice(symbols)
         qty = r.choice([0, 1, 5, 37, 999, 1000, 1001, 2500, 12345, 499000, 499999, 1000000, r.randrange(1, 60000)])
@@ -233,6 +235,10 @@ def gen_fees_tw(r):
         order_type = r.choice(["LMT", "LMT", "MKT"])
         tif = r.choice(["ROD", "DAY", "IOC", "FOK", "ROD"])
         actual = r.choice([None, None, None, "Common", "IntradayOdd"])
+        if i >= 2200:
+            action, symbol, actual, order_type, tif = "BUY", "2317", None, "LMT", "ROD"
+            disc, odd_min, common_min = D("0.2"), D(1), D(20)
+            qty, price = (1001, D(10)) if i == 2200 else (500, D(100))
         kw = dict(tw_fee_discount=float(disc), tw_odd_lot_min_fee_twd=float(odd_min),
                   tw_common_lot_min_fee_twd=float(common_min), tw_stock_tax_rate_pct=float(stock_tax),
                   tw_etf_tax_rate_pct=float(etf_tax), order_type=order_type, tif=tif, actual_order_lot=actual)
@@ -270,9 +276,16 @@ def gen_fees_tw(r):
             c = sh.rnd(sum((l["commission"] for l in legs), D(0)), 2, "comm_total")
             t = sh.rnd(sum((l["tax"] for l in legs), D(0)), 2, "tax_total")
             f = sh.rnd(c + t, 2, "fees_total")
-            net = sh.rnd(g + f, 2, "net") if action == "BUY" else sh.rnd(max(g - f, D(0)), 2, "net")
+            net = sh.rnd(g + f, 2, "net") if action == "BUY" else sh.rnd(g - f, 2, "net")
             ex.update(gross=g, commission=c, tax=t, total_fees=f, net=net, cash_delta=-net if action == "BUY" else net,
                       rate_pct=sh.rnd(c / g * 100, 4, "rate") if g > 0 else D(0))
+        if action == "BUY":
+            for leg in legs:
+                gross = leg["gross"]
+                statutory = max(20 if leg["quantity"] >= 1000 else 1, int(gross * D("0.001425")))
+                leg["reserve_twd"] = gross + max(leg["commission"], statutory)
+            ex["reserve_net"] = sum((leg["reserve_twd"] for leg in legs), D(0))
+            py["reserve_net"] = fb.buy_cash_reserve_net
         same = all(num_eq(py[k], ex[k]) for k in ex) and len(py_legs) == len(legs) and all(
             num_eq(a[k], b[k]) for a, b in zip(py_legs, legs) for k in ("commission", "tax", "total_fees"))
         if not same and not sh.boundary:
@@ -281,7 +294,9 @@ def gen_fees_tw(r):
         vec["legs"] = [{"quantity": l["quantity"], "order_lot": l["order_lot"], "gross": plain(l["gross"]),
                         "raw_commission": plain(l["raw_commission"]), "hit_min_fee": l["hit_min_fee"],
                         "commission": plain(l["commission"]), "tax": plain(l["tax"]),
-                        "total_fees": plain(l["total_fees"])} for l in legs]
+                        "total_fees": plain(l["total_fees"]),
+                        "reserve_twd": plain(l["reserve_twd"]) if action == "BUY" else None} for l in legs]
+        vec["expected"].setdefault("reserve_net", None)
         if not same:
             vec["known_diff"] = True
             vec["python"] = {k: plain(v) for k, v in py.items()}
@@ -301,7 +316,9 @@ def gen_fees_tw(r):
 
 def gen_fees_us(r):
     out = []
-    for i in range(2200):
+    for i in range(2201):
+        if i == 2200:
+            r = random.Random(21)
         action = r.choice(["BUY", "SELL"])
         qty = r.choice([0, 1, 3, 10, 100, 250, 1000, 5000, 50000, 60241, r.randrange(1, 3000)])
         price = D(r.randrange(1, 60000000)) / 10000 if i % 4 else D(r.randrange(1, 100000)) / 100
@@ -317,6 +334,9 @@ def gen_fees_us(r):
         sec = D(r.choice(["0", "0", "27.8", "8"]))
         if i % 97 == 0:  # exact equality boundary: notional == remaining promo quota
             qty, price, used, cap = 100, D("100.1"), D("39989.99"), D("50000")
+        if i == 2200:
+            action, qty, price, used, cap = "SELL", 1, D(2), D(50000), D(50000)
+            promo, overflow, omin, taf, tafmax, sec = map(D, ("0.08", "1", "5", "0.000166", "8.3", "0"))
         fb = calc.compute_order_fees(action, qty, float(price), float(used), float(cap), float(promo), float(overflow),
                                      float(omin), float(taf), float(tafmax), float(sec))
         vec = {"id": i, "action": action, "qty": qty, "price": plain(price), "used_before": plain(used),
@@ -353,7 +373,7 @@ def gen_fees_us(r):
                 taf_fee = sh.rnd(min(sh.ceil(qty * taf * 100, "taf") / 100, tafmax), 2, "taf")
                 sec_fee = sh.rnd(gross * sec / 1000000, 2, "sec")
             tot = sh.rnd(comm + taf_fee + sec_fee, 2, "total")
-            net = sh.rnd(gross + tot, 2, "net") if action == "BUY" else sh.rnd(max(gross - tot, D(0)), 2, "net")
+            net = sh.rnd(gross + tot, 2, "net") if action == "BUY" else sh.rnd(gross - tot, 2, "net")
             ex.update(gross=gross, rate_pct=sh.rnd(comm / gross * 100, 4, "rate"), used_after=ua, commission=comm,
                       taf=taf_fee, sec=sec_fee, total_fees=tot, net=net, cash_delta=-net if action == "BUY" else net)
             pg = lambda x: "%g" % float(x)  # noqa: E731  (params are exact decimals: float 'g' is exact here)
@@ -367,11 +387,15 @@ def gen_fees_us(r):
                     sh.boundary.append("used_after exactly at the 80% warning threshold")
                 pct = sh.rnd(ua / cp * 100, 1, "warn_pct")
                 warning = "成交後本月交易額將達優惠上限 {}%（${:,.0f} / ${:,.0f}）。".format(pct, ua, cp)
+        if action == "BUY":
+            ex["reserve_net"] = ex["net"]
+            py["reserve_net"] = fb.buy_cash_reserve_net
         same = (all(num_eq(py[k], ex[k]) for k in ex) and fb.is_overflow_rate == overflow_flag and fb.warning == warning)
         if not same and not sh.boundary:
             raise RuntimeError("US fee shadow mismatch without a boundary: %r\npy=%r w=%r\nex=%r w=%r"
                                % (vec, py, fb.warning, ex, warning))
         vec["expected"] = {k: plain(v) for k, v in ex.items()}
+        vec["expected"].setdefault("reserve_net", None)
         vec["expected"]["is_overflow"] = overflow_flag
         vec["expected"]["warning"] = warning
         if not same:

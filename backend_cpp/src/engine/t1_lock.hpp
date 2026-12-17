@@ -26,7 +26,16 @@ using YdMap = std::map<std::string, std::optional<Shares>>;
 // Broker yd_quantity per (upper-case) symbol; nullopt = unknown / not applicable (US, paper, before 08:00, no data).
 const std::optional<YdMap>& tw_yd_map(EngineContext& ctx, bool force = false);
 // Today's SELL fills + the unfilled remainder of every working SELL of `symbol` across every owner.
+// P2-12: committed_sells_today_checked returns nullopt on DB read failure so callers fail closed instead of undercounting!
+std::optional<Shares> committed_sells_today_checked(EngineContext& ctx, const std::string& symbol);
 Shares committed_sells_today(EngineContext& ctx, const std::string& symbol);
+struct BrokerSellCapResult {
+    enum class Status : std::uint8_t { Confirmed = 0, Unavailable = 1, Error = 2 };
+    Status status{Status::Unavailable};
+    Shares cap;
+};
+// M05: explicit status distinguishes DB read errors (Error -> fail closed 0) from broker unavailability (Unavailable).
+BrokerSellCapResult broker_sell_cap_status(EngineContext& ctx, const std::string& symbol, bool force = false);
 // max(yd - committed today, 0); nullopt when the broker did not report a yd for the symbol.
 std::optional<Shares> broker_sell_cap(EngineContext& ctx, const std::string& symbol, bool force = false);
 // Red-team P2-6 + CRO-P2-02: Unit.Share odd-lot yd truncation detection & full-ledger verified override.

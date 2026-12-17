@@ -32,6 +32,7 @@ bool ws_wait_for(m2test::Conn& c, const std::string& needle) {
 TEST_SUITE("m4c.api") {
     TEST_CASE("write guard: 4 in flight -> 503 retry-after 1; same key in flight -> 409") {
         Rig rig;
+        REQUIRE(rig.post("/api/market/simulate", Json{{"symbol", "SMH"}, {"price", 900.0}}).status == 200);
         auto& g = rig.srv->write_guard();
         {
             auto s1 = g.acquire(gt::core::BrokerType::Paper, std::nullopt);
@@ -81,6 +82,7 @@ TEST_SUITE("m4c.api") {
 
     TEST_CASE("WebSocket /ws: accepted without PIN, receives the live refresh + engine events, ping -> pong") {
         Rig rig;
+        REQUIRE(rig.post("/api/market/simulate", Json{{"symbol", "SMH"}, {"price", 900.0}}).status == 200);
         m2test::Conn ws(rig.port);
         ws.send(m2test::ws_handshake("/ws", {{"Host", "127.0.0.1"}}));
         const auto hs = ws.read_response();
@@ -400,6 +402,7 @@ TEST_SUITE("m4c.api") {
             p.total_capital_usd = m4a::money("50000");
             p.balance_confirmed = true;
             e.save_pools(p);
+            e.touch();  // publish the seeded ledger stamp before the dashboard read
             return 0;
         });
         (void)srv.manager().actor(BrokerType::ShioajiLive).post_sync([](gt::engine::EngineContext& e, gt::engine::OrderGateway&) {
@@ -409,6 +412,7 @@ TEST_SUITE("m4c.api") {
             p.total_capital_usd = m4a::money("23127");
             p.balance_confirmed = true;
             e.save_pools(p);
+            e.touch();  // publish the seeded ledger stamp before the dashboard read
             return 0;
         });
         const std::uint16_t port = srv.port();
@@ -503,6 +507,7 @@ TEST_SUITE("m4c.api") {
             p.total_capital_usd = m4a::money("90000");
             p.balance_confirmed = true;
             e.save_pools(p);
+            e.touch();  // publish the seeded ledger stamp before the dashboard read
             return 0;
         });
         (void)srv.manager().actor(BrokerType::ShioajiLive).post_sync([](gt::engine::EngineContext& e, gt::engine::OrderGateway&) {
@@ -512,6 +517,7 @@ TEST_SUITE("m4c.api") {
             p.total_capital_usd = m4a::money("1000");
             p.balance_confirmed = true;
             e.save_pools(p);
+            e.touch();  // publish the seeded ledger stamp before the dashboard read
             return 0;
         });
         const std::uint16_t port = srv.port();

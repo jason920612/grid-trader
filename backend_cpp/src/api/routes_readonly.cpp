@@ -2,6 +2,7 @@
 #include "api/routes_readonly.hpp"
 
 #include "api/dto.hpp"
+#include "api/routes_orders.hpp"
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
 #include "storage/codec_comp.hpp"
@@ -66,11 +67,7 @@ HttpResponse handle_api_route(ApiContext& ctx, const HttpRequest& req) {
         const core::BrokerType aid = std::get<core::BrokerType>(acct);
         storage::LedgerDb& ledger = ctx.store.ledger(aid);
         if (p == "/api/dashboard") return HttpResponse::json(200, dto::dashboard(ctx.store, aid, now_ms, now_iso));
-        if (p == "/api/orders") {
-            dto::Json out = dto::Json::array();
-            for (const auto& o : ledger.list_orders(200)) out.push_back(storage::codec::encode_order(o));
-            return list_json(out);
-        }
+        if (p == "/api/orders") return list_json(order_history_json(ledger));
         if (p == "/api/ledger") {
             dto::Json out = dto::Json::array();
             for (const auto& e : ledger.list_ledger(200)) out.push_back(storage::codec::encode_cashflow(e));

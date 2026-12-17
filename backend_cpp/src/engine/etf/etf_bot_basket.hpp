@@ -13,6 +13,7 @@
 #include "engine/etf/etf_bot_plan.hpp"
 #include "engine/order_gateway.hpp"
 
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -24,6 +25,8 @@ namespace gt::engine::etf {
 struct EtfInflight {
     std::vector<storage::OrderRecord> orders;              // reserved orders of the bot
     std::vector<storage::QueuedCompensationOrder> comps;   // queued / processing ETF rows of the bot
+    std::map<std::string, Shares> unbooked{};
+    [[nodiscard]] Shares reserved(const storage::OrderRecord& order) const;
 };
 EtfInflight etf_inflight(EngineContext& ctx, const std::string& bot_id);
 
@@ -47,6 +50,7 @@ struct BasketRef {
     [[nodiscard]] std::optional<Px>& fill_price() const { return tr != nullptr ? tr->fill_price : tp->fill_price; }
     [[nodiscard]] std::optional<std::string>& filled_at() const { return tr != nullptr ? tr->filled_at : tp->filled_at; }
     [[nodiscard]] bool is_t3() const { return tp != nullptr && tp->tier == 3; }
+    [[nodiscard]] bool skipped() const { return tr && tr->status == core::TrancheStatus::Skipped; }
     [[nodiscard]] core::Action action() const { return tr != nullptr ? core::Action::Buy : core::Action::Sell; }
     [[nodiscard]] BasketStatus status() const;
     // Derived from the real orders (not a lifecycle transition): written directly.
@@ -68,6 +72,8 @@ std::optional<std::string> hold_leg_after_user_cancel(EngineContext& ctx, storag
                                                       std::int64_t index, const std::string& symbol, const std::string& hold_date);
 // An asynchronous rejection only delays that constituent; it never pauses the bot (its stops must live on).
 void note_leg_failure(EngineContext& ctx, const storage::OrderRecord& order, const std::string& message);
+bool permanent_leg_rejection(const storage::OrderRecord& order);
+bool halt_rejected_leg(storage::BotConfig& bot, const storage::OrderRecord& order);
 bool leg_held(const storage::EtfBasketLeg& l, const market::MarketSessionInfo& session);
 Shares free_etf_bot_shares(EngineContext& ctx, const storage::BotConfig& bot, const std::string& symbol,
                            const std::string& exclude_comp_id = {});
@@ -105,7 +111,7 @@ struct LegArgs {
     std::optional<Px> price_bound;  // BUY cap / SELL floor: a gap rests AT it (Wave 2, never cancelled)
 };
 LegRow execute_etf_bot_leg(EngineContext& ctx, OrderGateway& gw, const storage::BotConfig& bot, const LegArgs& a,
-                           std::vector<EngineEvent>& events);
+                           std::vector<EngineEvent>& events, std::vector<LegRow>* receipts = nullptr);
 std::vector<LegRow> send_etf_basket(EngineContext& ctx, OrderGateway& gw, const storage::BotConfig& bot, storage::LegType kind,
                                     std::int64_t index, const std::string& basket_id, core::Action action,
                                     const std::vector<std::pair<std::string, Shares>>& qtys, const std::map<std::string, Px>& prices,
@@ -114,6 +120,7 @@ std::vector<LegRow> send_etf_basket(EngineContext& ctx, OrderGateway& gw, const 
 std::vector<EngineEvent> record_etf_send(EngineContext& ctx, const std::string& bot_id, storage::LegType kind, std::int64_t index,
                                          const std::vector<LegRow>& rows);
 EngineEvent etf_basket_event(EngineContext& ctx, const storage::BotConfig& bot, core::Action action, const std::string& reason,
-                             const std::vector<LegRow>& rows, const std::string& title, bool emit = true);
+                             const std::vector<LegRow>& rows, const std::string& title, bool emit = true,
+                             const std::string& basket_id = {});
 
 }  // namespace gt::engine::etf

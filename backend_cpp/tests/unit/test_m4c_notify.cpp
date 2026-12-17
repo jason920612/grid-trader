@@ -34,6 +34,8 @@ const std::vector<std::string> kPythonKinds{
 // M4 audit P1-6 + Wave 0 V-P1-10: C++-only engine/monitor alert kinds
 const std::vector<std::string> kCppKinds{"kill_switch_engaged",
                                          "kill_switch_released",
+                                         "corporate_action_buy_resumed",
+                                         "rolled_comp_duplicate_order_alert",
                                          "cash_reconciled",
                                          "reconcile_mismatch_alert",
                                          "reconcile_recovered_alert",
@@ -92,7 +94,7 @@ Json with(Json ev, const std::string& acct) {
 }  // namespace
 
 TEST_SUITE("m4c_notify_format") {
-    TEST_CASE("every notifier.py kind plus the three C++ engine kinds is rendered; unknown kinds are silent") {
+    TEST_CASE("every notifier.py and C++ engine kind is rendered; unknown kinds are silent") {
         std::set<std::string> expected(kPythonKinds.begin(), kPythonKinds.end());
         expected.insert(kCppKinds.begin(), kCppKinds.end());
         CHECK(kPythonKinds.size() == 56);
@@ -198,6 +200,8 @@ TEST_SUITE("m4c_notify_format") {
         CHECK(ev("corporate_action_paused", "shioaji_tw_sim") == tw + "<b>[⚠️ 除權／股數變動 · 機器人已暫停待確認]</b> BOT：R");
         CHECK(ev("corporate_action_buy_paused", "shioaji_tw_sim") ==
               tw + "<b>[⚠️ 參考價異動未列預告 · 僅暫停買進（停利照常）]</b> BOT：R");
+        CHECK(ev("corporate_action_buy_resumed", "shioaji_tw_sim") == tw + "<b>[✅ 除息確認 · 自動恢復買進]</b> BOT：R");
+        CHECK(ev("rolled_comp_duplicate_order_alert", "shioaji_sim") == us + "<b>[🚨 延遲成交 · 續掛單可能重複成交]</b> SYM：R");
         CHECK(ev("ex_dividend_adjusted", "shioaji_tw_sim") == tw + "<b>[💰 除息價位等比換算]</b> BOT：R");
         CHECK(ev("disposition_buy_hold", "shioaji_tw_sim") == tw + "<b>[⚠️ 處置股暫停買進 · 意圖保留]</b> SYM：R");
         CHECK(ev("disposition_buy_resumed", "shioaji_tw_sim") == tw + "<b>[✅ 解除處置 · 自動恢復買進]</b> SYM：R");

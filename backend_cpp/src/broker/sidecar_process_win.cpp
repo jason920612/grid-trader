@@ -4,6 +4,7 @@
 #include "broker/sidecar_process.hpp"
 
 #include "broker/sidecar_process_internal.hpp"
+#include "broker/sidecar_environment.hpp"
 
 #include <chrono>
 #include <thread>
@@ -51,17 +52,15 @@ void append_quoted(std::wstring& cmd, const std::wstring& arg) {
     cmd.push_back(L'"');
 }
 
-// Parent environment + overrides, as a sorted-agnostic UTF-16 block.
+// Only runtime variables plus explicit launcher settings enter the UTF-16 block.
 std::vector<wchar_t> environment_block(const std::vector<std::pair<std::wstring, std::wstring>>& overrides) {
     std::vector<wchar_t> block;
     wchar_t* env = GetEnvironmentStringsW();
     for (const wchar_t* p = env; p != nullptr && *p != L'\0'; p += wcslen(p) + 1) {
-        const std::wstring entry(p);
-        bool replaced = false;
-        for (const auto& [k, v] : overrides) {
-            if (_wcsnicmp(entry.c_str(), (k + L"=").c_str(), k.size() + 1) == 0) replaced = true;
-        }
-        if (!replaced) block.insert(block.end(), entry.c_str(), entry.c_str() + entry.size() + 1);  // incl. NUL
+        const std::wstring_view entry(p);
+        const auto sep = entry.find(L'=');
+        if (sep != entry.npos && detail::allowed_sidecar_variable(entry.substr(0, sep)))
+            block.insert(block.end(), p, p + entry.size() + 1);
     }
     if (env != nullptr) FreeEnvironmentStringsW(env);
     for (const auto& [k, v] : overrides) {

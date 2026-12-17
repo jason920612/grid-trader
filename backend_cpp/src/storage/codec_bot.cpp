@@ -1,4 +1,5 @@
 // GridTrader route C - bot model codecs (see codec_bot.hpp).  Field order = backend/models.py declaration order.
+#include "storage/owner_ledger.hpp"
 #include "storage/codec_bot.hpp"
 
 #include "storage/codec_etf.hpp"
@@ -284,6 +285,7 @@ BotConfig decode_bot(const Json& j) {
     b.total_shares = r.shares("total_shares", 0);
     b.avg_cost = r.dec<Px>("avg_cost", Px{});
     b.total_cost_basis = r.dec<Money>("total_cost_basis", Money{});
+    b.pure_cost = r.opt_dec<Money>("pure_cost");
     b.trailing_high_price = r.dec<Px>("trailing_high_price", Px{});
     b.trailing_armed = r.boolean("trailing_armed", false);
     b.cycle_count = r.integer("cycle_count", 1);
@@ -366,6 +368,6 @@ Json encode_bot(const BotConfig& b) {
 }
 
 BotConfig bot_from_text(std::string_view text) { return decode_bot(parse_json(text)); }
-std::string bot_to_text(const BotConfig& b) { return dump_json(encode_bot(b)); }
+std::string bot_to_text(const BotConfig& b) { return dump_json(owner_ledger_json(b)); }
 
 }  // namespace gt::storage::codec

@@ -559,9 +559,10 @@ std::vector<EngineEvent> evaluate_position_protections(EngineContext& ctx, Order
                     rp->target_shares = Shares{};
                 }
                 const auto& cats = res.contains("rejected_categories") ? res["rejected_categories"] : Json::array();
-                const bool counting = !cats.empty() && market::is_counting_rejection(
-                                                           core::parse_enum<core::RejectCategory>(cats.front().get<std::string>())
-                                                               .value_or(core::RejectCategory::Other));
+                const bool counting = std::any_of(cats.begin(), cats.end(), [](const Json& cat) {
+                    return market::is_counting_rejection(core::parse_enum<core::RejectCategory>(
+                        cat.get<std::string>()).value_or(core::RejectCategory::Other));
+                });
                 rp->linked_order_ids.clear();
                 rp->trigger_attempt += 1;
                 rp->last_error = res.value("message", std::string("委託未送出或遭拒單"));

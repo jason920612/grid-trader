@@ -1,6 +1,8 @@
 // GridTrader route C - SQLite schema (see schema.hpp).  DDL text copied verbatim (indentation included).
 #include "storage/schema.hpp"
+#include "core/text.hpp"
 
+#include <algorithm>
 #include <set>
 #include <string>
 #include <utility>
@@ -51,8 +53,11 @@ constexpr std::string_view kLedgerDdl = R"SQL(
                     cum_filled_qty INTEGER NOT NULL,
                     fill_price REAL NOT NULL,
                     notional_usd REAL NOT NULL,
-                    fee_usd REAL NOT NULL,
+                    fee_usd REAL NOT NULL CHECK (fee_usd >= 0),
                     created_at TEXT NOT NULL,
+                    owned_qty INTEGER,
+                    excess_qty INTEGER NOT NULL DEFAULT 0,
+                    excess_cash_delta INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(order_id, cum_filled_qty)
                 );
 
@@ -151,8 +156,40 @@ std::set<std::string> table_columns(SqliteDb& db, std::string_view table) {
 std::string_view ledger_ddl() noexcept { return kLedgerDdl; }
 
 void apply_ledger_schema(SqliteDb& db) {
-    db.exec(kLedgerDdl);
     SqliteTx tx(db);
+    // Only a database that actually predates order_fills proves legacy provenance.
+    // Never reclassify a modern missing row on a later open.
+    bool existing_fills = false;
+    {
+        auto table = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='order_fills'");
+        existing_fills = table.step();
+        if (existing_fills) {
+            auto ddl = core::text::ascii_lower(table.col_text(0));
+            std::erase_if(ddl, [](char c) { return std::string_view(" \t\r\n\"`[]").find(c) != std::string_view::npos; });
+            if (ddl.find("fee_usd>=0") == std::string::npos) {
+                db.exec("CREATE TRIGGER IF NOT EXISTS trg_order_fills_fee_nonneg_ins BEFORE INSERT ON order_fills "
+                        "WHEN NEW.fee_usd < 0 BEGIN SELECT RAISE(ABORT, 'fee_usd must be >= 0'); END;"
+                        "CREATE TRIGGER IF NOT EXISTS trg_order_fills_fee_nonneg_upd BEFORE UPDATE ON order_fills "
+                        "WHEN NEW.fee_usd < 0 BEGIN SELECT RAISE(ABORT, 'fee_usd must be >= 0'); END;");
+            }
+        }
+    }
+    const bool pre_fills = !existing_fills && !table_columns(db, "orders").empty();
+    db.exec(kLedgerDdl);
+    // Never reclassify modern rows if order_fills is later damaged or removed.
+    if (pre_fills && !db.prepare("SELECT 1 FROM kv_store WHERE key='schema:order_fills'").step()) {
+        db.exec("UPDATE orders SET data=json_set(data,'$.legacy_without_fills',json('true')) "
+                "WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.filled_quantity') > 0 ELSE 0 END "
+                "AND NOT EXISTS (SELECT 1 FROM order_fills WHERE order_id=orders.id)");
+    }
+    db.exec("INSERT INTO kv_store(key,value,updated_at) VALUES('schema:order_fills','1',CURRENT_TIMESTAMP) "
+            "ON CONFLICT(key) DO NOTHING");
+    const auto fills = table_columns(db, "order_fills");
+    if (!fills.contains("owned_qty")) db.exec("ALTER TABLE order_fills ADD COLUMN owned_qty INTEGER");
+    if (!fills.contains("excess_qty")) db.exec("ALTER TABLE order_fills ADD COLUMN excess_qty INTEGER NOT NULL DEFAULT 0");
+    // Signed Money raw units, including negative net proceeds when the fee exceeds the gross.
+    if (!fills.contains("excess_cash_delta")) db.exec("ALTER TABLE order_fills ADD COLUMN excess_cash_delta INTEGER NOT NULL DEFAULT 0");
+    if (!fills.contains("deal_seq")) db.exec("ALTER TABLE order_fills ADD COLUMN deal_seq TEXT");
     const auto cols = table_columns(db, "orders");
     if (cols.count("broker_order_id") == 0) db.exec("ALTER TABLE orders ADD COLUMN broker_order_id TEXT");
     if (cols.count("comp_id") == 0) db.exec("ALTER TABLE orders ADD COLUMN comp_id TEXT");

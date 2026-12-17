@@ -41,5 +41,7 @@ std::optional<EngineEvent> detect_intraday_vanish(EngineContext& ctx, storage::O
 // Step 3 of sync_broker_orders: vanish detection + cross-day rollover needs_review + stale tentative finalisation.
 std::vector<EngineEvent> detect_vanished_orders(EngineContext& ctx,
                                                 const std::map<std::string, broker::BrokerTradeStatus>& updates);
+std::vector<EngineEvent> detect_vanished_orders_multi(
+    EngineContext& ctx, const std::map<std::string, std::vector<broker::BrokerTradeStatus>>& updates_multi);
 
 }  // namespace gt::engine

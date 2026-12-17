@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from backend.tests.live_identity import SyntheticBrokerAdapter
 from backend.brokers.base import (
     BrokerAccountBalance,
-    BrokerAdapter,
     BrokerConnectionStatus,
     BrokerOrderRequest,
     BrokerOrderResult,
@@ -310,7 +310,8 @@ def test_direct_spot_manual_buy_and_sell_flow(tmp_path: Path):
     assert prev_sell["fees"]["commission_usd"] == 3.60
     assert prev_sell["fees"]["taf_fee_usd"] == 0.01
     assert prev_sell["fees"]["net_settlement_usd"] == 4496.39
-    assert prev_sell["estimated_realized_pnl_usd"] == 496.39
+    # R19-18: fee-inclusive sell preview PnL subtracts buy cost basis ($4,003.20) from signed net ($4,496.39).
+    assert prev_sell["estimated_realized_pnl_usd"] == 493.19
     assert prev_sell["sufficient_shares"] is True
 
     # Execute sell
@@ -581,7 +582,7 @@ def test_no_velocity_brake_flash_crash_buys_and_spike_takes_profit(tmp_path: Pat
     assert db2.get_bot(bot2.id).tp_tiers[0].status == "filled"
 
 
-class MockLiveBroker(BrokerAdapter):
+class MockLiveBroker(SyntheticBrokerAdapter):
     """Simulates SinoPac Shioaji live async order lifecycle: submitted -> partial/filled/cancelled + positions & cash API."""
 
     def __init__(self, market_data: MarketDataProvider) -> None:
@@ -633,6 +634,7 @@ class MockLiveBroker(BrokerAdapter):
         oid = f"LIVE-{self._seq:04d}"
         self.placed_orders.append(req)
         self.order_updates[oid] = BrokerOrderUpdate(
+            account_identity=self.order_account_identity(),
             broker_order_id=oid,
             symbol=req.symbol,
             action=req.action,
@@ -658,6 +660,7 @@ class MockLiveBroker(BrokerAdapter):
         upd = self.order_updates.get(broker_order_id)
         if upd:
             upd.status = "cancelled"
+            upd.cancel_quantity = upd.order_qty - upd.filled_qty
             upd.message = "已撤單"
         return True, "已撤單"
 
@@ -686,7 +689,7 @@ def make_live_engine(
     db.save_settings(s_live)
     db.save_pools(PoolAllocation())
     live = MockLiveBroker(md)
-    eng.broker = live
+    live.attach(eng)
     live.set_order_callback(eng._handle_broker_order_callback)
     # Force RTH open so tests execute synchronously regardless of local wall clock
     eng._must_queue_for_rth = lambda _s=None: False  # type: ignore[method-assign]
@@ -796,7 +799,8 @@ def test_live_broker_sell_cancel_reverts_leg_without_fake_ledger(tmp_path: Path)
 
     # Broker cancels order (e.g., manual cancel in app or DAY expiry) -> reverts cleanly!
     sell_oid = db.list_open_orders()[0].broker_order_id
-    live.order_updates[sell_oid].status = "cancelled"
+    cancelled = live.order_updates[sell_oid]
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     live.order_updates[sell_oid].message = "收盤未成交自動取消"
     evs_c = eng.sync_broker_orders()
     assert any(e["event"] == "order_cancelled" for e in evs_c)
@@ -927,7 +931,8 @@ def test_live_broker_auto_sync_cash_respects_open_orders_safety(tmp_path: Path):
 
     # Cancel open order -> now 0 open orders in flight -> periodic reconciliation safely auto-aligns!
     oid = db.list_open_orders()[0].broker_order_id
-    live.order_updates[oid].status = "cancelled"
+    cancelled = live.order_updates[oid]
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     eng.sync_broker_orders()
     assert db.list_open_orders() == []
 
@@ -1050,7 +1055,8 @@ def test_p0_partial_fill_exact_marginal_avg_price_and_tp2_no_zombie_shares(tmp_p
     assert db.get_bot(bot.id).total_shares == 42
 
     # Remainder cancelled -> remaining unfilled TP2 + TP3 MUST equal 42 (ZERO zombie shares!)
-    live.order_updates[tp2_ord.broker_order_id].status = "cancelled"
+    cancelled = live.order_updates[tp2_ord.broker_order_id]
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     eng.sync_broker_orders()
     b_after = db.get_bot(bot.id)
     assert b_after.total_shares == 42

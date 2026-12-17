@@ -79,6 +79,10 @@ Json AppContext::read(core::BrokerType a, StrandFn fn, std::int64_t timeout_ms) 
     return run_read(actor(a), a, std::move(fn), timeout_ms);
 }
 
+Json AppContext::read_uncancellable(core::BrokerType a, StrandFn fn, std::int64_t timeout_ms) {
+    return run_read_uncancellable(actor(a), a, std::move(fn), timeout_ms);
+}
+
 Json AppContext::mutate(core::BrokerType a, MutationOptions opts, StrandFn fn) {
     struct CacheInvalidator {
         DashboardCache* cache;
@@ -185,28 +189,25 @@ std::string AppContext::now_iso() const { return core::format_iso_utc(clock.now_
 // ------------------------------------------------------------------------------------------------- errors
 HttpResponse error_response(const std::exception& e) {
     if (const auto* h = dynamic_cast<const HttpError*>(&e)) return h->response();
-    if (dynamic_cast<const engine::EngineError*>(&e) != nullptr || dynamic_cast<const engine::GateBlocked*>(&e) != nullptr ||
-        dynamic_cast<const storage::codec::CodecError*>(&e) != nullptr || dynamic_cast<const std::invalid_argument*>(&e) != nullptr) {
+    if (dynamic_cast<const engine::ConflictError*>(&e)) return HttpResponse::detail(409, e.what());
+    if (dynamic_cast<const engine::EngineError*>(&e) || dynamic_cast<const engine::GateBlocked*>(&e))
         return HttpResponse::detail(400, e.what());
-    }
-    HttpResponse r;
-    r.status = 500;
-    r.body = "Internal Server Error";
-    r.set("content-type", "text/plain; charset=utf-8");
-    return r;
+    if (dynamic_cast<const storage::codec::CodecError*>(&e) || dynamic_cast<const std::invalid_argument*>(&e))
+        return HttpResponse::detail(400, "資料格式有誤，無法完成操作。請核對輸入與委託紀錄後再試。");
+    return HttpResponse::detail(500, "系統無法確認操作結果，帳款與圈存請以對帳結果為準。請先核對委託與成交紀錄，切勿重複送單。");
 }
 
 HttpResponse with_replay(AppContext& ctx, core::BrokerType a, const std::string& key, const HttpRequest& req,
-                         const std::function<HttpResponse(bool replayed)>& run) {
+                         const std::function<HttpResponse(bool replayed)>& run, const std::string& review_digest) {
     storage::LedgerDb& ledger = ctx.store.ledger(a);
-    const bool seen = ctx.writes.replay_seen(ledger, key, req);
+    const bool seen = ctx.writes.replay_seen(ledger, key, req, review_digest);
     HttpResponse r = run(seen);
     if (seen) {
         r.set("X-Idempotent-Replay", "1");
         return r;
     }
     try {
-        ctx.writes.replay_store(ledger, key, req, r, ctx.now_iso());
+        ctx.writes.replay_store(ledger, key, req, r, ctx.now_iso(), review_digest);
     } catch (const std::exception&) {
         // the engine's own idempotency record still protects a retried order
     }

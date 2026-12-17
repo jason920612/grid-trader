@@ -390,7 +390,7 @@ TEST_SUITE("stage2_classic_grid") {
         CHECK_FALSE(mid_bot->classic_grid->levels[2].holding_shares.is_positive());
 
         // Reverse manual fill -> must restore classic_grid levels & realized_grid_profit_usd cleanly!
-        (void)engine::reverse_manual_fill(*e.ctx, unk.id, "wrong price");
+        (void)engine::reverse_manual_fill(*e.ctx, unk.id, "wrong price", engine::review_revision(*e.ctx->db().get_order_by_id(unk.id)));
         const auto post_rev = e.ctx->db().get_bot(bot_id);
         REQUIRE(post_rev.has_value());
         CHECK(post_rev->classic_grid->realized_grid_profit_usd == Money{});

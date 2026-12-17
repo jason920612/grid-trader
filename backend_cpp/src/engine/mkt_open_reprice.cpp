@@ -69,12 +69,14 @@ bool rp_idem_exists(EngineContext& ctx, const std::string& key) {
 std::optional<EngineEvent> complete_cancelled_mkt_reprice(EngineContext& ctx, OrderGateway& gw, const storage::OrderRecord& order,
                                                           const QueuedCompensationOrder& comp) {
     auto o = ctx.db().get_order_by_id(order.id);
-    if (!o || o->status != core::OrderStatus::Cancelled || !o->mkt_reprice_requested || o->mkt_reprice_done || o->user_cancel_requested) {
+    if (!o || o->status != core::OrderStatus::Cancelled || !o->mkt_reprice_requested || o->mkt_reprice_done ||
+        o->user_cancel_requested || ctx.db().get_kv("unverified_cancel:" + o->id).has_value() ||
+        ctx.db().get_kv("identity_conflict:" + o->id).has_value()) {
         return std::nullopt;
     }
     Shares rem = remaining(*o);
     const std::int64_t next_attempt = o->reprice_attempts + 1;
-    if (!rem.is_positive() || next_attempt > kMktOpenMaxReprices || comp.status == CompStatus::CancelledUser) {
+    if (immediate_tif(o->tif) || immediate_tif(comp.tif) || !rem.is_positive() || next_attempt > kMktOpenMaxReprices || comp.status == CompStatus::CancelledUser) {
         o->mkt_reprice_done = true;
         o->mkt_reprice_requested = false;
         o->updated_at = ctx.now_iso();
@@ -125,7 +127,7 @@ std::optional<EngineEvent> complete_cancelled_mkt_reprice(EngineContext& ctx, Or
     const Px new_lmt = best_open_marketable_price(ctx, o->symbol, o->action, rem, live_px, next_attempt, anchor);
     if (!new_lmt.is_positive()) return std::nullopt;
 
-    const storage::TifType rp_tif = ctx.profile().tw() ? storage::TifType::Rod : storage::TifType::Day;
+    const auto rp_tif = normalize_tif_for_market(ctx.market(), o->tif);
     if (o->action == core::Action::Buy) {
         const Money other_open_buy_gross = buy_reservations(ctx, s, {}, true).open_buy_gross;
         FeeArgs fa;
@@ -204,11 +206,23 @@ std::optional<EngineEvent> complete_cancelled_mkt_reprice(EngineContext& ctx, Or
             ctx.touch();
             return std::nullopt;
         }
+        const auto reprice_block_zh = [](std::string_view code) -> std::string {
+            if (code.empty()) return "券商拒單";
+            if (code == "kill_switch") return "全域急停已啟動";
+            if (code == "broker_unhealthy") return "券商連線暫時異常";
+            if (code == "insufficient_cash" || code == "cash_gate" || code == "cash_blocked") return "可用資金不足或受交割鎖定";
+            if (code == "t1_lock" || code == "insufficient_shares") return "可用賣出股數不足或受台股 T+1 限制";
+            if (code == "disposition_reserve_pending" || code == "disposition_blocked") return "處置股預收款券待確認或遭拒";
+            if (code == "market_closed" || code == "closing_auction") return "目前非可委託時段";
+            if (code == "price_band") return "價格超出漲跌停限制";
+            return "受風控或券商規則攔截";
+        };
+        const std::string bc_zh = reprice_block_zh(first_bc);
         if (auto fresh = ctx.db().get_order_by_id(o->id)) {
             fresh->mkt_reprice_done = true;
             fresh->mkt_reprice_requested = false;
             fresh->updated_at = ctx.now_iso();
-            fresh->note += " | 開盤市價追價補單失敗（" + (first_bc.empty() ? std::string("券商拒單") : first_bc) + "）";
+            fresh->note += " | 開盤市價追價補單失敗（" + bc_zh + "）";
             ctx.db().save_order(*fresh);
         }
         ctx.touch();
@@ -219,7 +233,7 @@ std::optional<EngineEvent> complete_cancelled_mkt_reprice(EngineContext& ctx, Or
         fp["comp_id"] = o->comp_id ? Json(*o->comp_id) : Json(nullptr);
         fp["quantity"] = rem.count();
         fp["block_code"] = first_bc;
-        fp["reason"] = "開盤市價追價補單失敗（" + (first_bc.empty() ? std::string("券商拒單") : first_bc) + "），請立即檢視委託狀態";
+        fp["reason"] = "開盤市價追價補單失敗（" + bc_zh + "），請檢視委託狀態並確認是否需手動補單";
         fp["result"] = std::move(res);
         EngineEvent fev = make_event("open_mkt_reprice_failed", std::move(fp));
         ctx.emit_and_notify(fev);
@@ -319,7 +333,9 @@ std::vector<EngineEvent> drive_open_mkt_reprices(EngineContext& ctx, OrderGatewa
                     o_off->mkt_reprice_requested = false;
                     o_off->updated_at = ctx.now_iso();
                     ctx.db().save_order(*o_off);
-                    if (!already_replaced) ev_r = on_order_session_expired(ctx, *o_off);
+                    const auto comp = ctx.db().get_compensation_order(*o_off->comp_id);
+                if (!already_replaced && !immediate_tif(o_off->tif) && (!comp || !immediate_tif(comp->tif)))
+                    ev_r = on_order_session_expired(ctx, *o_off);
                 });
                 if (ev_r) events.push_back(std::move(*ev_r));
             }
@@ -379,7 +395,7 @@ std::vector<EngineEvent> drive_open_mkt_reprices(EngineContext& ctx, OrderGatewa
         auto o_opt = ctx.db().get_order_by_id(oid);
         if (!o_opt) continue;
         auto& o = *o_opt;
-        if (o.leg_type != storage::LegType::Spot ||
+        if (immediate_tif(o.tif) || o.leg_type != storage::LegType::Spot ||
             (o.status != core::OrderStatus::Submitted && o.status != core::OrderStatus::PartiallyFilled) ||
             o.broker_order_id.empty() || !o.comp_id || o.user_cancel_requested || o.mkt_reprice_requested || o.mkt_reprice_done ||
             o.reprice_attempts >= kMktOpenMaxReprices) {
@@ -395,7 +411,7 @@ std::vector<EngineEvent> drive_open_mkt_reprices(EngineContext& ctx, OrderGatewa
         if (o.action == core::Action::Buy && disposition_blocks_buy(ctx, o.symbol, rem)) continue;
         const auto& comp = get_comp(o.comp_id);
         if (!comp || comp->source != storage::CompSource::Spot || comp->cap_mode != storage::CapMode::BestOpen ||
-            comp->status == CompStatus::CancelledUser) {
+            immediate_tif(comp->tif) || comp->status == CompStatus::CancelledUser) {
             continue;
         }
         const std::string ref_ts = (o.last_reprice_at && !o.last_reprice_at->empty()) ? *o.last_reprice_at : o.created_at;
@@ -432,7 +448,7 @@ std::vector<EngineEvent> drive_open_mkt_reprices(EngineContext& ctx, OrderGatewa
 
         // Re-verify fresh snapshot right before persisting flag (never overwrite fills)
         auto fresh = ctx.db().get_order_by_id(oid);
-        if (!fresh || (fresh->status != core::OrderStatus::Submitted && fresh->status != core::OrderStatus::PartiallyFilled) ||
+        if (!fresh || immediate_tif(fresh->tif) || (fresh->status != core::OrderStatus::Submitted && fresh->status != core::OrderStatus::PartiallyFilled) ||
             !remaining(*fresh).is_positive() || fresh->user_cancel_requested || fresh->mkt_reprice_requested ||
             fresh->mkt_reprice_done) {
             continue;

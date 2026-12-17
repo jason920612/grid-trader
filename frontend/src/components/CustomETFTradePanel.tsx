@@ -13,18 +13,10 @@ import {
   X,
 } from 'lucide-react'
 import { useAppDialog } from './AppDialogProvider'
-import {
-  api,
-  clearPendingOrderKey,
-  getOrCreatePendingOrderKey,
-  isAmbiguousOrderError,
-  isDefiniteRejectionError,
-  markPendingOrderUnknown,
-} from '../api'
+import { api, UNKNOWN_ORDER_EVENT } from '../api'
 import type {
   CustomETFItem,
   CustomETFTradePreview,
-  CustomETFTradeResult,
   DashboardSnapshot,
   TifType,
 } from '../types'
@@ -39,9 +31,16 @@ import {
   isPaperAccount,
   isTwAccount,
 } from '../utils/format'
-import { resolveEffectiveFreeCash } from '../utils/cashDisplay'
-import { orderCheckPlace, queuedExecution } from '../utils/marketCopy'
-import { isCustomEtfRequestable, useCustomEtfRequestable } from '../utils/liveCustomEtfs'
+import { brokerCashForReview, resolveEffectiveFreeCash } from '../utils/cashDisplay'
+import { receiptAfterEtfCancel, type EtfPanelReceipt } from '../utils/etfReceipt'
+import { etfQueuePlan, etfTifOptions, twEtfQueueHint } from '../utils/etfTif'
+import { etfQuoteBlock, etfTradeControls } from '../utils/etfTradeControls'
+import { useTradeContext } from '../utils/useTradeContext'
+import { etfActionLabel, submitEtfOrder } from '../utils/etfSubmission'
+import type { DashboardRefresh } from '../utils/reconcileStatus'
+import { orderNotice } from '../utils/orderNotice'
+import { hasUnresolvedUnknownKey } from '../utils/orderSubmissionGuard'
+import { isCustomEtfListFresh, isCustomEtfRequestable, useCustomEtfRequestable } from '../utils/liveCustomEtfs'
 import { CashDeficitAckModal } from './CashDeficitAckModal'
 import type { ColorScheme } from '../types'
 
@@ -54,7 +53,7 @@ interface CustomETFTradePanelProps {
   initialActionSeq?: number
   onActionPrefillApplied?: () => void
   showMainAccountFooter?: boolean
-  onRefresh: () => Promise<void>
+  onRefresh: DashboardRefresh
   onOpenWallet?: () => void
   onOpenCashDeficitAck?: () => void
   onManageEtf?: (etfId: string) => void
@@ -119,7 +118,7 @@ export function CustomETFTradePanel({
   const [previewErr, setPreviewErr] = useState<string>('')
   const [previewLoading, setPreviewLoading] = useState<boolean>(false)
   const [tradeSubmitting, setTradeSubmitting] = useState<boolean>(false)
-  const [lastReceipt, setLastReceipt] = useState<CustomETFTradeResult | null>(null)
+  const [lastReceipt, setLastReceipt] = useState<EtfPanelReceipt | null>(null)
   const [cancellingCompId, setCancellingCompId] = useState<string | null>(null)
   const [cancellingAllComps, setCancellingAllComps] = useState<boolean>(false)
   const [localDeficitAckOpen, setLocalDeficitAckOpen] = useState<boolean>(false)
@@ -128,14 +127,21 @@ export function CustomETFTradePanel({
     setLocalDeficitAckOpen(false)
   }, [acctId])
 
-  const willQueueForOpen = forceQueueOffHours || (isOffHours && queueForOpen)
-  const effTif: TifType = isTw
-    ? ['ROD', 'IOC', 'FOK'].includes(tif)
-      ? tif
-      : 'ROD'
-    : ['DAY', 'ATC'].includes(tif)
-    ? tif
-    : 'DAY'
+  const requestedQueue = forceQueueOffHours || (isOffHours && queueForOpen)
+  const planSig = JSON.stringify([
+    acctId, etf.id, tradeAction, tradeAction === 'BUY' ? budgetUsd : '',
+    tradeAction === 'SELL' ? sellRatioPct : '', slippagePct, requestedQueue,
+    marketSession?.is_rth, marketSession?.can_execute_rth_now, marketSession?.is_preopen_auction, marketSession?.is_closing_auction,
+  ])
+  const currentPlan = preview && preview.etf_id === etf.id && previewSig === planSig ? preview : null
+  const tifPlan = previewLoading || previewErr ? null : currentPlan
+  const tifOptions = etfTifOptions(isTw, marketSession, tifPlan, requestedQueue, tif)
+  const effTif = tifOptions.includes(tif) ? tif : tifOptions[0]
+  const preopen = isTw && marketSession?.is_preopen_auction
+  const { willQueueForOpen, immediate, opening } = etfQueuePlan(
+    effTif, requestedQueue, preopen, currentPlan, marketSession?.next_rth_exec_tw)
+  const queueAction = immediate ? `開盤後送出整股 ${effTif} 限價單`
+    : isTw ? '起掛 ROD 限價單' : '開盤緩衝後送出限價單'
 
   const etfRequestable = useCustomEtfRequestable(acctId, etf.id)
   const previewSeqRef = useRef(0)
@@ -145,18 +151,31 @@ export function CustomETFTradePanel({
   const prevIsTwRef = useRef<boolean>(isTw)
   const appliedActionSeqRef = useRef<number>(0)
 
+  // Once the background poll settles this ticket, retire its stale warning
+  // without hiding the receipt of a newer trade in the same panel.
+  useEffect(() => {
+    const key = lastReceipt?.pendingKey
+    if (!key) return
+    const syncReceipt = () => {
+      if (!hasUnresolvedUnknownKey(key)) {
+        setLastReceipt(current => current?.pendingKey === key ? null : current)
+      }
+    }
+    window.addEventListener(UNKNOWN_ORDER_EVENT, syncReceipt)
+    syncReceipt()
+    return () => window.removeEventListener(UNKNOWN_ORDER_EVENT, syncReceipt)
+  }, [lastReceipt?.pendingKey])
+
   // Keep TIF & default budget aligned when switching US <-> TW accounts
   useEffect(() => {
     if (prevIsTwRef.current !== isTw) {
       prevIsTwRef.current = isTw
       setTif(isTw ? 'ROD' : 'DAY')
       setBudgetUsd(isTw ? '100000' : '5000')
-    } else if (isTw && !['ROD', 'IOC', 'FOK'].includes(tif)) {
-      setTif('ROD')
-    } else if (!isTw && !['DAY', 'ATC'].includes(tif)) {
-      setTif('DAY')
+    } else if (tifPlan && tif !== effTif) {
+      setTif(effTif)
     }
-  }, [isTw, tif])
+  }, [isTw, tif, effTif, tifPlan])
 
   // P11 P3-4: Reset form fields, stale preview & receipt cleanly when switching selected ETF or account!
   useEffect(() => {
@@ -175,7 +194,6 @@ export function CustomETFTradePanel({
       setPreviewErr('')
       setPreviewLoading(false)
       setLastReceipt(null)
-      tradeIdemRef.current = null
     }
   }, [acctId, etf.id, etf.slippage_limit_pct, initialActionSeq])
 
@@ -197,8 +215,8 @@ export function CustomETFTradePanel({
       (dashboard.compensation_queue ?? []).filter(
         (c) =>
           c.source === 'custom_etf' &&
-          c.bot_id === etf.id &&
-          (c.status === 'queued' || c.status === 'processing')
+          (c.custom_etf_id ?? c.bot_id) === etf.id &&
+          (c.status === 'queued' || c.status === 'processing' || c.status === 'resting_limit')
       ),
     [dashboard.compensation_queue, etf.id]
   )
@@ -243,17 +261,6 @@ export function CustomETFTradePanel({
   const openOrdersCount = dashboard.summary.open_orders_count ?? 0
   const effectiveFreeCashUsd = dashboard.anti_default_guard?.effective_free_cash_usd ?? null
   const cashBlockActive = Boolean(dashboard.anti_default_guard?.cash_block_active)
-
-  const currentFormSig = [
-    acctId,
-    etf.id,
-    tradeAction,
-    tradeAction === 'BUY' ? budgetUsd : '',
-    tradeAction === 'SELL' ? sellRatioPct : '',
-    effTif,
-    slippagePct,
-    willQueueForOpen ? 'Q' : 'N',
-  ].join('|')
 
   // Debounced live pre-trade preview
   useEffect(() => {
@@ -300,7 +307,7 @@ export function CustomETFTradePanel({
 
     const seq = ++previewSeqRef.current
     const targetId = etf.id
-    const reqFormSig = currentFormSig
+    const reqFormSig = planSig
     let alive = true
     let retryTimer: ReturnType<typeof setTimeout> | undefined
     const abort = new AbortController()
@@ -329,13 +336,14 @@ export function CustomETFTradePanel({
             setPreview(res)
             setPreviewSig(reqFormSig)
             setPreviewErr('')
+            if (etfQuoteBlock(res, tradeAction)) retryTimer = setTimeout(() => setPreviewRetryTick(n => n + 1), 15_000)
           }
         })
         .catch((err) => {
           if (alive && seq === previewSeqRef.current) {
             setPreview(null)
             setPreviewSig('')
-            setPreviewErr((err as Error).message || '試算失敗')
+            setPreviewErr(orderNotice(err, undefined, '試算失敗，請檢查輸入後重試。'))
             retryTimer = setTimeout(() => setPreviewRetryTick((n) => n + 1), 15_000)
           }
         })
@@ -360,6 +368,10 @@ export function CustomETFTradePanel({
     etf.total_shares,
     etf.open_orders_count,
     etf.queued_comps_count,
+    etf.has_pending_resume,
+    etf.has_cancellable_remainder,
+    etf.has_unclear_orders,
+    etf.needs_review_count,
     freeCash,
     dashboard.pools.broker_cash_usd,
     dashboard.pools.skimmed_cash_pool_usd,
@@ -380,33 +392,36 @@ export function CustomETFTradePanel({
     willQueueForOpen,
     acctId,
     isTw,
-    currentFormSig,
+    planSig,
     previewRetryTick,
   ])
 
-  const hasProcessingComp = etfComps.some((c) => c.status === 'processing')
-  const hasQueuedBuyComp = etfComps.some((c) => c.action === 'BUY')
-  const previewIsFresh = Boolean(preview && previewSig === currentFormSig && !previewLoading)
+  const controls = etfTradeControls(tradeAction, etf, preview?.etf_id === etf.id ? preview : null, etfComps)
+  const previewIsFresh = Boolean(etfRequestable && currentPlan && currentPlan.tif === effTif &&
+    !previewLoading && !previewErr)
+  const quoteBlock = currentPlan && etfQuoteBlock(currentPlan, tradeAction)
 
   const canSubmitTrade = Boolean(
     previewIsFresh &&
       preview &&
       !tradeSubmitting &&
+      !cancellingAllComps &&
+      !cancellingCompId &&
       !killSwitch &&
       preview.executable_legs_count > 0 &&
       (tradeAction === 'SELL' || preview.sufficient_funds) &&
-      (isPaper || !preview.has_untradable_quotes) &&
-      (tradeAction === 'BUY'
-        ? etf.needs_review_count === 0 && !hasProcessingComp
-        : tradeAction === 'SELL'
-        ? preview.open_orders_count === 0 && !hasProcessingComp && !hasQueuedBuyComp
-        : preview.open_orders_count === 0 &&
-          etfComps.length === 0 &&
-          (preview.queued_comps_count ?? 0) === 0)
+      !quoteBlock &&
+      controls.allowed
   )
 
+  const isStillValidContext = useTradeContext(acctId, JSON.stringify([
+    planSig, effTif, tradeNote, etf.updated_at, preview?.total_buy_net_usd, preview?.total_sell_net_usd,
+    controls.pendingResume, preview?.has_unclear_orders,
+    preview?.legs.map(l => [l.symbol, l.action, l.planned_shares, l.limit_price]),
+  ]), canSubmitTrade, onNotify)
+
   const handleSubmitTrade = async () => {
-    if (tradeInFlightRef.current || !preview || !previewIsFresh || tradeSubmitting || killSwitch) {
+    if (tradeInFlightRef.current || !canSubmitTrade) {
       return
     }
     tradeInFlightRef.current = true
@@ -428,8 +443,7 @@ export function CustomETFTradePanel({
       return
     }
 
-    const actZh =
-      tradeAction === 'BUY' ? '買進' : tradeAction === 'SELL' ? '賣出' : '再平衡'
+    const actZh = etfActionLabel[tradeAction]
     const estTotal =
       tradeAction === 'BUY'
         ? `預計實扣 ${fmtMoney(preview.total_buy_net_usd, ccy)}`
@@ -442,7 +456,7 @@ export function CustomETFTradePanel({
 
     if (!isPaper) {
       const rebalanceQueueNote =
-        willQueueForOpen && tradeAction === 'REBALANCE'
+        willQueueForOpen && !immediate && tradeAction === 'REBALANCE'
           ? `\n注意：開盤時若部分賣出成分股跳空低於底線，會掛在底價續等反彈（不撤單）；現金充足的買進成分股仍會依防違約安全閘門照常執行（可能先形成淨買進）。\n`
           : '\n'
       const ok = await dialog.confirm({
@@ -453,7 +467,7 @@ export function CustomETFTradePanel({
           ? `自組 ETF：${etf.ticker}（${etf.name}）\n` +
             `操作：${actZh}（共 ${preview.executable_legs_count} 檔成分股，限價 LMT / ${effTif}）\n` +
             `${estTotal}（預估費用 ${fmtMoney(preview.total_fees_usd, ccy)}）\n` +
-            `預計執行：${marketSession?.next_rth_exec_tw || (isTw ? '下次台股開盤' : '下次美股開盤')}（${isTw ? '08:30 起直接掛真實 ROD 限價單' : '開盤緩衝後送出限價單'}；買進不高於上限、賣出不低於底線，跳空不撤單、未成交跨日續掛）\n` +
+            `預計於 ${opening} ${queueAction}，買進不高於上限、賣出不低於底線。${immediate ? '' : '未成交跨日續掛。'}\n` +
             `${rebalanceQueueNote}` +
             `確認將這組自組 ETF 籃子排入開盤補償佇列？`
           : `自組 ETF：${etf.ticker}（${etf.name}）\n` +
@@ -466,125 +480,51 @@ export function CustomETFTradePanel({
       if (!ok) return
     }
 
-    const parsedBudget = Number(budgetUsd)
-    const parsedRatio = Number(sellRatioPct)
-    const parsedSlip = Number(slippagePct)
-    const reqSig = [
-      acctId,
-      etf.id,
-      tradeAction,
-      tradeAction === 'BUY' ? parsedBudget.toFixed(2) : '',
-      tradeAction === 'SELL' ? parsedRatio.toFixed(2) : '',
-      effTif,
-      parsedSlip.toFixed(2),
-    ].join('|')
-    const etfSummary = `自組 ETF ${etf.ticker} ${actZh}`
-    const idemKey = getOrCreatePendingOrderKey('etf', acctId, reqSig, 'etftrade', etfSummary)
-    tradeIdemRef.current = { sig: reqSig, key: idemKey }
-
+    if (!isStillValidContext()) return
+    if (!isCustomEtfRequestable(acctId, etf.id) || !isCustomEtfListFresh()) {
+      onNotify('成分股資料已過期，本次未送出。請待畫面更新後重新確認。')
+      void onRefresh().catch(() => onNotify('無法更新成分股，請檢查連線後重新整理。'))
+      return
+    }
     setTradeSubmitting(true)
     try {
-      const res = await api.tradeCustomETF(
-        etf.id,
+      const { receipt, message } = await submitEtfOrder(
+        etf,
         {
           action: tradeAction,
-          budget_usd: tradeAction === 'BUY' ? parsedBudget : undefined,
-          sell_ratio_pct: tradeAction === 'SELL' ? parsedRatio : undefined,
+          budget_usd: tradeAction === 'BUY' ? Number(budgetUsd) : undefined,
+          sell_ratio_pct: tradeAction === 'SELL' ? Number(sellRatioPct) : undefined,
           tif: effTif,
-          slippage_limit_pct: parsedSlip,
+          slippage_limit_pct: Number(slippagePct),
           note: tradeNote.trim(),
           queue_for_open: willQueueForOpen,
         },
         acctId,
-        idemKey
+        tradeIdemRef,
+        opening,
+        preview
       )
-      if (res.unknown_count > 0 || res.unknown) {
-        markPendingOrderUnknown(
-          'etf',
-          acctId,
-          reqSig,
-          etfSummary,
-          res.message || `籃子含狀態不明委託，請核對${orderCheckPlace(acctId)}`,
-          idemKey
-        )
-      } else {
-        clearPendingOrderKey('etf', acctId, reqSig)
-        tradeIdemRef.current = null
+      if (receipt) {
+        setLastReceipt({ ...receipt, pendingKey: receipt.requiresReconciliation ? tradeIdemRef.current?.key : undefined })
+        setTradeNote('')
       }
-      setLastReceipt(res)
-      setTradeNote('')
-      const replayTag = res.idempotent_replay ? '（重送回放）' : ''
-      const plannedCnt = res.planned_count || res.legs.length
-      const skippedCnt = res.skipped_count || 0
-      const partialCancelledCnt = res.partial_cancelled_count || 0
-      const isAborted = Boolean(res.aborted_reason) || skippedCnt > 0
-      if (res.queued) {
-        const queuedCnt = res.queued_count ?? plannedCnt
-        if (
-          res.idempotent_replay &&
-          (res.filled_count > 0 ||
-            res.submitted_count > 0 ||
-            res.cancelled_count > 0 ||
-            res.rejected_count > 0 ||
-            skippedCnt > 0)
-        ) {
-          onNotify(
-            `🕒 自組 ETF $${res.ticker} ${actZh}${replayTag}目前狀態：待開盤/待機 ${queuedCnt}｜成交 ${res.filled_count}｜送出 ${res.submitted_count}｜取消 ${res.cancelled_count}｜拒單 ${res.rejected_count}｜失敗 ${skippedCnt}`
-          )
-        } else {
-          onNotify(
-            `🕒 自組 ETF $${res.ticker} ${actZh}${replayTag}已排入開盤補償佇列（共 ${queuedCnt} 檔，預計 ${
-              res.scheduled_open_tw || marketSession?.next_rth_exec_tw || '開盤後'
-            } 自動執行）`
-          )
-        }
-      } else if (res.unknown_count > 0 || res.unknown) {
-        onNotify(
-          `⚠️ 自組 ETF ${res.ticker}${replayTag} 含 ${res.unknown_count} 筆狀態不明委託（略過 ${skippedCnt} 筆），請立即至${orderCheckPlace(acctId)}核對！`
-        )
-      } else if (isAborted) {
-        onNotify(
-          `⚠️ 自組 ETF ${res.ticker} ${actZh}${replayTag}中途已中止（原計畫 ${plannedCnt} 檔：成交 ${res.filled_count}｜送出 ${res.submitted_count}｜未送/略過 ${skippedCnt}｜取消 ${res.cancelled_count}｜拒單 ${res.rejected_count}）`
-        )
-      } else if (
-        res.filled_count === plannedCnt &&
-        plannedCnt > 0 &&
-        res.submitted_count === 0 &&
-        res.rejected_count === 0 &&
-        res.cancelled_count === 0 &&
-        partialCancelledCnt === 0
-      ) {
-        onNotify(
-          `自組 ETF ${res.ticker} ${actZh}${replayTag}已全數成交（共 ${res.filled_count}/${plannedCnt} 檔成分股）`
-        )
-      } else if (res.submitted_count > 0) {
-        onNotify(
-          `自組 ETF ${res.ticker} ${actZh}${replayTag}已送出 ${res.submitted_count}/${plannedCnt} 筆${isPaper ? '模擬委託' : '至券商'}（成交 ${res.filled_count}｜拒單 ${res.rejected_count}），等待回報入帳`
-        )
-      } else {
-        onNotify(
-          `自組 ETF ${res.ticker} ${actZh}${replayTag}結果（計畫 ${plannedCnt}：成交 ${res.filled_count}｜部分成交撤單 ${partialCancelledCnt}｜送出 ${res.submitted_count}｜取消 ${res.cancelled_count}｜拒單 ${res.rejected_count}）`
-        )
-      }
-      await onRefresh()
-    } catch (e) {
-      if (isDefiniteRejectionError(e)) {
-        clearPendingOrderKey('etf', acctId, reqSig)
-        tradeIdemRef.current = null
-        await onRefresh()
-        onNotify(`自組 ETF ${actZh}失敗：${(e as Error).message}`)
-      } else {
-        markPendingOrderUnknown('etf', acctId, reqSig, etfSummary, (e as Error).message, idemKey)
-        await onRefresh()
-        onNotify(
-          isAmbiguousOrderError(e)
-            ? `⚠️ ${(e as Error).message}`
-            : `⚠️ 自組 ETF ${actZh}結果不明（${(e as Error).message}），切勿重複送單！請檢查${orderCheckPlace(acctId)}`
-        )
-      }
+      setPreviewRetryTick(tick => tick + 1)
+      onNotify(message)
     } finally {
+      // A refresh error must not turn a confirmed partial fill into an unknown submission.
+      await onRefresh().catch(() =>
+        onNotify('畫面尚未更新，系統仍會自動核對成交。請重新整理後核對委託，勿重複下單。'))
       setTradeSubmitting(false)
     }
+  }
+
+  const refreshAfterCancel = async () => {
+    if (prevEtfKeyRef.current === `${acctId}:${etf.id}`) {
+      previewSeqRef.current++
+      setPreview(null)
+      setPreviewRetryTick(tick => tick + 1)
+    }
+    await onRefresh().catch(() => onNotify('預約與續送狀態尚未更新，請重新整理後核對，勿重複操作。'))
   }
 
   const containerCls =
@@ -814,19 +754,20 @@ export function CustomETFTradePanel({
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="mb-1 block text-[11px] text-[#848E9C]">效期 (TIF)</label>
-              <div className={isTw ? 'grid grid-cols-1 gap-1' : 'grid grid-cols-2 gap-1'}>
-                {(isTw ? (['ROD'] as const) : (['DAY', 'ATC'] as const)).map((t) => (
+              <div className="flex gap-1">
+                {tifOptions.map((t) => (
                   <button
                     key={t}
                     type="button"
                     onClick={() => setTif(t)}
-                    className={`rounded-md border py-1.5 font-mono-num text-[11px] font-semibold ${
-                      tif === t
+                    aria-pressed={effTif === t}
+                    className={`flex-1 rounded-md border py-1.5 font-mono-num text-[11px] font-semibold ${
+                      effTif === t
                         ? 'border-[#F96A24] bg-[#F96A24]/15 text-[#F96A24]'
                         : 'border-[#2B2F36] bg-[#1B1D22] text-[#848E9C]'
                     }`}
                   >
-                    {isTw ? 'ROD（當日有效）' : t}
+                    {t === 'ROD' && tifOptions.length === 1 ? 'ROD（當日有效）' : t}
                   </button>
                 ))}
               </div>
@@ -844,6 +785,13 @@ export function CustomETFTradePanel({
               />
             </div>
           </div>
+
+          {isTw && (preopen || willQueueForOpen) && (
+            <div className="text-[11px] leading-relaxed text-amber-300">
+              {twEtfQueueHint}
+              {preopen && immediate && ` 已選 ${effTif}，預計於 ${opening} 送出。`}
+            </div>
+          )}
 
           {/* Optional Note */}
           <input
@@ -908,7 +856,7 @@ export function CustomETFTradePanel({
                         </div>
                       ) : (
                         <span className="truncate text-[10px] text-[#848E9C]">
-                          {lg.skipped_reason || '略過'}
+                          {orderNotice(lg.skipped_reason, undefined, '略過')}
                         </span>
                       )}
                     </div>
@@ -980,7 +928,7 @@ export function CustomETFTradePanel({
                   {preview.warnings.map((w, i) => (
                     <div key={i} className="flex items-start gap-1.5">
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
-                      <span>{w}</span>
+                      <span>{orderNotice(w, undefined, '請先核對成分股、成交與可用餘額。')}</span>
                     </div>
                   ))}
                   {preview.anti_default_block_code === 'cash_mismatch' && isLive && (
@@ -1004,27 +952,34 @@ export function CustomETFTradePanel({
           )}
         </div>
 
+        {quoteBlock && <div role="status" className="text-xs text-amber-300">{quoteBlock}</div>}
+
+        {tradeAction === 'SELL' && previewIsFresh && (controls.sellBlock || controls.pendingResume) && (
+          <div className="text-xs text-amber-300">
+            {controls.sellBlock || '賣出會取消原籃子的續送計畫，已送出的委託不會一併撤銷。'}
+          </div>
+        )}
+
         {/* Off-Hours RTH Open Compensation Switch */}
         {isOffHours && (
           <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/8 p-2.5 text-[11px]">
             <input
               type="checkbox"
               checked={willQueueForOpen}
-              disabled={forceQueueOffHours}
+              disabled={forceQueueOffHours || (preopen && immediate)}
               onChange={(e) => setQueueForOpen(e.target.checked)}
               className="mt-0.5 accent-[#F96A24]"
             />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1 font-semibold text-amber-300">
                 <Clock className="h-3.5 w-3.5 shrink-0" />
-                排隊待{' '}
-                {marketSession?.next_rth_exec_tw || (isTw ? '次一交易日 08:30' : '下次美股開盤')}{' '}
-                {isTw ? '起掛 ROD' : '開盤補償送單'}
+                排隊待 {opening} {queueAction}
               </div>
               <div className="mt-0.5 text-[10px] leading-relaxed text-[#848E9C]">
-                {forceQueueOffHours
-                  ? `${isTw ? '非交易時段自動預約' : '非正規盤自動預約'}：${isTw ? `台股 ${queuedExecution('TW', { isPaper })}` : '美股開盤緩衝後送出限價單'}（買進上限 +${maxBuyGapChasePct}%、賣出底線 -${maxSellGapDropPct}%；跳空時掛在上限／底價等回落或反彈，絕不撤單）`
-                  : `勾選測試自組 ETF 開盤補償佇列（買進上限 +${maxBuyGapChasePct}%／賣出底線 -${maxSellGapDropPct}%，跳空不撤單）；未勾選於紙上模擬立即成交`}
+                {forceQueueOffHours || (preopen && immediate)
+                  ? '系統會自動預約。' : '勾選可測試開盤排隊，未勾選則立即進行紙上模擬。'}
+                買進上限 +{maxBuyGapChasePct}%、賣出底線 -{maxSellGapDropPct}%。
+                {!immediate && '跳空時掛在上限或底價等待成交。'}
               </div>
             </div>
           </label>
@@ -1062,37 +1017,42 @@ export function CustomETFTradePanel({
             : `執行 ${etf.ticker} 再平衡（${preview?.executable_legs_count ?? 0} 檔）`}
         </button>
 
-        {/* Active Off-Hours Queued Compensation Orders for this ETF */}
-        {etfComps.length > 0 && (
+        {controls.showCancel && (
           <div className="rounded-lg border border-amber-500/35 bg-[#19150E] p-3 text-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 font-bold text-amber-300">
                 <Clock className="h-3.5 w-3.5" />
-                預約開盤補償單（{etfComps.length} 筆）
+                {controls.pendingResume && '有待續送計畫'}
+                {controls.queued > 0 && `預約開盤補償單（${controls.queued} 筆）`}
+                {controls.hasRem && '待核對委託仍有餘股'}
               </span>
               <button
                 type="button"
-                disabled={
-                  cancellingAllComps || etfComps.every((c) => c.status === 'processing')
-                }
+                disabled={tradeSubmitting || cancellingAllComps || !!cancellingCompId || !controls.canCancel}
                 onClick={async () => {
                   setCancellingAllComps(true)
                   try {
-                    const r = await api.cancelCustomETFCompensations(etf.id, acctId)
-                    tradeIdemRef.current = null
-                    await onRefresh()
-                    onNotify(`已取消 $${etf.ticker} 共 ${r.cancelled} 筆預約開盤補償單`)
+                    const { outcome } = await api.cancelCustomETFCompensations(etf.id, acctId, controls.pendingResume)
+                    setLastReceipt(current => receiptAfterEtfCancel(current, lastReceipt, outcome.changed))
+                    onNotify(`${etf.ticker} ${outcome.message}`)
                   } catch (e) {
-                    onNotify(`取消預約失敗：${(e as Error).message}`)
+                    onNotify(`${etf.ticker} 取消排隊或續送未確認。${orderNotice(e)} 系統會自動更新，請核對預約清單與歷史委託。`)
                   } finally {
+                    await refreshAfterCancel()
                     setCancellingAllComps(false)
                   }
                 }}
                 className="rounded border border-amber-500/40 bg-amber-950/50 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-900/60 disabled:opacity-40"
               >
-                {cancellingAllComps ? '取消中...' : '全部取消'}
+                {cancellingAllComps ? '取消中…' : controls.hasRem && !controls.queued && !controls.pendingResume
+                  ? '中止餘股續送' : '取消預約與續送'}
               </button>
             </div>
+            {controls.hasRem && (
+              <p className="mt-2 text-amber-100">
+                待核對的委託只會中止尚未送出的餘股續送，不會撤銷已送出的委託。系統會繼續核對成交結果。
+              </p>
+            )}
             <div className="mt-2 max-h-36 space-y-1 overflow-y-auto pr-0.5">
               {etfComps.map((c) => (
                 <div
@@ -1111,21 +1071,29 @@ export function CustomETFTradePanel({
                     </span>
                     <span className="font-bold text-white">{c.symbol}</span>{' '}
                     <span className="text-[#EAECEF]">{c.quantity} 股</span>
+                    {c.basket_budget_usd != null && (
+                      <div className="mt-0.5 whitespace-normal text-[10px] text-[#B7BDC6]">
+                        本筆上限 {fmtMoney(c.budget_cap_usd, ccy)}，整組共用預算 {fmtMoney(c.basket_budget_usd, ccy)}
+                      </div>
+                    )}
                   </div>
                   {c.status === 'queued' && (
                     <button
                       type="button"
-                      disabled={cancellingCompId === c.id}
+                      disabled={tradeSubmitting || cancellingAllComps || !!cancellingCompId}
                       onClick={async () => {
                         setCancellingCompId(c.id)
                         try {
-                          await api.cancelCompensation(c.id, acctId)
-                          tradeIdemRef.current = null
-                          await onRefresh()
+                          const result = await api.cancelCompensation(c.id, acctId)
+                          if (result?.id !== c.id || result.status !== 'cancelled_user') {
+                            throw new Error('未收到相符的取消回執，請核對最新預約清單。')
+                          }
+                          setLastReceipt(current => receiptAfterEtfCancel(current, lastReceipt, true, c.id))
                           onNotify(`已取消 ${c.symbol} 預約開盤補償單`)
                         } catch (e) {
-                          onNotify(`取消失敗：${(e as Error).message}`)
+                          onNotify(`取消預約尚未確認。${orderNotice(e)}`)
                         } finally {
+                          await refreshAfterCancel()
                           setCancellingCompId(null)
                         }
                       }}
@@ -1142,72 +1110,62 @@ export function CustomETFTradePanel({
         )}
 
         {/* Last Execution Receipt */}
-        {lastReceipt && lastReceipt.etf_id === etf.id && (
+        {lastReceipt && lastReceipt.etfId === etf.id && (
           <div
+            role="status"
             className={`rounded-lg border p-2.5 text-[11px] ${
-              lastReceipt.unknown_count > 0 ||
-              lastReceipt.unknown ||
-              lastReceipt.aborted_reason ||
-              lastReceipt.skipped_count > 0
+              lastReceipt.warning
                 ? 'border-amber-500/45 bg-amber-950/30 text-amber-200'
-                : lastReceipt.queued
+                : lastReceipt.pending
                 ? 'border-amber-500/35 bg-[#17140E] text-amber-100'
                 : 'border-[#00B578]/35 bg-[#0E1E18] text-[#C8F2E2]'
             }`}
           >
             <div className="flex items-center justify-between gap-2 font-bold">
-              <span className="inline-flex items-center gap-1">
-                {lastReceipt.unknown_count > 0 ||
-                lastReceipt.unknown ||
-                lastReceipt.aborted_reason ||
-                lastReceipt.skipped_count > 0 ? (
-                  <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
-                ) : lastReceipt.queued ? (
-                  <Clock className="h-3.5 w-3.5 text-amber-400" />
+              <span className="inline-flex flex-wrap items-center gap-1">
+                {lastReceipt.warning ? (
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                ) : lastReceipt.pending ? (
+                  <Clock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                 ) : (
                   <CheckCircle2 className="h-3.5 w-3.5 text-[#00B578]" />
                 )}
-                {lastReceipt.queued
-                  ? `已預約 ${lastReceipt.queued_count ?? lastReceipt.legs.length} 檔開盤補償`
-                  : `成交 ${lastReceipt.filled_count}｜送出 ${lastReceipt.submitted_count}｜拒單 ${lastReceipt.rejected_count}`}
-                {lastReceipt.idempotent_replay && (
+                {lastReceipt.summary}
+                {lastReceipt.replay && (
                   <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] text-sky-300">
-                    重送回放
+                    原委託最新狀態
                   </span>
                 )}
               </span>
               <button
                 type="button"
                 onClick={() => setLastReceipt(null)}
+                aria-label="關閉委託回報"
                 className="text-[#848E9C] hover:text-white"
               >
                 <X className="h-3 w-3" />
               </button>
             </div>
-            {lastReceipt.message && (
-              <div className="mt-1 text-[10px] opacity-90">{lastReceipt.message}</div>
+            <div className="mt-1 font-mono-num font-semibold">{lastReceipt.quantities}</div>
+            {lastReceipt.budget != null && (
+              <div className="mt-1 font-mono-num">整組共用預算 {fmtMoney(lastReceipt.budget, ccy)}</div>
             )}
-            {lastReceipt.legs.length > 0 && (
+            <div className="mt-1 text-[10px] opacity-90">{lastReceipt.guidance}</div>
+            {lastReceipt.rows.length > 0 && (
               <div className="mt-1.5 max-h-32 space-y-1 overflow-y-auto">
-                {lastReceipt.legs.map((lg, i) => (
+                {lastReceipt.rows.map(({ leg: lg, text }, i) => (
                   <div
                     key={`${lg.symbol}-${i}`}
-                    className="flex items-center justify-between gap-2 rounded bg-[#15171C] px-2 py-1 font-mono-num text-[10px]"
+                    className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded bg-[#15171C] px-2 py-1 font-mono-num text-[10px]"
                   >
                     <span className="text-white">
-                      {lg.symbol} {lg.action === 'BUY' ? '買' : '賣'} {lg.quantity}股 @{' '}
-                      {fmtPrice(lg.fill_price ?? lg.limit_price, ccy)}
+                      {lg.symbol} {lg.action === 'BUY' ? '買' : lg.action === 'SELL' ? '賣' : ''}
+                      {lg.quantity != null && ` ${lg.quantity.toLocaleString('zh-TW')} 股`}
+                      {lg.fill_price != null ? `，成交均價 ${fmtPrice(lg.fill_price, ccy)}`
+                        : lg.limit_price != null && `，限價 ${fmtPrice(lg.limit_price, ccy)}`}
                     </span>
-                    <span className="rounded bg-[#22252C] px-1.5 py-0.5 text-[9px] text-[#B7BDC6]">
-                      {lg.status === 'filled'
-                        ? '已成交'
-                        : lg.status === 'queued'
-                        ? '已預約開盤'
-                        : lg.status === 'submitted'
-                        ? '已送出'
-                        : lg.status === 'rejected'
-                        ? '拒單'
-                        : lg.status}
+                    <span className="max-w-full rounded bg-[#22252C] px-1.5 py-0.5 text-[10px] break-words text-[#B7BDC6]">
+                      {text}
                     </span>
                   </div>
                 ))}
@@ -1275,11 +1233,7 @@ export function CustomETFTradePanel({
           accountLabel={acctLabel}
           currency={ccy}
           skimmedPool={dashboard.pools.skimmed_cash_pool_usd}
-          brokerCash={
-            dashboard.reconciliation?.cash?.effective_broker_cash_usd ??
-            dashboard.reconciliation?.cash?.broker_total_cash_usd ??
-            null
-          }
+          brokerCash={brokerCashForReview(dashboard.reconciliation)}
           localExpected={dashboard.reconciliation?.cash?.local_expected_broker_usd ?? null}
           diffAmount={
             dashboard.reconciliation?.cash?.adjusted_diff_usd ??
@@ -1291,7 +1245,7 @@ export function CustomETFTradePanel({
           twT0PendingSide={dashboard.reconciliation?.cash?.tw_t0_pending_side ?? ''}
           onRefresh={onRefresh}
           onAcknowledged={async (res) => {
-            await onRefresh()
+            await onRefresh(res.reconciliation)
             onNotify(res.message)
           }}
         />

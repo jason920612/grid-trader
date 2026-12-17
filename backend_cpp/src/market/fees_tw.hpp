@@ -25,9 +25,14 @@ struct TwFeeParams {
     core::Money common_lot_min_fee = core::Money::from_raw(200'000);     // NT$20
     core::Ratio stock_tax_rate_pct = core::Ratio::from_raw(30'000'000);  // 0.3 %
     core::Ratio etf_tax_rate_pct = core::Ratio::from_raw(10'000'000);    // 0.1 %
+    std::optional<core::Money> gross_override;                           // C2: exact cumulative deal gross
 };
 
 inline constexpr core::Ratio kTwStatutoryFeeRatePct = core::Ratio::from_raw(14'250'000);  // 0.1425 %
+
+// The rebate is unavailable at settlement. Compute the minimum once per exchange order.
+core::Money tw_settlement_commission(core::Shares original_lot, core::Money gross);
+core::Money tw_buy_leg_reserve(core::Shares original_lot, core::Money gross, core::Money booked_fee);
 
 struct TwLegFee {
     core::Shares quantity;

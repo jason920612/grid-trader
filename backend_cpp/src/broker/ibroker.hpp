@@ -10,8 +10,10 @@
 #include "market/feeds/feed_types.hpp"
 #include "market/feeds/market_data_provider.hpp"
 
+#include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -19,8 +21,22 @@
 
 namespace gt::broker {
 
+enum class OrderLookupReason : std::uint8_t { Found, NotFoundOnline, OfflineUnavailable, HintMismatch, IdentityConflict };
+
+struct OrderLookupResult {
+    OrderLookupReason reason{OrderLookupReason::OfflineUnavailable};
+    std::optional<BrokerTradeStatus> trade;
+};
+
 class IBroker {
 public:
+    struct CancelTargetHint {
+        std::string symbol;
+        std::string action;
+        std::int64_t quantity{0};
+        std::string order_date;
+        std::string alt_order_date;
+    };
     virtual ~IBroker() = default;
 
     [[nodiscard]] virtual core::BrokerType broker_type() const noexcept = 0;
@@ -92,15 +108,37 @@ public:
     virtual std::pair<bool, std::string> cancel_order(const std::string& broker_order_id) {
         return {true, "已送出撤單請求 " + broker_order_id};
     }
+    virtual std::pair<bool, std::string> cancel_order_with_hint(const std::string& broker_order_id,
+                                                               const CancelTargetHint& /*hint*/) {
+        return cancel_order(broker_order_id);
+    }
+    virtual BrokerCancelOutcome cancel_order_checked(const std::string& id, const CancelTargetHint& hint,
+                                                     bool force_through_price_conflict = false) {
+        (void)force_through_price_conflict;
+        auto [ok, msg] = cancel_order_with_hint(id, hint);
+        return {ok, std::move(msg), ok ? CancelDispatchState::Dispatched : CancelDispatchState::Unknown};
+    }
     virtual std::optional<BrokerTradeStatus> get_order_status(const std::string& /*broker_order_id*/) {
         return std::nullopt;
     }
+    virtual std::optional<BrokerTradeStatus> get_order_status_with_hint(const std::string& broker_order_id,
+                                                                        const CancelTargetHint& /*hint*/) {
+        return get_order_status(broker_order_id);
+    }
+    virtual OrderLookupResult lookup_order_status_with_hint(const std::string& broker_order_id, const CancelTargetHint& hint);
+    [[nodiscard]] virtual bool has_incomplete_batch() const { return false; }
     virtual std::map<std::string, BrokerTradeStatus> sync_open_orders(const std::vector<std::string>& ids,
                                                                        bool /*force*/ = true) {
         std::map<std::string, BrokerTradeStatus> out;
         for (const std::string& id : ids) {
             if (auto st = get_order_status(id)) out.emplace(id, std::move(*st));
         }
+        return out;
+    }
+    virtual std::map<std::string, std::vector<BrokerTradeStatus>> sync_open_orders_multi(
+        const std::vector<std::string>& ids, bool force = true) {
+        std::map<std::string, std::vector<BrokerTradeStatus>> out;
+        for (auto& [id, st] : sync_open_orders(ids, force)) out[id].push_back(std::move(st));
         return out;
     }
     virtual std::vector<BrokerTradeStatus> list_all_trades() { return {}; }
@@ -112,14 +150,33 @@ public:
     [[nodiscard]] virtual bool session_connected_for_recovery() { return is_healthy(); }
     [[nodiscard]] virtual std::int64_t session_generation() const noexcept { return 0; }
     virtual void complete_strand_resync(std::int64_t /*expected_gen*/) {}
+    // H9 + P2-07: capture and acknowledge the EXACT verified batch's native SSE report gap watermark ONLY after
+    // strand order_sync finishes with zero errors and zero missing active working orders!
+    virtual std::optional<std::pair<std::uint64_t, std::uint64_t>> capture_report_watermark() { return std::nullopt; }
+    virtual void acknowledge_order_sync_clean(std::int64_t /*expected_gen*/) {}
+    virtual void acknowledge_order_sync_clean_wm(
+        std::int64_t expected_gen, std::optional<std::pair<std::uint64_t, std::uint64_t>> /*verified_wm*/) {
+        acknowledge_order_sync_clean(expected_gen);
+    }
+    // P1-01: lock-free account kill-latch handle checked on native & Python Order lanes immediately BEFORE dispatching
+    // new risk mutations (order.place / stock.reserve), never blocking order.cancel or queries!
+    virtual void set_kill_latch_handle(std::shared_ptr<const std::atomic<bool>> /*latch*/) {}
+    virtual void notify_kill_state(bool /*active*/, std::uint64_t /*seq*/ = 0) noexcept {}
 
     // ------------------------------------------------------------------------------------------ account
     virtual std::optional<std::vector<BrokerPosition>> list_positions() { return std::nullopt; }
     virtual std::optional<BrokerAccountBalance> get_account_balance() { return std::nullopt; }
     virtual std::optional<DispositionInfo> get_disposition_info(const std::string& /*symbol*/) { return std::nullopt; }
     virtual std::pair<bool, std::string> reserve_stock(const std::string& /*symbol*/, core::Shares /*shares*/) {
-        return {false, "此券商不支援處置股預收券（reserve_stock）"};
+        return {false, "此券商不支援處置股預收券"};
     }
+    virtual ReserveStockOutcome reserve_stock_checked(const std::string& symbol, core::Shares shares) {
+        auto [ok, msg] = reserve_stock(symbol, shares);
+        return {ok ? ReserveOutcomeKind::Accepted : ReserveOutcomeKind::Rejected, std::move(msg)};
+    }
+    // P1-03 + P0-09 + C7: authoritative query of today's already-reserved TW disposition shares & detail records.
+    virtual std::optional<std::map<std::string, core::Shares>> list_reserved_stocks() { return std::nullopt; }
+    virtual std::optional<std::vector<ReserveStockDetailItem>> list_reserve_details() { return std::nullopt; }
 
 protected:
     IBroker() = default;

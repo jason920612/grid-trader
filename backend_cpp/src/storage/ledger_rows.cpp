@@ -1,5 +1,7 @@
 // GridTrader route C - typed dump / restore of the 12 ledger tables (see ledger_rows.hpp).
 #include "storage/ledger_rows.hpp"
+#include "storage/fill_attribution.hpp"
+#include "storage/owner_ledger.hpp"
 
 #include "storage/codec_bot.hpp"
 #include "storage/codec_comp.hpp"
@@ -62,13 +64,14 @@ TableDump dump_tables(SqliteDb& db) {
     }
     {
         SqliteStmt st = db.prepare("SELECT rowid, id, order_id, broker_order_id, symbol, action, delta_qty, cum_filled_qty, "
-                                   "fill_price, notional_usd, fee_usd, created_at FROM order_fills ORDER BY rowid");
+                                   "fill_price, notional_usd, fee_usd, created_at" + attribution_columns(db) + " FROM order_fills ORDER BY rowid");
         while (st.step()) {
             OrderFill f{st.col_text(1), st.col_text(2), st.col_text(3), st.col_text(4), st.col_text(5),
                         Shares::of(st.col_int(6)), Shares::of(st.col_int(7)),
                         Px::from_raw(column_real(st, 8, Px::kDecimals, "order_fills.fill_price")),
-                        money_col(st, 9, "order_fills.notional_usd"), money_col(st, 10, "order_fills.fee_usd"),
+                        money_col(st, 9, "order_fills.notional_usd"), read_fill_fee(st, 10),
                         st.col_text(11)};
+            read_attribution(st, 12, f);
             d.fills.push_back({st.col_int(0), std::move(f)});
         }
     }
@@ -161,14 +164,17 @@ void restore_tables(SqliteDb& db, const TableDump& d) {
     for (const auto& r : d.fills) {
         const OrderFill& f = r.fill;
         SqliteStmt st = db.prepare("INSERT INTO order_fills(rowid, id, order_id, broker_order_id, symbol, action, delta_qty, "
-                                   "cum_filled_qty, fill_price, notional_usd, fee_usd, created_at) "
-                                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                                   "cum_filled_qty, fill_price, notional_usd, fee_usd, created_at, owned_qty, excess_qty, "
+                                   "excess_cash_delta, deal_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
         st.bind(1, r.rowid).bind_text(2, f.id).bind_text(3, f.order_id).bind_text(4, f.broker_order_id);
         st.bind_text(5, f.symbol).bind_text(6, f.action).bind(7, f.delta_qty.count()).bind(8, f.cum_filled_qty.count());
         codec::bind_real(st, 9, f.fill_price.raw(), Px::kDecimals);
         codec::bind_real(st, 10, f.notional_usd.raw(), Money::kDecimals);
         codec::bind_real(st, 11, f.fee_usd.raw(), Money::kDecimals);
+        bind_attribution(st, 13, f);
+        st.bind_opt_text(16, f.deal_seq && !f.deal_seq->empty() ? f.deal_seq : std::nullopt);
         st.bind_text(12, f.created_at).run();
+        if (db.changes() != 1) throw codec::CodecError("Incomplete order fill restore");
     }
     for (const auto& r : d.cashflows) {
         db.prepare("INSERT INTO cashflow_ledger(rowid, id, bot_id, symbol, data, created_at) VALUES (?, ?, ?, ?, ?, ?)")
@@ -183,7 +189,7 @@ void restore_tables(SqliteDb& db, const TableDump& d) {
     for (const auto& r : d.manual_positions) {
         db.prepare("INSERT INTO manual_positions(rowid, symbol, data, updated_at) VALUES (?, ?, ?, ?)")
             .bind(1, r.rowid).bind_text(2, r.symbol)
-            .bind_text(3, codec::dump_json(codec::encode_manual_position(r.data))).bind_text(4, r.updated_at).run();
+            .bind_text(3, codec::dump_json(codec::owner_ledger_json(r.data))).bind_text(4, r.updated_at).run();
     }
     for (const auto& r : d.custom_etfs) {
         db.prepare("INSERT INTO custom_etfs(rowid, id, ticker, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")

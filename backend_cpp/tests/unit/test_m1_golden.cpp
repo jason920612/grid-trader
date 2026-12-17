@@ -129,6 +129,7 @@ TEST_SUITE("golden.fees") {
                 CHECK(fb.lot_summary_zh == str(v["label"]));
             }
             REQUIRE(fb.legs.size() == v["legs"].size());
+            core::Money reserve;
             for (std::size_t i = 0; i < fb.legs.size(); ++i) {
                 const auto& el = v["legs"][i];
                 const auto& l = fb.legs[i];
@@ -140,6 +141,18 @@ TEST_SUITE("golden.fees") {
                 CHECK(l.commission == money(el["commission"]));
                 CHECK(l.tax == money(el["tax"]));
                 CHECK(l.total_fees == money(el["total_fees"]));
+                if (fb.action == core::Action::Buy) {
+                    const auto part = market::tw_buy_leg_reserve(l.quantity, l.gross, l.total_fees);
+                    CHECK(part == money(el["reserve_twd"]));
+                    reserve += part;
+                } else {
+                    CHECK(el.at("reserve_twd").is_null());
+                }
+            }
+            if (fb.action == core::Action::Buy) {
+                CHECK(reserve == money(e["reserve_net"]));
+            } else {
+                CHECK(e.at("reserve_net").is_null());
             }
             if (v.contains("known_diff")) ++known;
             ++n;
@@ -191,6 +204,11 @@ TEST_SUITE("golden.fees") {
             CHECK(fb.net_settlement.money() == money(e["net"]));
             CHECK(fb.cash_delta.money() == money(e["cash_delta"]));
             CHECK(fb.is_overflow_rate == flag(e["is_overflow"]));
+            if (fb.action == core::Action::Buy) {
+                CHECK(fb.net_settlement.money() == money(e["reserve_net"]));
+            } else {
+                CHECK(e.at("reserve_net").is_null());
+            }
             if (e["warning"].is_null()) {
                 CHECK_FALSE(fb.warning.has_value());
             } else {

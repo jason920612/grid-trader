@@ -26,6 +26,7 @@
 #include "engine/engine_context.hpp"
 #include "engine/reservations.hpp"
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -43,9 +44,11 @@ struct SubmitIntent {
     // M5-Fix P1-A: a user action with an engine-leg origin (the manual one-tap BUY locking a waiting tranche is
     // BotTranche for the reject back-off): the cash gate treats it as user-initiated for its forced-refresh throttle.
     bool user_action{false};
+    // Local ledger writes only, in the PendingSubmit transaction.
+    std::function<void(const storage::OrderRecord&)> persist_pending{};
 };
 
-enum class SubmitKind : std::uint8_t { Blocked, Rejected, Unknown, Submitted, Filled };
+enum class SubmitKind : std::uint8_t { Blocked, Rejected, Unknown, Submitted, Filled, Cancelled };
 std::string_view to_string(SubmitKind k) noexcept;
 
 struct SubmitOutcome {

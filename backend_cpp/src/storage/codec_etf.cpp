@@ -1,4 +1,5 @@
 // GridTrader route C - custom ETF codecs (see codec_etf.hpp).  Field order = backend/models.py declaration order.
+#include "storage/owner_ledger.hpp"
 #include "storage/codec_etf.hpp"
 
 namespace gt::storage::codec {
@@ -44,6 +45,7 @@ EtfConstituent decode_constituent(const Json& j, ConstituentKind kind, const std
     c.shares = r.shares("shares", 0, non_negative);
     c.avg_cost = r.dec<Px>("avg_cost", Px{}, non_negative);
     c.total_cost_basis = r.dec<Money>("total_cost_basis", Money{}, non_negative);
+    c.pure_cost = r.opt_dec<Money>("pure_cost");
     c.realized_pnl_usd = r.dec<Money>("realized_pnl_usd", Money{});
     c.fees_paid_usd = r.dec<Money>("fees_paid_usd", Money{});
     return c;
@@ -127,6 +129,6 @@ Json encode_custom_etf(const CustomEtf& e) {
 }
 
 CustomEtf custom_etf_from_text(std::string_view text) { return decode_custom_etf(parse_json(text)); }
-std::string custom_etf_to_text(const CustomEtf& e) { return dump_json(encode_custom_etf(e)); }
+std::string custom_etf_to_text(const CustomEtf& e) { return dump_json(owner_ledger_json(e)); }
 
 }  // namespace gt::storage::codec

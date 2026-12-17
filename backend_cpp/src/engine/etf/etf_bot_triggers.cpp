@@ -54,8 +54,12 @@ std::vector<EngineEvent> send_fired_basket(EngineContext& ctx, OrderGateway& gw,
     const bool any = std::any_of(rows.begin(), rows.end(), [](const LegRow& r) {
         return r.sent.is_positive() || r.outcome == "rejected" || r.outcome == "unknown";
     });
-    if (!any) return events;
-    EngineEvent ev = etf_basket_event(ctx, ctx.db().get_bot(bot.id).value_or(bot), action, reason, rows, title);
+    if (!any && action != core::Action::Buy) return events;
+    EngineEvent ev = etf_basket_event(ctx, ctx.db().get_bot(bot.id).value_or(bot), action, reason, rows, title, any, basket_id);
+    if (!any) {
+        if (!ev.payload.value("queued", false)) return events;
+        ctx.emit(ev);
+    }
     ctx.notify({ev});
     events.push_back(std::move(ev));
     return events;
@@ -205,6 +209,13 @@ std::vector<EngineEvent> alert_blind(EngineContext& ctx, const storage::BotConfi
     return {ev};
 }
 
+bool deep_dip_unlocked(const storage::BotConfig& bot, std::int64_t index) {
+    if (bot.anchor_mode != storage::AnchorMode::DeepDip || index <= 1) return true;
+    const auto& first = bot.tranches.front();
+    return first.index == 1 && first.status == core::TrancheStatus::Filled &&
+           first.filled_shares.is_positive() && bot.t1_anchor_price && bot.t1_anchor_price->is_positive();
+}
+
 std::vector<EngineEvent> evaluate_buys(EngineContext& ctx, OrderGateway& gw, const storage::BotConfig& bot, const EtfMarket& m, Px nav) {
     if (bot.tranches.empty()) return {};
     if (ctx.market() == core::Market::TW) {
@@ -212,11 +223,9 @@ std::vector<EngineEvent> evaluate_buys(EngineContext& ctx, OrderGateway& gw, con
             if (corp_action_unverified_today(ctx, c.symbol)) return {};  // P1-2: hold TW ETF buys until ex-div verified
         }
     }
-    const auto& t1 = bot.tranches.front();
-    const bool t1_locked = t1.status == core::TrancheStatus::Filled || (t1.filled_shares.is_positive() && bot.t1_anchor_price);
     storage::BotConfig copy = bot;
     for (auto& tr : copy.tranches) {
-        if (copy.anchor_mode == storage::AnchorMode::DeepDip && tr.index > 1 && !t1_locked) break;
+        if (!deep_dip_unlocked(bot, tr.index)) break;
         if (tr.status != core::TrancheStatus::Waiting || !tr.planned_shares.is_positive()) continue;
         const BasketRef b{storage::LegType::Tranche, tr.index, &tr, nullptr};
         if (tr.etf_fired_date && !can_resume(b, m.session)) continue;  // refills queued, or the user holds it today
@@ -280,12 +289,13 @@ std::vector<EngineEvent> fire_etf_tranche(EngineContext& ctx, OrderGateway& gw, 
     if (!market_blocker(ctx, m, planned_offhours && must_queue && !m.session.is_rth, false, true).empty()) return {};
     if (!must_queue && offline(ctx)) return {};
     storage::TrancheState* tr = find_tranche(bot, tranche_index);
-    if (tr == nullptr) return {};
+    if (!tr || tr->status == core::TrancheStatus::Skipped || !deep_dip_unlocked(bot, tranche_index)) return {};
     const BasketRef b{storage::LegType::Tranche, tr->index, tr, nullptr};
     const EtfInflight in = etf_inflight(ctx, bot.id);
     Qtys qtys;
     std::optional<std::vector<storage::EtfBasketLeg>> new_legs;
-    if (tr->etf_fired_date && tr->filled_shares.is_positive()) {
+    if (tr->etf_fired_date && (tr->filled_shares.is_positive() ||
+        (tr->etf_basket_id && ctx.db().get_kv("etf_gap_cancelled:" + *tr->etf_basket_id)))) {
         for (const auto& l : tr->etf_legs) {
             if (is_resumable_halt(l.halt_reason) && !leg_held(l, m.session)) qtys.emplace_back(l.symbol, etf_missing(b, l, in));
         }
@@ -342,22 +352,56 @@ std::vector<EngineEvent> fire_etf_tranche(EngineContext& ctx, OrderGateway& gw, 
         l.halt_reason.clear();
         if (m.prices.count(l.symbol)) l.est_price = m.prices.at(l.symbol);
     }
+    const auto basket_id = tr->etf_basket_id.value_or("");
+    const auto save_fired = [&] {
+        const auto now = ctx.now_iso();
+        bot = ctx.db().save_bot(bot, now);
+        if (idempotency_key.empty()) return;
+        const Json trigger{{"bot_id", bot.id}, {"basket_id", basket_id}, {"tranche_index", tranche_index}};
+        ctx.db().set_kv("etf_gap_key:" + basket_id, idempotency_key, now);
+        ctx.db().set_kv("etf_manual_trigger:" + idempotency_key, trigger.dump(), now);
+    };
     if (must_queue) {
         // P1-22: persist fired bot tranche AND queued opening basket comps in ONE atomic transaction
         EngineEvent ev;
         ctx.db().atomic([&] {
-            bot = ctx.db().save_bot(bot, ctx.now_iso());
+            save_fired();
             ev = queue_etf_basket(ctx, bot, storage::LegType::Tranche, tranche_index, core::Action::Buy, qtys, m, reason, &s);
         });
         ctx.touch();
         ctx.notify({ev});
         return {ev};
     }
-    bot = ctx.db().save_bot(bot, ctx.now_iso());
+    ctx.db().atomic(save_fired);
     ctx.touch();
-    tr = find_tranche(bot, tranche_index);
-    return send_fired_basket(ctx, gw, bot, storage::LegType::Tranche, tranche_index, tr->etf_basket_id.value_or(""), core::Action::Buy, qtys, m,
-                             reason, idempotency_key, "第 " + std::to_string(tranche_index) + " 批買進");
+    auto events = send_fired_basket(ctx, gw, bot, storage::LegType::Tranche, tranche_index, basket_id, core::Action::Buy, qtys, m,
+                                    reason, idempotency_key, "第 " + std::to_string(tranche_index) + " 批買進");
+    if (raise_on_cash && std::none_of(events.begin(), events.end(), [](const auto& ev) {
+            return ev.payload.value("etf_basket", false) && (ev.payload.value("queued", false) ||
+                ev.payload.value("unknown", false) || ev.payload.value("sent_quantity", std::int64_t{}) > 0);
+        })) {
+        ctx.db().atomic([&] {
+            auto fresh = ctx.db().get_bot(bot.id);
+            if (!fresh) return;
+            auto* waiting = find_tranche(*fresh, tranche_index);
+            if (!waiting || waiting->status == core::TrancheStatus::Skipped ||
+                waiting->etf_basket_id != basket_id || waiting->filled_shares.is_positive()) return;
+            const auto active = etf_inflight(ctx, bot.id);
+            const auto mine = [&](const auto& row) { return row.etf_basket_id == basket_id; };
+            if (std::any_of(active.orders.begin(), active.orders.end(), mine) ||
+                std::any_of(active.comps.begin(), active.comps.end(), mine)) return;
+            waiting->status = core::TrancheStatus::Waiting;
+            waiting->etf_basket_id.reset();
+            waiting->etf_fired_date.reset();
+            waiting->etf_fired_nav.reset();
+            waiting->staged_order_id.reset();
+            waiting->staged_at.reset();
+            ctx.db().delete_kv("etf_gap_key:" + basket_id);
+            ctx.db().save_bot(*fresh, ctx.now_iso());
+        });
+        ctx.touch();
+    }
+    return events;
 }
 
 std::vector<EngineEvent> fire_etf_tier(EngineContext& ctx, OrderGateway& gw, const storage::BotConfig& bot_in, std::int64_t tier_no,

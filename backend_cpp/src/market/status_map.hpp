@@ -1,7 +1,7 @@
 // GridTrader route C - Shioaji 1.8 status / exception semantics (backend/brokers/shioaji_common.py parity).
 //
-//   * `Inactive` = non-blocking placement not yet acknowledged -> unknown (partially_filled with fills), NEVER
-//     cancelled (releasing the reservation would allow a duplicate order).
+//   * Only explicit working states prove acceptance. PendingSubmit, Inactive and unknown zero-fill
+//     tokens keep the reservation while awaiting a broker update.
 //   * "definitely not sent" exception kinds come ONLY from exact class names (the sidecar's data.exc_mro) or an
 //     explicit integer status_code / http_status == 429; message text is never parsed (no "429" substring match).
 #pragma once
@@ -18,7 +18,9 @@
 namespace gt::market {
 
 core::OrderStatus map_shioaji_status(std::string_view raw_status, core::Shares filled_qty, core::Shares order_qty);
+bool is_partial_fill_status(std::string_view raw_status);
 bool is_inactive_status(std::string_view raw_status);
+bool is_pending_submit_status(std::string_view raw_status);
 // AccountBalance.status: (ok, raw_status).  Missing / empty status is tolerated; anything but "Fetched" is not.
 std::pair<bool, std::string> balance_fetch_ok(std::optional<std::string_view> raw_status);
 

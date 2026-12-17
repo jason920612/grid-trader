@@ -58,9 +58,13 @@ TEST_CASE("M5 latency: apply_tick -> EventDispatcher -> strand -> evaluate_symbo
     MockBroker* mock = rig.mocks[BrokerType::ShioajiLive];
     std::atomic<std::int64_t> placed_ns{0};
     std::atomic<int> placed{0};
-    mock->on_place = [&](const broker::BrokerOrderRequest&) {
+    mock->on_place = [&](const broker::BrokerOrderRequest& req) {
         placed_ns.store(now_ns());
-        placed.fetch_add(1);
+        const int i = placed.fetch_add(1);
+        // Build the synchronous receipt after the timestamp, using the actual request and tick.
+        const std::lock_guard<std::mutex> lock(mock->mu);
+        mock->results.push_back(m4a::filled_result("MOCK-LAT-" + std::to_string(i), req.symbol.value(), req.action,
+                                                   req.quantity, px(i % 2 == 0 ? "94.9" : "94.8"), rig.now()));
     };
     REQUIRE(push_tick(rig.board, "SMH", "100", rig.now()));
     rig.set_cash(BrokerType::ShioajiLive, "100000000");
@@ -75,18 +79,13 @@ TEST_CASE("M5 latency: apply_tick -> EventDispatcher -> strand -> evaluate_symbo
     samples.reserve(kMeasured);
     const std::int64_t ts = rig.now();
     for (int i = 0; i < kWarmup + kMeasured; ++i) {
-        // outside the window: a fresh cycle of the bot (T1 waiting again) and a scripted immediate fill
+        // Outside the window: a fresh cycle of the bot (T1 waiting again).
         rig.on(BrokerType::ShioajiLive, [&original, i](engine::EngineContext& ctx, engine::OrderGateway&) {
             storage::BotConfig b = original;
             b.cycle_count = original.cycle_count + i + 1;
             ctx.db().save_bot(b, ctx.now_iso());
             ctx.touch();
         });
-        {
-            const std::lock_guard<std::mutex> lock(mock->mu);
-            mock->results.push_back(result(broker::OrderOutcome::Filled, "MOCK-LAT-" + std::to_string(i), "filled",
-                                           broker::BrokerErrorCode::None, px("94.9")));
-        }
         const int before = placed.load();
         const std::int64_t t0 = now_ns();
         REQUIRE(push_tick(rig.board, "SMH", (i % 2 == 0) ? "94.9" : "94.8", ts));

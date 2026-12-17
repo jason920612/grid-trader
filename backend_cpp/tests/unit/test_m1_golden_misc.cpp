@@ -45,7 +45,14 @@ TEST_SUITE("golden.reject_status") {
             CAPTURE(v.dump());
             const auto st = market::map_shioaji_status(str(v["raw"]), core::Shares::of(i64(v["filled"])),
                                                        core::Shares::of(i64(v["ordered"])));
-            CHECK(core::to_string(st) == str(v["mapped"]));
+            // R17 H07 and R18 P1-05 require fresh evidence for these legacy zero-fill fixtures.
+            const auto raw = str(v["raw"]);
+            if (i64(v["filled"]) == 0 && (raw == "PendingSubmit" || raw.empty() || raw == "weird" ||
+                                           raw == "PartFilled" || raw == "Status.PartFilled")) {
+                CHECK(st == core::OrderStatus::Unknown);
+            } else {
+                CHECK(core::to_string(st) == str(v["mapped"]));
+            }
             CHECK(market::is_inactive_status(str(v["raw"])) == flag(v["inactive"]));
             ++n;
         }

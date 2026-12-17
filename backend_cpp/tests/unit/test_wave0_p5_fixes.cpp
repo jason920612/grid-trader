@@ -131,6 +131,8 @@ TEST_SUITE("wave0.p5.trading") {
         upd1.broker_order_id = "BRK-P01-1";
         upd1.symbol = "NVDA";
         upd1.action = core::Action::Buy;
+        upd1.has_action = true;
+        upd1.order_datetime_ms = e.clock.now_utc_ms();
         upd1.status = broker::TradeStatus::PartiallyFilled;
         upd1.order_qty = sh(10);
         upd1.filled_qty = sh(4);
@@ -210,7 +212,9 @@ TEST_SUITE("wave0.p5.trading") {
 
         // Bank balance did NOT drop after 10:00 (still 100,000) -> T=0 debit of -50,000 has NOT executed yet!
         e.mock->balance = tw_bal(money("100000"), {{"2026-12-08", money("-50000"), 0, "TWD"}});
+        e.mock->positions = std::vector<broker::BrokerPosition>{};
         const auto rec = engine::reconcile_positions(*e.ctx);
+        CHECK(rec.at("positions_verified") == true);
         // Combined payable retains the -50,000 T=0 debit, so net broker cash = 50,000 matching local_expected 50,000!
         CHECK(rec.value("status", "") == "matched");
 
@@ -250,6 +254,8 @@ TEST_SUITE("wave0.p5.trading") {
         u1.broker_order_id = "BRK-P102";
         u1.symbol = "AAPL";
         u1.action = core::Action::Buy;
+        u1.has_action = true;
+        u1.order_datetime_ms = e.clock.now_utc_ms();
         u1.status = broker::TradeStatus::PartiallyFilled;
         u1.order_qty = sh(10);
         u1.filled_qty = sh(5);
@@ -262,6 +268,7 @@ TEST_SUITE("wave0.p5.trading") {
         broker::BrokerTradeStatus u2 = u1;
         u2.filled_qty = sh(6);
         u2.avg_fill_price = px("80");
+        u2.exact_avg_fill_price = ratio("80");
         (void)engine::process_single_order_update(*e.ctx, u2);
         auto done = e.ctx->db().get_order_by_id("ord-p102");
         REQUIRE(done.has_value());
@@ -294,6 +301,7 @@ TEST_SUITE("wave0.p5.trading") {
         bad_mkt.broker_order_id = "BRK-BAD-MKT";
         bad_mkt.symbol = "2330";
         bad_mkt.action = core::Action::Buy;
+        bad_mkt.has_action = true;
         bad_mkt.order_qty = sh(100);
         bad_mkt.status = broker::TradeStatus::Submitted;
         e.mock->all_trades = {bad_mkt};

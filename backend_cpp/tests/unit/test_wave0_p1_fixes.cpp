@@ -574,6 +574,10 @@ TEST_SUITE("wave0.p1_fixes") {
         auto make_upd = [](const std::string& bid, broker::TradeStatus st, std::int64_t qty, std::int64_t filled, Px avg) {
             broker::BrokerTradeStatus u;
             u.broker_order_id = bid;
+            u.symbol = "NVDA";
+            u.action = core::Action::Buy;
+            u.has_action = true;
+            u.order_datetime_ms = m4a::ny("2026-12-08", 11, 0);
             u.status = st;
             u.order_qty = Shares::of(qty);
             u.filled_qty = Shares::of(filled);

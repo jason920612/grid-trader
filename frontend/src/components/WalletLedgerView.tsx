@@ -20,8 +20,13 @@ import {
 import { api, createIdempotencyKey, downloadLedgerCsv, isDefiniteRejectionError } from '../api'
 import { useAppDialog } from './AppDialogProvider'
 import { CashDeficitAckModal } from './CashDeficitAckModal'
+import { orderNotice } from '../utils/orderNotice'
+import { reconciliationPending, type DashboardRefresh } from '../utils/reconcileStatus'
+import type { TradingFeeds } from '../utils/tradingFeeds'
 import {
+  brokerCashForReview,
   isTwT0UnconfirmedError,
+  liveNetWorth,
   resolveVerifiedBrokerNetCash,
   shouldShowTwT0ConfirmAction,
 } from '../utils/cashDisplay'
@@ -30,11 +35,9 @@ import { GlobalLiveBreakdown, useConfirmedLiveSwitch } from './GlobalLiveBreakdo
 import { summarizeProtectionPlan } from './PositionProtectionModal'
 import type {
   BrokerType,
-  CashflowEntry,
   ColorScheme,
   DashboardSnapshot,
   GlobalLiveSummary,
-  OrderRecord,
   PoolAllocation,
   PoolPatchPayload,
   PositionProtectionPlan,
@@ -61,6 +64,7 @@ import {
 
 interface WalletLedgerViewProps {
   dashboard: DashboardSnapshot
+  feeds: TradingFeeds
   globalLiveSummary?: GlobalLiveSummary | null
   hideBalance?: boolean
   onToggleHideBalance?: () => void
@@ -68,7 +72,7 @@ interface WalletLedgerViewProps {
   colorScheme: ColorScheme
   refreshKey: number
   onPatchPools: (patch: PoolPatchPayload) => Promise<void>
-  onRefresh: () => Promise<void>
+  onRefresh: DashboardRefresh
   onOpenTrade: (symbol: string, mode: 'bot' | 'spot', customEtfId?: string | null) => void
   onOpenProtection?: (symbol: string) => void
   onOpenCustomETF?: () => void
@@ -78,6 +82,7 @@ interface WalletLedgerViewProps {
 
 export function WalletLedgerView({
   dashboard,
+  feeds,
   globalLiveSummary,
   hideBalance = false,
   onToggleHideBalance,
@@ -134,7 +139,9 @@ export function WalletLedgerView({
   const [syncingBankBalance, setSyncingBankBalance] = useState(false)
   const withdrawInFlightRef = useRef(false)
 
-  const brokerBankCash = resolveVerifiedBrokerNetCash(dashboard.reconciliation?.cash)
+  const reconCash = dashboard.reconciliation?.cash
+  const pending = isLiveAccount && reconciliationPending(dashboard.reconciliation)
+  const brokerBankCash = resolveVerifiedBrokerNetCash(reconCash, dashboard.reconciliation)
 
   const handleSyncBankBalance = async (confirmTwT0Settled = false) => {
     if (syncingBankBalance) return
@@ -156,11 +163,11 @@ export function WalletLedgerView({
     let triggerT0Prompt = false
     try {
       const res = await api.syncBrokerBalance(acctId, confirmTwT0Settled)
-      await onRefresh()
+      await onRefresh(res.reconciliation ?? null)
       onNotify?.(res.message || '已同步永豐銀行交割戶可用現金')
     } catch (e) {
-      const msg = (e as Error).message
-      await onRefresh().catch(() => {})
+      const msg = orderNotice(e)
+      await onRefresh(null).catch(() => {})
       if (!confirmTwT0Settled && isTw && isTwT0UnconfirmedError(msg)) {
         triggerT0Prompt = true
       } else if (onNotify) {
@@ -176,9 +183,9 @@ export function WalletLedgerView({
     }
   }
   const [tab, setTab] = useState<'ledger' | 'orders'>('ledger')
-  const [ledger, setLedger] = useState<CashflowEntry[]>([])
-  const [orders, setOrders] = useState<OrderRecord[]>([])
+  const { orders, ledger } = feeds
   const [withdrawable, setWithdrawable] = useState<SafeWithdrawableInfo | null>(null)
+  const [withdrawableFailed, setWithdrawableFailed] = useState(false)
   const [loadingWithdrawable, setLoadingWithdrawable] = useState(false)
   const [deficitAckOpen, setDeficitAckOpen] = useState(false)
   const withdrawableCtrlRef = useRef<AbortController | null>(null)
@@ -216,23 +223,18 @@ export function WalletLedgerView({
     }
     loadingWithdrawableRef.current = true
     setLoadingWithdrawable(true)
-    Promise.all([api.getLedger(reqAcct), api.getOrders(reqAcct)])
-      .then(([l, o]) => {
-        if (alive && activeAcctRef.current === reqAcct) {
-          setLedger(l)
-          setOrders(o)
-        }
-      })
-      .catch(() => {})
     api
       .getSafeWithdrawable(reqAcct, false, ctrl.signal)
       .then((w) => {
         if (alive && !ctrl.signal.aborted && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+          setWithdrawableFailed(false)
           setWithdrawable(w)
         }
       })
       .catch(() => {
-        // Ignore aborted or transient errors without clobbering a newer refresh response
+        if (alive && !ctrl.signal.aborted && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+          setWithdrawableFailed(true)
+        }
       })
       .finally(() => {
         if (alive && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
@@ -246,7 +248,8 @@ export function WalletLedgerView({
     }
   }, [refreshKey, acctId])
 
-  const needsWithdrawableReprobe = isLiveAccount && (withdrawable === null || !withdrawable.broker_verified)
+  const needsWithdrawableReprobe = isLiveAccount && (withdrawableFailed || !withdrawable?.broker_verified)
+  const showWithdrawable = !pending && !withdrawableFailed
   useEffect(() => {
     if (!needsWithdrawableReprobe) return
     let alive = true
@@ -269,6 +272,7 @@ export function WalletLedgerView({
           if (!alive || ctrl.signal.aborted || seq !== withdrawableReqSeqRef.current || activeAcctRef.current !== reqAcct) {
             return
           }
+          setWithdrawableFailed(false)
           setWithdrawable(w)
           if (w.broker_verified) {
             void onRefreshRef.current()
@@ -304,6 +308,7 @@ export function WalletLedgerView({
     try {
       const w = await api.getSafeWithdrawable(reqAcct, true, ctrl.signal)
       if (mountedRef.current && !ctrl.signal.aborted && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
+        setWithdrawableFailed(false)
         setWithdrawable(w)
         if (wasUnverified && w.broker_verified) {
           void onRefreshRef.current()
@@ -311,7 +316,8 @@ export function WalletLedgerView({
       }
     } catch (e) {
       if (mountedRef.current && !ctrl.signal.aborted && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
-        onNotify?.(`更新可安全轉出金額失敗：${(e as Error).message}`)
+        setWithdrawableFailed(true)
+        onNotify?.(`更新可安全轉出金額失敗：${orderNotice(e, undefined, '請稍後重新試算。')}`)
       }
     } finally {
       if (mountedRef.current && seq === withdrawableReqSeqRef.current && activeAcctRef.current === reqAcct) {
@@ -321,7 +327,6 @@ export function WalletLedgerView({
     }
   }
 
-  const reconCash = dashboard.reconciliation?.cash
   const reconCashDiff =
     reconCash?.supported && reconCash.status === 'mismatch'
       ? (reconCash.adjusted_diff_usd ?? reconCash.diff_usd ?? 0)
@@ -411,12 +416,9 @@ export function WalletLedgerView({
   const quotaPct = Math.min(summary.monthly_quota_pct, 100)
 
   const liveFxRate = liveSummary?.usd_twd_rate || fxRate
-  const liveNetWorthUsd =
-    liveSummary !== null
-      ? liveSummary.total_net_worth_usd
-      : isLiveAccount
-      ? summary.total_net_worth_usd
-      : null
+  const { usd: liveNetWorthUsd, twd: liveNetWorthTwd } = liveNetWorth(
+    liveSummary, summary.total_net_worth_usd, isLiveAccount, isTw, liveFxRate
+  )
 
   const breakdownProps = {
     summary: liveSummary,
@@ -486,7 +488,7 @@ export function WalletLedgerView({
                   實盤讀取異常
                 </div>
                 <div className="mt-1 break-words text-[11px] text-amber-300/90">
-                  {liveSummary.degraded_reason || '暫時無法讀取實盤帳本，絕不以模擬盤替代'}
+                  {orderNotice(liveSummary.degraded_reason, undefined, '暫時無法讀取實盤帳本，請稍後重新整理。')}
                 </div>
               </div>
             </GlobalLiveBreakdown>
@@ -504,8 +506,8 @@ export function WalletLedgerView({
                   <div className="mt-1.5 font-mono-num text-2xl font-bold text-white">
                     {hideBalance
                       ? '••••••••'
-                      : isTw && liveSummary?.total_net_worth_twd != null
-                      ? fmtNativeTwd(liveSummary.total_net_worth_twd, 0)
+                      : isTw && liveNetWorthTwd != null
+                      ? fmtNativeTwd(liveNetWorthTwd, 0)
                       : fmtUsd(liveNetWorthUsd)}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono-num text-xs text-[#848E9C]">
@@ -558,7 +560,7 @@ export function WalletLedgerView({
               </GlobalLiveBreakdown>
               {liveSummary?.degraded && liveSummary.degraded_reason && (
                 <div className="mt-1 text-[10px] text-amber-300">
-                  ⚠️ {liveSummary.degraded_reason}
+                  ⚠️ {orderNotice(liveSummary.degraded_reason, undefined, '暫時無法讀取實盤帳本，請稍後重新整理。')}
                 </div>
               )}
               {isLiveAccount && currentAcctUnconfirmed && !editing && (
@@ -624,15 +626,15 @@ export function WalletLedgerView({
           </div>
         </div>
 
-        <div className="rounded-xl border border-[#00B578]/35 bg-[#121316] p-4">
-          <div className="flex items-center justify-between gap-1 text-xs text-[#00B578]">
-            <span>{isSimAccount ? '模擬交割戶現金' : '交割戶可用現金'}</span>
+        <div className={`rounded-xl border bg-[#121316] p-4 ${pending ? 'border-amber-500/45 text-amber-200' : 'border-[#00B578]/35 text-[#00B578]'}`}>
+          <div className="flex items-center justify-between gap-1 text-xs">
+            <span>{isSimAccount ? '模擬交割戶現金' : pending ? '本機交割戶現金（待對帳）' : '交割戶可用現金'}</span>
             {isLiveAccount ? (
               <button
                 type="button"
                 disabled={syncingBankBalance || Boolean(broker.degraded)}
                 onClick={() => void handleSyncBankBalance(false)}
-                className="inline-flex items-center gap-1 rounded bg-[#00B578]/20 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[#00B578] hover:bg-[#00B578]/35 disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded bg-current/10 px-2 py-0.5 font-mono-num text-[10px] font-semibold hover:bg-current/20 disabled:opacity-50"
                 title={
                   broker.degraded
                     ? '券商連線確認中（系統約 10 秒自動重對帳，期間暫停覆寫餘額）'
@@ -646,7 +648,7 @@ export function WalletLedgerView({
               <span className="font-mono-num text-[10px]">{isSimAccount ? acctLabel : '立即可下單'}</span>
             )}
           </div>
-          <div className="mt-1.5 font-mono-num text-2xl font-bold text-[#00B578]">
+          <div className="mt-1.5 font-mono-num text-2xl font-bold">
             {hideBalance ? '••••••••' : fmtMoney(summary.available_broker_cash_usd, ccy)}
           </div>
           <div className="mt-1 font-mono-num text-[11px] text-[#848E9C]">
@@ -656,7 +658,7 @@ export function WalletLedgerView({
             <div className="mt-1.5 border-t border-[#1F2229] pt-1.5 text-[10px]">
               {broker.connected && broker.degraded && (
                 <div className="mb-1 rounded bg-amber-500/12 px-2 py-1 text-amber-200">
-                  ⚠️ {broker.message || '券商連線確認中（系統約 10 秒自動重對帳恢復，期間暫停新單與餘額覆寫）'}
+                  ⚠️ {orderNotice(broker.message, undefined, '券商連線確認中，請稍後重新對帳。')}
                 </div>
               )}
               {brokerBankCash != null ? (
@@ -664,9 +666,9 @@ export function WalletLedgerView({
                   {pools.skimmed_cash_pool_usd > 0 ? '券商交割淨總額（含抽水保留）' : '券商交割淨總額'}：
                   {hideBalance ? '••••' : fmtMoney(brokerBankCash, ccy)}
                 </span>
-              ) : reconCash?.status === 'unverified' ? (
+              ) : pending ? (
                 <span className="text-amber-300/90">
-                  券商交割明細待對帳驗證（系統將自動重試恢復）
+                  券商對帳尚未完成，請重新同步並核對庫存與交割明細。
                 </span>
               ) : broker.connected && !broker.degraded ? (
                 <span className="text-amber-300/90">
@@ -674,7 +676,7 @@ export function WalletLedgerView({
                 </span>
               ) : !broker.connected ? (
                 <span className="text-amber-300/90">
-                  {broker.message || '尚未設定實盤 API 憑證或未連線'}
+                  {orderNotice(broker.message, undefined, '尚未連線，請檢查券商設定。')}
                 </span>
               ) : null}
               {shouldShowTwT0ConfirmAction(isTw, reconCash) && (
@@ -776,7 +778,11 @@ export function WalletLedgerView({
                 <ArrowDownToLine className="h-3.5 w-3.5" />
                 {isSimAccount ? '模擬可安全轉出資金' : '可安全轉出資金（防違約交割）'}
               </span>
-              {withdrawable ? (
+              {!showWithdrawable ? (
+                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                  {withdrawableFailed ? '金額更新失敗，請重新試算' : '對帳未完成，請先同步並核對帳款'}
+                </span>
+              ) : withdrawable ? (
                 withdrawable.broker_verified ? (
                   withdrawable.settlement_fallback ? (
                     <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
@@ -798,6 +804,8 @@ export function WalletLedgerView({
               <span className="font-mono-num text-2xl font-bold text-sky-300">
                 {hideBalance
                   ? '••••••••'
+                  : !showWithdrawable
+                  ? '待確認'
                   : withdrawable
                   ? withdrawable.broker_verified
                     ? fmtMoney(withdrawable.safe_withdrawable_usd, ccy)
@@ -806,13 +814,13 @@ export function WalletLedgerView({
                   ? '計算中...'
                   : '—'}
               </span>
-              {!hideBalance && withdrawable?.broker_verified && (
+              {showWithdrawable && !hideBalance && withdrawable?.broker_verified && (
                 <span className="font-mono-num text-xs text-[#848E9C]">
                   ≈ {fmtAltMoney(withdrawable.safe_withdrawable_usd, ccy, fxRate)}
                 </span>
               )}
             </div>
-            {withdrawable?.broker_verified && withdrawable.active_bots_reserve_usd > 0 && (
+            {showWithdrawable && withdrawable?.broker_verified && withdrawable.active_bots_reserve_usd > 0 && (
               <div className="mt-1 font-mono-num text-[11px] text-amber-300">
                 若保留運行中機器人後續加碼預備金（
                 {hideBalance ? '••••' : fmtMoney(withdrawable.active_bots_reserve_usd, ccy)}
@@ -848,7 +856,7 @@ export function WalletLedgerView({
           </div>
         </div>
 
-        {withdrawable && (
+        {showWithdrawable && withdrawable && (
           <div className="mt-3 grid grid-cols-1 gap-2 font-mono-num text-xs sm:grid-cols-3">
             <div className="rounded-lg bg-[#16181D] p-2.5">
               <div className="text-[10px] text-[#848E9C]">
@@ -902,14 +910,14 @@ export function WalletLedgerView({
           </div>
         )}
 
-        {withdrawable?.note && (
+        {showWithdrawable && withdrawable?.note && (
           <div
             className={`mt-2 text-[11px] ${
               withdrawable.broker_verified ? 'text-[#848E9C]' : 'text-amber-300'
             }`}
           >
             {withdrawable.broker_verified ? 'ℹ️ ' : '⚠️ '}
-            {withdrawable.note}
+            {orderNotice(withdrawable.note)}
             {withdrawable.broker_verified && withdrawable.is_live
               ? '。若實際轉出後出現資金短少警示，可點「填寫原因並解除警示」將帳本向下對齊。'
               : !withdrawable.broker_verified && withdrawable.is_live
@@ -1026,10 +1034,12 @@ export function WalletLedgerView({
                     }`}
                     title="實盤總資金自動由台股實盤淨值加美股實盤淨值即時計算"
                   >
-                    {liveSummary?.degraded
+                    {hideBalance
+                      ? '••••'
+                      : liveSummary?.degraded
                       ? '實盤讀取異常'
-                      : isTw && liveSummary?.total_net_worth_twd != null
-                      ? fmtNativeTwd(liveSummary.total_net_worth_twd, 0)
+                      : isTw && liveNetWorthTwd != null
+                      ? fmtNativeTwd(liveNetWorthTwd, 0)
                       : liveNetWorthUsd != null
                       ? fmtUsd(liveNetWorthUsd)
                       : fmtMoney(pools.total_capital_usd, ccy)}
@@ -1411,7 +1421,7 @@ export function WalletLedgerView({
         {tab === 'ledger' ? (
           ledger.length === 0 ? (
             <div className="py-8 text-center text-xs text-[#5E6673]">
-              尚無停利抽水紀錄
+              {feeds.ledgerFailed ? '資金流水帳待更新' : '尚無停利抽水紀錄'}
             </div>
           ) : (
             <div className="space-y-2">
@@ -1476,7 +1486,7 @@ export function WalletLedgerView({
             </div>
           )
         ) : orders.length === 0 ? (
-          <div className="py-8 text-center text-xs text-[#5E6673]">尚無委託紀錄</div>
+          <div className="py-8 text-center text-xs text-[#5E6673]">{feeds.ordersFailed ? '委託紀錄待更新' : '尚無委託紀錄'}</div>
         ) : (
           <div className="space-y-1.5">
             {orders.map((o) => (
@@ -1492,10 +1502,10 @@ export function WalletLedgerView({
                         : 'bg-[#F23645]/20 text-[#F23645]'
                     }`}
                   >
-                    {o.action}
+                    {o.action === 'BUY' ? '買進' : '賣出'}
                   </span>
                   <span className="font-mono-num font-bold text-white">{o.symbol}</span>
-                  <span className="ml-2 text-[11px] text-[#848E9C]">{o.note}</span>
+                  <span className="ml-2 text-[11px] text-[#848E9C]">{orderNotice(o.note, o, '')}</span>
                 </div>
                 <div className="font-mono-num text-right">
                   <span className="font-bold text-white">
@@ -1521,12 +1531,8 @@ export function WalletLedgerView({
         currency={ccy}
         hideBalance={hideBalance}
         skimmedPool={pools.skimmed_cash_pool_usd}
-        brokerCash={
-          withdrawable?.effective_broker_cash_usd ??
-          reconCash?.effective_broker_cash_usd ??
-          reconCash?.broker_total_cash_usd ??
-          null
-        }
+        brokerCash={(showWithdrawable ? withdrawable?.effective_broker_cash_usd : null) ??
+          brokerCashForReview(dashboard.reconciliation)}
         localExpected={withdrawable?.local_expected_broker_usd ?? reconCash?.local_expected_broker_usd ?? null}
         diffAmount={hasCashDeficit ? effectiveDeficitDiff : null}
         twT0Unconfirmed={Boolean(isTw && reconCash?.tw_t0_debit_unconfirmed)}
@@ -1534,7 +1540,7 @@ export function WalletLedgerView({
         twT0PendingSide={reconCash?.tw_t0_pending_side ?? ''}
         onRefresh={onRefresh}
         onAcknowledged={async (res) => {
-          await onRefresh()
+          await onRefresh(res.reconciliation)
           onNotify?.(hideBalance ? (res.delta_usd === 0 ? res.message : `已登記資金短少原因「${res.reason}」並完成帳本對齊`) : res.message)
         }}
       />

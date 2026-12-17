@@ -1,7 +1,7 @@
 // GridTrader route C - M4-C2 spot / order / compensation routes (backend/main.py 3437-3507, 3725-3786, 3819-3903):
 //   POST /api/spot/preview                          manual spot preview (read on the strand)
 //   POST /api/spot/order                            manual spot order (X-Idempotency-Key required, replayable)
-//   GET  /api/orders                                the last 200 orders
+//   GET  /api/orders                                recent orders plus all unresolved records
 //   POST /api/orders/{order_id}/cancel              broker-confirmed cancel
 //   POST /api/orders/{order_id}/resolve-review      mark_cancelled / mark_filled (key required for mark_filled)
 //   POST /api/orders/{order_id}/reverse-manual-fill reverse an operator fill
@@ -13,16 +13,43 @@
 #include "api/dto.hpp"
 #include "core/text.hpp"
 #include "engine/comp_exec.hpp"
+#include "engine/disposition.hpp"
 #include "engine/engine_types.hpp"
 #include "engine/order_cancel.hpp"
 #include "engine/previews.hpp"
+#include "engine/manual_orders.hpp"
 #include "engine/reverse_fill.hpp"
 #include "engine/review_resolution.hpp"
 #include "engine/spot_orders.hpp"
+#include "engine/spot_receipt.hpp"
 #include "storage/codec_comp.hpp"
 #include "storage/codec_order.hpp"
 
+#include <algorithm>
+#include <set>
+
 namespace gt::api {
+
+Json order_history_json(storage::LedgerDb& ledger) {
+    Json out = Json::array();
+    std::set<std::string> closed;
+    for (const auto& kv : ledger.list_kv_prefix("review_closed:")) closed.insert(kv.first);
+    for (const auto& o : ledger.list_recent_and_unresolved_orders()) {
+        Json row = engine::order_json(o);
+        if (o.status == core::OrderStatus::NeedsReview) {
+            if (const auto lock = ledger.get_kv("price_conflict:" + o.id))
+                row["review_kind"] = *lock == "cancel_evidence" ? "cancel_unverified" : "price_conflict";
+            else if (ledger.get_kv("unverified_cancel:" + o.id)) row["review_kind"] = "cancel_unverified";
+        }
+        if (!row.contains("review_revision") && closed.contains("review_closed:" + o.id)) {
+            row["review_revision"] = engine::review_revision(o);
+            row["fee_manually_verified"] = o.fee_manually_verified;
+        }
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
 namespace {
 
 using core::BrokerType;
@@ -42,12 +69,30 @@ std::pair<engine::ManualOrderRequest, std::optional<std::string>> read_spot(cons
     r.limit_price = m.opt_dec<core::Px>("limit_price");
     r.note = m.str("note", std::string());
     r.queue_for_open = m.boolean("queue_for_open", false);
+    {  // Python validates optional split fields on both BUY and SELL requests.
+        const NumBounds nonnegative{"", "0", "", ""};
+        const auto merge = [&](const char* name, const char* alias, const auto& value, const auto& legacy) {
+            if (v.ok() && m.raw(name) && m.raw(alias) && value != legacy)
+                throw HttpError(400, "拆單確認欄位與舊版欄位不一致，請重新整理後再送出。");
+            return m.raw(name) ? value : legacy;
+        };
+        const auto counts = [&](const char* name, const char* alias) -> std::optional<core::Shares> {
+            const auto n = merge(name, alias, m.opt_strict_int(name, nonnegative), m.opt_strict_int(alias, nonnegative));
+            if (!n) return {};
+            return core::Shares::of(*n);
+        };
+        r.expected_immediate_shares = counts("expected_immediate_shares", "expected_immediate_quantity");
+        r.expected_deferred_shares = counts("expected_deferred_shares", "expected_t1_deferred_quantity");
+        r.expected_deferred_trade_date = merge("expected_deferred_trade_date", "expected_target_et_date",
+            m.opt_str("expected_deferred_trade_date"), m.opt_str("expected_target_et_date"));
+    }
     const auto key = m.opt_str("idempotency_key", 128);
     if (m.present("symbol") && v.ok()) {
         if (const auto s = codec::normalize_symbol(sym)) r.symbol = *s;
         else m.field_error("symbol", "標的代號格式無效（僅允許 1~12 碼英數、點或連字號）");
     }
     v.check();
+    engine::validate_confirmed_split(r);
     r.action = action == "BUY" ? core::Action::Buy : core::Action::Sell;
     r.order_type = codec::parse_any_enum<storage::OrderKind>(type).value_or(storage::OrderKind::Lmt);
     r.tif = codec::parse_any_enum<storage::TifType>(tif).value_or(storage::TifType::Day);
@@ -59,7 +104,9 @@ HttpResponse spot_preview(AppContext& ctx, const HttpRequest& req, const RoutePa
     const BrokerType a = ctx.account_of(req);
     auto [r, key] = read_spot(req);
     (void)key;
-    return ok_json(ctx.read(a, [r](engine::EngineContext& e, engine::OrderGateway&) { return engine::preview_spot_order(e, r); }));
+    return ok_json(ctx.read(a, [r](engine::EngineContext& e, engine::OrderGateway&) {
+        return engine::preview_spot_order(e, r);
+    }));
 }
 
 // main.py / strategy_engine.place_spot_order result shapes (single leg): the fill / submit dict with the fee breakdown,
@@ -67,24 +114,24 @@ HttpResponse spot_preview(AppContext& ctx, const HttpRequest& req, const RoutePa
 // the engine's own (already Python-shaped) dicts.
 Json shape_spot(engine::EngineContext& e, const Json& raw, const engine::ManualOrderRequest& r, bool replayed) {
     if (!raw.is_object() || raw.value("queued", false) || !raw.contains("order") || !raw["order"].is_object()) return raw;
-    if (raw.value("split_legs_count", std::int64_t{1}) > 1) {
-        // V-P1-08: match single-leg replay refusal when all split legs of this idempotency key were rejected.
-        if ((replayed || raw.value("idempotent_replay", false)) && raw.value("sent_quantity", std::int64_t{0}) == 0 &&
-            !raw.value("unknown", false) && raw.contains("split_orders") && raw["split_orders"].is_array() &&
-            !raw["split_orders"].empty()) {
-            bool all_rejected = true;
-            for (const auto& lo : raw["split_orders"]) {
-                if (lo.value("status", std::string()) != "rejected") {
-                    all_rejected = false;
-                    break;
-                }
-            }
-            if (all_rejected) {
-                const std::string note = raw["order"].value("note", std::string());
-                throw engine::EngineError("先前同識別碼委託已遭券商拒單：" + (note.empty() ? std::string("請調整條件後重新下單") : note));
-            }
-        }
-        return raw;
+    // A split can stop at its first rejection. Preserve the same replay error and attach all committed children.
+    if (raw.contains("execution_summary") && (replayed || raw.value("idempotent_replay", false)) &&
+        !raw.value("unknown", false) && raw.value("sent_quantity", std::int64_t{0}) == 0 &&
+        raw.contains("split_orders") && !raw.at("split_orders").empty() &&
+        std::all_of(raw.at("split_orders").begin(), raw.at("split_orders").end(), [](const auto& leg) {
+            return leg.value("status", std::string()) == "rejected";
+        })) {
+        const auto note = raw.at("order").value("note", std::string());
+        Json refused = raw;
+        refused["detail"] = "先前同識別碼委託已遭券商拒單：" + (note.empty() ? std::string("請調整條件後重新下單") : note);
+        return refused;
+    }
+    if (raw.contains("t1_deferred_quantity") || raw.value("split_legs_count", std::int64_t{1}) > 1) return raw;
+    if (raw.contains("execution_summary") || (raw.value("partial_failure", false) && !raw.at("unknown").get<bool>())) {
+        Json out = raw;
+        try { out["broker_cash_usd"] = engine::money_json(e.pools().broker_cash_usd); }
+        catch (const std::exception&) { /* Retain the committed split even if the balance read fails. */ }
+        return out;
     }
     const Json order = raw["order"];
     const std::string st = order.value("status", std::string());
@@ -129,7 +176,13 @@ Json shape_spot(engine::EngineContext& e, const Json& raw, const engine::ManualO
     const core::Px fill = px_of("fill_price");
     const core::Px px = fill.is_positive() ? fill : px_of("limit_price");
     const core::Shares qty = core::Shares::of(order.value("quantity", std::int64_t{0}));
-    out["fees"] = engine::fee_breakdown_json(e, r.action, qty, px, r.symbol, fa, e.settings());
+    if (px.is_positive()) {
+        out["fees"] = engine::fee_breakdown_json(e, r.action, qty, px, r.symbol, fa, e.settings());
+    } else {
+        const auto leg = codec::decode_order(order);
+        if (!core::is_terminal(leg.status) && engine::remaining(leg).is_positive())
+            out["execution_summary"] = engine::execution_receipt(&e, {leg}, qty, Json::array(), true).at("execution_summary");
+    }
     out["broker_cash_usd"] = cash;
     return out;
 }
@@ -163,7 +216,26 @@ HttpResponse spot_order(AppContext& ctx, const HttpRequest& req, const RoutePara
             });
         } catch (const engine::GateBlocked& g) {
             ctx.refresh(a);
-            throw HttpError(400, std::string(g.what()));
+            if (g.code() != engine::BlockCode::BrokerUnhealthy && g.code() != engine::BlockCode::RecoveryPending)
+                throw HttpError(400, std::string(g.what()));
+            const auto blocked = Json::array({Json{{"quantity", r.quantity.count()}, {"reason", g.what()},
+                                                   {"block_code", std::string(engine::to_string(g.code()))}}});
+            res = engine::execution_receipt(nullptr, {}, r.quantity, blocked, true);
+            res["blocked"] = blocked;
+        } catch (const engine::SplitPlanChanged& ex) {
+            throw HttpError(409, Json{{"detail", ex.what()}, {"code", "split_plan_changed"}}, {});
+        } catch (const HttpError& ex) {
+            if (ex.status() != 504 && ex.status() != 409) throw;
+            // The strand can still be inside place_order. Snapshot only durable rows, never submit or wait on it.
+            auto saved = engine::saved_spot_receipt(ctx.store.ledger(a), key, r.quantity);
+            if (!saved || !saved->contains("execution_summary")) throw;
+            saved->erase("idempotent_replay");
+            (*saved)["detail"] = ex.detail();
+            (*saved)["unknown"] = true;
+            auto response = HttpResponse::json(ex.status(), *saved);
+            response.headers = ex.response().headers;
+            response.set("X-Order-Outcome", "unknown");
+            return response;
         }
         if (res.is_object() && res.contains("event")) ctx.notify_json(a, res);
         ctx.refresh(a);
@@ -172,11 +244,19 @@ HttpResponse spot_order(AppContext& ctx, const HttpRequest& req, const RoutePara
             if (msg.empty() && res.contains("order") && res["order"].is_object()) msg = res["order"].value("note", std::string());
             if (msg.empty()) msg = "手動委託回應狀態不明，已鎖定待對帳確認，請至歷史委託檢查";
             if (msg.find("不明") == std::string::npos) msg = "手動委託回應狀態不明：" + msg;
+            if (res.contains("execution_summary")) {
+                res["detail"] = msg;
+                auto response = HttpResponse::json(400, res);
+                response.headers.push_back(Header{"X-Order-Outcome", "unknown"});
+                return response;
+            }
             throw HttpError(400, msg, {Header{"X-Order-Outcome", "unknown"}});
         }
         // P1-01: if OrderGateway blocked every leg (sent_quantity == 0, no order created), NEVER return 200 or cache
         // the idempotency key in with_replay! Return explicit 503/400 with the real block reason.
-        if (res.is_object() && !res.value("queued", false) && res.value("sent_quantity", std::int64_t{0}) == 0 &&
+        if (res.contains("detail") && res.contains("execution_summary")) return HttpResponse::json(400, res);
+        const bool blocked = res.contains("execution_summary") && res.at("execution_summary").value("blocked_shares", 0LL) > 0;
+        if (res.is_object() && (blocked || !res.value("queued", false)) && res.value("sent_quantity", std::int64_t{0}) == 0 &&
             (!res.contains("order") || !res["order"].is_object())) {
             std::string code;
             std::string msg = res.value("message", std::string());
@@ -187,17 +267,33 @@ HttpResponse spot_order(AppContext& ctx, const HttpRequest& req, const RoutePara
             }
             if (msg.empty()) msg = "手動委託遭風控閘門攔截，未能送出（請檢查系統與券商連線狀態）";
             const int status = (code == "broker_unhealthy" || code == "recovery_pending") ? 503 : 400;
+            if (res.contains("execution_summary")) {
+                if (blocked && !res.value("submitted", false) && !res.value("unknown", false))
+                    res["definitely_unsent"] = true;
+                if (res.contains("compensation")) msg += "。本日委託未送出，次一交易日預約已保存，請勿重複預約。";
+                res["detail"] = msg;
+                return HttpResponse::json(status, res);
+            }
             throw HttpError(status, msg);
         }
         return ok_json(res);
     });
 }
 
+HttpResponse last_reconciliation(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
+    return ok_json(ctx.read(ctx.account_of(req), [](engine::EngineContext& e, engine::OrderGateway&) {
+        auto report = e.runtime().last_reconciliation;
+        if (!report.is_object() || !report.contains("status"))
+            report = Json{{"status", e.profile().paper ? "paper_simulated" : "unavailable"},
+                          {"message", e.profile().paper ? "模擬盤本機撮合，免外部券商對帳" : "尚未取得庫存，請重新同步。"}};
+        if (!report.contains("positions_verified")) report["positions_verified"] = false;
+        return report;
+    }));
+}
+
 HttpResponse list_orders(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
     const BrokerType a = ctx.account_of(req);
-    Json out = Json::array();
-    for (const auto& o : ctx.store.ledger(a).list_orders(200)) out.push_back(codec::encode_order(o));
-    return ok_json(out);
+    return ok_json(order_history_json(ctx.store.ledger(a)));
 }
 
 HttpResponse cancel_order(AppContext& ctx, const HttpRequest& req, const RouteParams& p) {
@@ -218,6 +314,8 @@ HttpResponse resolve_review(AppContext& ctx, const HttpRequest& req, const Route
     const std::string action = m.literal("action", {"mark_cancelled", "mark_filled"}, "mark_cancelled");
     r.fill_price = m.opt_dec<core::Px>("fill_price", NumBounds{"0", "", "", ""});
     if (const auto q = m.opt_int("filled_quantity", NumBounds{"0", "", "", ""})) r.filled_quantity = core::Shares::of(*q);
+    if (body.contains("expected_revision")) r.expected_revision = body.at("expected_revision");
+    r.fee_only = m.boolean("fee_only", false);
     r.fee = m.opt_dec<core::Money>("fee_usd", NumBounds{"", "0", "", ""});
     r.broker_order_id = m.opt_str("broker_order_id", 64).value_or("");
     r.note = m.str("note", std::string(), 200);
@@ -232,12 +330,19 @@ HttpResponse resolve_review(AppContext& ctx, const HttpRequest& req, const Route
     const auto run = [&]() {
         MutationOptions o;
         o.idempotency_key = key;
-        o.unknown_outcome_on_timeout = r.action == engine::ReviewAction::MarkFilled;
-        Json res = ctx.mutate(a, o, [r](engine::EngineContext& e, engine::OrderGateway&) { return engine::resolve_review_order(e, r); });
+        o.local_review = true;
+        Json res;
+        try {
+            res = ctx.mutate(a, o, [r](engine::EngineContext& e, engine::OrderGateway&) { return engine::resolve_review_order(e, r); });
+        } catch (const engine::EngineError&) {
+            // A newer broker fill can commit before the stale manual request is refused.
+            ctx.refresh(a);
+            throw;
+        }
         ctx.refresh(a);
         return ok_json(res);
     };
-    if (key && r.action == engine::ReviewAction::MarkFilled) return with_replay(ctx, a, *key, req, [&](bool) { return run(); });
+    if (key) return with_replay(ctx, a, *key, req, [&](bool) { return run(); }, engine::review_request_digest(r));
     return run();
 }
 
@@ -247,10 +352,16 @@ HttpResponse reverse_fill(AppContext& ctx, const HttpRequest& req, const RoutePa
     Validation v;
     BodyModel m(body, v);
     const std::string note = m.str("note", std::string(), 200);
+    const auto body_key = m.opt_str("idempotency_key", 128);
     v.check();
     const std::string id = p.at("order_id");
     MutationOptions o;
-    Json res = ctx.mutate(a, o, [id, note](engine::EngineContext& e, engine::OrderGateway&) { return engine::reverse_manual_fill(e, id, note); });
+    o.idempotency_key = optional_idempotency_key(req, body_key);
+    o.local_review = true;
+    const Json revision = body.contains("expected_revision") ? body.at("expected_revision") : Json(nullptr);
+    Json res = ctx.mutate(a, o, [id, note, revision](engine::EngineContext& e, engine::OrderGateway&) {
+        return engine::reverse_manual_fill(e, id, note, revision);
+    });
     ctx.refresh(a);
     return ok_json(res);
 }
@@ -298,18 +409,45 @@ HttpResponse flush_comp(AppContext& ctx, const HttpRequest& req, const RoutePara
     return ok_json(out);
 }
 
+HttpResponse reconcile_disposition_reserve(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
+    const BrokerType a = ctx.account_of(req);
+    const Json body = require_object_body(req);
+    Validation v;
+    BodyModel m(body, v);
+    const std::string raw_sym = m.str("symbol");
+    const bool confirm = m.boolean("confirm_not_reserved", false);
+    v.check();
+    const auto sym = codec::normalize_symbol(raw_sym);
+    if (!sym) throw HttpError(400, "無效的標的代號格式");
+    MutationOptions o;
+    o.unknown_outcome_on_timeout = false;
+    Json out = ctx.mutate(a, o, [s = *sym, confirm](engine::EngineContext& e, engine::OrderGateway&) {
+        const auto res = engine::reconcile_disposition_pending_reserve(e, s, confirm);
+        return Json{{"ok", res.resolved},
+                    {"had_pending", res.had_pending},
+                    {"broker_reserved", res.broker_reserved.count()},
+                    {"status", res.status},
+                    {"message", res.message}};
+    });
+    ctx.refresh(a);
+    return ok_json(out);
+}
+
 }  // namespace
 
 void register_orders_routes(RouteTable& t) {
     t.add("POST", "/api/spot/preview", spot_preview);
     t.add("POST", "/api/spot/order", spot_order);
     t.add("GET", "/api/orders", list_orders);
+    t.add("GET", "/api/reconciliation", last_reconciliation);
     t.add("POST", "/api/orders/{order_id}/cancel", cancel_order);
     t.add("POST", "/api/orders/{order_id}/resolve-review", resolve_review);
+    t.add("POST", "/api/orders/{order_id}/reverse", reverse_fill);
     t.add("POST", "/api/orders/{order_id}/reverse-manual-fill", reverse_fill);
     t.add("GET", "/api/compensation", list_comp);
     t.add("POST", "/api/compensation/{comp_id}/cancel", cancel_comp);
     t.add("POST", "/api/compensation/flush", flush_comp);
+    t.add("POST", "/api/disposition/reconcile-reserve", reconcile_disposition_reserve);
 }
 
 }  // namespace gt::api

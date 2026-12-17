@@ -6,16 +6,8 @@ import {
   Grid3X3,
   Sparkles,
 } from 'lucide-react'
-import {
-  api,
-  clearPendingOrderKey,
-  getOrCreatePendingOrderKey,
-  getSelectedAccountId,
-  getUnresolvedUnknownOrders,
-  isAmbiguousOrderError,
-  isDefiniteRejectionError,
-  markPendingOrderUnknown,
-} from '../api'
+import { api, getSelectedAccountId, getUnresolvedUnknownOrders, isAmbiguousOrderError } from '../api'
+import { beginOrderSubmission } from '../utils/orderSubmissionGuard'
 import type {
   BrokerType,
   ClassicGridAiHorizon,
@@ -568,7 +560,7 @@ export function ClassicGridPanel({
       sl,
     ])
     const summary = `建立 ${symbol} 普通網格（${fmtMoney(budget, ccy)} · ${n} 格）`
-    const idemKey = getOrCreatePendingOrderKey('bot', brokerType, sig, 'bot', summary)
+    const submission = beginOrderSubmission('bot', brokerType, sig, 'bot', summary)
     try {
       const res = await api.createClassicGridBot(
         {
@@ -587,39 +579,24 @@ export function ClassicGridPanel({
           stop_loss_price: sl,
           current_price: isPaper && currentPrice > 0 ? currentPrice : undefined,
         },
-        idemKey,
+        submission.key,
         brokerType
       )
       if (res.unknown || res.initial_order_unknown) {
-        // P1-4: Retain idempotency key & surface persistent unknown-order banner when initial buy timed out!
-        markPendingOrderUnknown(
-          'bot',
-          brokerType,
-          sig,
-          summary,
-          res.message || '普通網格開單底倉／掛單送出結果不明（券商回應逾時）',
-          idemKey
-        )
+        submission.markUnknown(res.message || '普通網格開單底倉／掛單送出結果不明（券商回應逾時）')
         onNotify(res.message || `⚠️ 普通網格已建立，但開單底倉送出結果不明，請先核對${orderCheckPlace(brokerType)}，切勿重複建立`)
       } else {
-        clearPendingOrderKey('bot', brokerType, sig)
+        submission.clear()
         onNotify(`已建立普通網格機器人：${res.bot.name}（${n} 格 · ${gridMode === 'geometric' ? '等比' : '等差'}）`)
       }
       onOverlayChange?.(null)
       await onCompleted()
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '建立普通網格失敗'
-      if (isDefiniteRejectionError(err)) {
-        clearPendingOrderKey('bot', brokerType, sig)
-        onNotify(`建立普通網格失敗：${msg}`)
-      } else {
-        markPendingOrderUnknown('bot', brokerType, sig, summary, msg, idemKey)
-        onNotify(
-          isAmbiguousOrderError(err)
-            ? `⚠️ ${msg}`
-            : `⚠️ 普通網格建單結果不明（${msg}），請先檢查機器人列表與${orderCheckPlace(brokerType)}，切勿重複建立`
-        )
-      }
+      const { rejected, message } = submission.fail(err, isAmbiguousOrderError(err)
+        ? `⚠️ ${msg}`
+        : `⚠️ 普通網格建單結果不明（${msg}），請先檢查機器人列表與${orderCheckPlace(brokerType)}，切勿重複建立`)
+      onNotify(rejected ? `建立普通網格失敗：${message}` : message)
     }
   }
 

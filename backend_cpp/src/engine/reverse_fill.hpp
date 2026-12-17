@@ -22,6 +22,6 @@ namespace gt::engine {
 
 // strategy_engine.reverse_manual_fill (strategy_engine.py 7834-8259); ValueError -> EngineError.  Atomic (one
 // LedgerDb::atomic transaction), emits / returns what Python returns ({"ok": true, "order": ...} etc.).
-Json reverse_manual_fill(EngineContext& ctx, const std::string& order_id, const std::string& note);
+Json reverse_manual_fill(EngineContext& ctx, const std::string& order_id, const std::string& note, const Json& expected_revision);
 
 }  // namespace gt::engine

@@ -176,6 +176,9 @@ TEST_SUITE("m3.fixes.quote_board") {
         market::BidAskUpdate b;
         b.simtrade = false;
         b.ts_utc_ms = 5'000;
+        CHECK_FALSE(board.apply_bidask(s, core::OrderLot::Common, b));
+        b.bids[0] = {px("600"), 10};
+        b.asks[0] = {px("601"), 10};
         REQUIRE(board.apply_bidask(s, core::OrderLot::Common, b));
         b.ts_utc_ms = 4'000;
         CHECK_FALSE(board.apply_bidask(s, core::OrderLot::Common, b));

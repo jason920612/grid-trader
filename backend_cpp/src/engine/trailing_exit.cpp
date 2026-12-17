@@ -21,7 +21,7 @@ namespace {
 
 using core::TierStatus;
 
-bool cancel_retry_not_due(EngineContext& ctx, const storage::OrderRecord& o) { return iso_in_future(ctx, o.next_cancel_retry_at); }
+bool cancel_retry_not_due(EngineContext& ctx, const storage::OrderRecord& o) { return cancel_cooldown_active(ctx, o); }
 
 void append(std::vector<EngineEvent>& to, const std::vector<EngineEvent>& from) { to.insert(to.end(), from.begin(), from.end()); }
 
@@ -69,9 +69,12 @@ Tier3Rows tier3_rows(EngineContext& ctx, const storage::BotConfig& bot) {
 }
 
 // remaining_tier_shares without the stale rows (whose shares free_bot_sell_shares releases only against a verified yd).
-Shares tier3_unplaced(const storage::TakeProfitTierState& t3, const std::vector<storage::OrderRecord>& live) {
+Shares tier3_unplaced(EngineContext& ctx, const storage::BotConfig& bot) {
+    const auto& t3 = bot.tp_tiers[2];
     Shares open_unfilled;
-    for (const auto& o : live) open_unfilled = open_unfilled + remaining(o);
+    for (const auto& o : open_tier_sell_orders(ctx, bot, 3, true)) {
+        if (!stale_exit_review_row(ctx, o)) open_unfilled = open_unfilled + reserved_quantity(ctx, o);
+    }
     return max_shares(t3.planned_shares - t3.filled_shares - open_unfilled, Shares{});
 }
 
@@ -254,7 +257,7 @@ std::vector<EngineEvent> drive_trailing_exit(EngineContext& ctx, OrderGateway& g
         if (t3->status == TierStatus::Filled) return events;
     }
     if (!stale_rows_allow_send(ctx, *bot, rows, events)) return events;  // M5-Fix P1-B
-    const Shares qty = min_shares(tier3_unplaced(*t3, tier3_rows(ctx, *bot).live), free_bot_sell_shares(ctx, *bot));
+    const Shares qty = min_shares(tier3_unplaced(ctx, *bot), free_bot_sell_shares(ctx, *bot));
     if (!qty.is_positive()) return events;  // same-day-locked shares wait for the next 08:30
     const std::int64_t attempt = t3->reprice_attempts + 1;
     SellExec args;
@@ -304,9 +307,10 @@ std::vector<EngineEvent> tw_preopen_exit_carryover(EngineContext& ctx, OrderGate
     // M5-Fix P1-B: a prior-day vanished exit row under review never blocks the carry-over (it is dead at the broker)
     const Tier3Rows rows = tier3_rows(ctx, *bot);
     if (any_unclear(rows.live)) return events;
-    const auto [ld, lu] = tw_price_limits(ctx, bot->symbol);
-    (void)lu;
-    if (!ld || !ld->is_positive()) return events;
+    const auto band = query_tw_price_limits(ctx, bot->symbol);
+    if (!band.contract_ready) return events;
+    const bool no_band = !band.limit_down || !band.limit_down->is_positive();
+    if (no_band && (!market::is_tw_etf(bot->symbol) || (band.limit_up && band.limit_up->is_positive()))) return events;
     // Red-team P2-12: today's reference already back ABOVE the stop line -> never dump at limit-down blindly; the 09:00
     // real opening print decides between holding (revert) and exiting.
     Px ref_today;
@@ -315,16 +319,17 @@ std::vector<EngineEvent> tw_preopen_exit_carryover(EngineContext& ctx, OrderGate
     } catch (const std::exception&) {
         ref_today = Px{};
     }
-    if (ref_today.is_positive() && ref_today > stop_line(*bot)) return events;
+    if ((no_band && !ref_today.is_positive()) || ref_today > stop_line(*bot)) return events;
     if (!stale_rows_allow_send(ctx, *bot, rows, events)) return events;  // M5-Fix P1-B
-    const Shares qty = min_shares(tier3_unplaced(t3, rows.live), free_bot_sell_shares(ctx, *bot));
+    const Shares qty = min_shares(tier3_unplaced(ctx, *bot), free_bot_sell_shares(ctx, *bot));
     if (!qty.is_positive()) return events;
-    const Px px = market::round_tw_price(*ld, bot->symbol, core::Round::Ceil);
+    const Px px = market::round_tw_price(no_band ? ref_today : *band.limit_down, bot->symbol, core::Round::Ceil);
     SellExec args;
     args.tier_index = 3;
     args.quantity = qty;
     args.limit = px;
-    args.note = "移動停利出場中：前日未出清，08:30 以今日跌停價 NT$" + fmt2(px) + " 排隊開盤集合競價";
+    args.note = std::string("移動停利出場中：前日未出清，08:30 以今日") +
+                (no_band ? "參考價" : "跌停價") + " NT$" + fmt2(px) + " 排隊開盤集合競價";
     args.allow_odd = true;  // 2026/12/07 reform: odd lots are accepted from 08:30 too -> whole + odd together
     LegRun res = execute_sell_all_legs(ctx, gw, bot_id, args);
     append(events, res.events);

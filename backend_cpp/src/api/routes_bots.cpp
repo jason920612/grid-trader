@@ -7,6 +7,7 @@
 //   DELETE /api/bots/{bot_id}              ?transfer_shares_to_manual=bool
 //   POST   /api/bots/{bot_id}/manual-order one-tap BUY / SELL (X-Idempotency-Key required, replayable)
 #include "api/routes_bots.hpp"
+#include "api/manual_bot_order.hpp"
 
 #include "api/dto.hpp"
 #include "core/text.hpp"
@@ -23,10 +24,11 @@
 #include "engine/order_guards.hpp"
 #include "engine/previews.hpp"
 #include "engine/reservations.hpp"
+#include "engine/tw_schedule.hpp"
 #include "notify/format.hpp"
 #include "core/civil_time.hpp"
 #include "market/session_info.hpp"
-#include "storage/codec_comp.hpp"
+#include "storage/ledger_db_engine.hpp"
 #include "storage/idempotency.hpp"
 
 namespace gt::api {
@@ -272,41 +274,16 @@ HttpResponse delete_bot_route(AppContext& ctx, const HttpRequest& req, const Rou
     return ok_json(out);
 }
 
-// strategy_engine._build_manual_idempotent_replay: the live status of the order the key created.
-Json manual_replay(engine::EngineContext& e, const storage::OrderRecord& o) {
-    std::string ev = "order_submitted";
-    std::string msg;
-    const std::string st(core::to_string(o.status));
-    if (st == "filled") {
-        ev = "order_filled";
-    } else if (st == "unknown" || st == "pending_submit" || st == "needs_review") {
-        ev = "order_unknown";
-        msg = "委託結果不明（目前狀態：" + core::text::order_status_zh(st) + "，可能已送至券商但狀態未確認），請先檢查" +
-              std::string(e.profile().broker_check_hint()) + "，切勿重複送單";
-    } else if (st == "rejected") {
-        ev = "order_rejected";
-        msg = o.note.empty() ? std::string("先前同識別碼委託已遭券商拒單，請調整後以新單重試") : o.note;
-    } else if (st == "cancelled") {
-        ev = "order_cancelled";
-        msg = o.note.empty() ? std::string("先前同識別碼委託已撤銷") : o.note;
-    }
-    Json p = Json::object();
-    p["event"] = ev;
-    p["order"] = engine::order_json(o);
-    p["idempotent_replay"] = true;
-    if (!msg.empty()) p["message"] = msg;
-    return p;
-}
-
 // strategy_engine._queue_manual_bot_order: an off-hours one-tap order (or the T+0-locked part of a TW sell) becomes a
 // manual intent queued for the next open (re-placed every real trading day, at most 30 days).
 Json queue_manual_bot_order(engine::EngineContext& e, storage::BotConfig bot, core::Action act, std::optional<std::int64_t> quantity,
-                            const std::string& key, bool t1_locked) {
+                            const std::string& key, bool t1_locked, Px prepared_limit = {}) {
     const storage::AppSettings s = e.settings();
     const auto session = e.session(&s);
     feeds::Quote q;
     try {
-        q = e.broker().get_quote(bot.symbol);
+        if (prepared_limit.is_positive()) q.price = prepared_limit;
+        else q = e.broker().get_quote(bot.symbol);
     } catch (const std::exception&) {
         q = feeds::Quote{};
     }
@@ -335,17 +312,15 @@ Json queue_manual_bot_order(engine::EngineContext& e, storage::BotConfig bot, co
         }
         if (!qty.is_positive()) throw engine::EngineError("目前所有持股皆有在途賣單（或撤單尚待券商確認），無可預約賣出股數");
     }
-    std::string tgt;
-    std::string sched;
-    if (t1_locked) {
-        const auto today = core::parse_iso_date(session.et_date_str).value_or(core::CivilDate{});
-        tgt = core::to_iso(engine::next_real_trading_date(e, today));
-        sched = tgt.substr(5, 2) + "/" + tgt.substr(8, 2) + " 08:30";
-    } else {
-        tgt = market::target_trading_date_for_session(session, e.market());
-        if (tgt.empty()) tgt = session.et_date_str;
-        sched = session.next_rth_exec_tw;
-    }
+    const auto today = core::parse_iso_date(session.et_date_str).value_or(core::CivilDate{});
+    std::string tgt = t1_locked ? core::to_iso(engine::next_real_trading_date(e, today))
+                                : market::target_trading_date_for_session(session, e.market());
+    if (tgt.empty()) tgt = session.et_date_str;
+    const auto kind = act == core::Action::Buy ? storage::OrderKind::Mkt : storage::OrderKind::Lmt;
+    const auto tif = engine::default_tif(e);
+    const std::string sched = e.profile().tw()
+        ? engine::tw_scheduled_open_for_date(today, tgt, "09:00")
+        : session.next_rth_exec_tw;
     storage::QueuedCompensationOrder c;
     c.id = engine::new_id("comp-", 8);
     c.source = storage::CompSource::Bot;
@@ -353,7 +328,7 @@ Json queue_manual_bot_order(engine::EngineContext& e, storage::BotConfig bot, co
     c.bot_name = bot.name;
     c.symbol = bot.symbol;
     c.action = act;
-    c.order_type = act == core::Action::Buy ? storage::OrderKind::Mkt : storage::OrderKind::Lmt;
+    c.order_type = kind;
     c.leg_type = storage::LegType::ManualBot;
     c.leg_index = 0;
     c.cycle_count = bot.cycle_count;
@@ -362,34 +337,34 @@ Json queue_manual_bot_order(engine::EngineContext& e, storage::BotConfig bot, co
     c.max_chase_pct = s.max_buy_gap_chase_pct;
     c.cap_mode = act == core::Action::Buy ? storage::CapMode::RefPlusPct : storage::CapMode::Fixed;
     c.slippage_limit_pct = bot.slippage_limit_pct;
-    c.tif = engine::default_tif(e);
+    c.tif = tif;
     const bool buy = act == core::Action::Buy;
     c.reason = std::string("手動一鍵") + (buy ? "加碼" : "賣出") + "（" +
-               (t1_locked ? std::string("今日買進股數次一交易日 08:30 起可賣，屆時自動出場") : session.label_zh + "，排入開盤補償佇列") + "）";
+               (t1_locked ? std::string("今日買進股數依 T+1 規定次一交易日 09:00 自動出場") : session.label_zh + "，排入開盤補償佇列") + "）";
     c.queued_session = std::string(core::to_string(session.session));
     c.scheduled_open_tw = sched;
     c.target_et_date = tgt;
-    c.intent_id = c.id;
+    c.intent_id = key.empty() ? c.id : key;
     c.intent_days_used = 0;
     c.intent_max_days = engine::kManualIntentMaxDays;
     c.intent_origin_date = tgt;
     c.wait_code = t1_locked ? "t1_locked" : "market_closed";
     c.created_at = e.now_iso();
-    Json res = Json::object();
-    res["event"] = "compensation_queued";
-    res["queued"] = true;
-    Json comp = codec::encode_comp(c);
-    res["compensation"] = comp;
+    if (prepared_limit.is_positive() && !t1_locked) {
+        c.wait_code.clear();
+        c.target_et_date = c.intent_origin_date = session.et_date_str;
+        c.scheduled_open_tw = "盤中自動補單";
+        c.reason = "手動賣出首腿已確認，續送今日剩餘股數";
+        c.min_sell_floor_price = prepared_limit;
+    }
+    const auto comp = codec::encode_comp(c);
+    Json res{{"event", "compensation_queued"}, {"queued", true}, {"compensation", comp}};
     res["message"] = "已排入開盤補償佇列：" + bot.symbol + " " + (buy ? "買進" : "賣出") + " " + engine::fmt_qty(qty) + " 股（" + sched +
                      "，最長 " + std::to_string(engine::kManualIntentMaxDays) + " 個交易日有效）";
+    if (prepared_limit.is_positive()) return res;
     e.db().atomic([&] {
         (void)e.db().save_compensation_order(c, e.now_iso());
-        if (!key.empty()) {
-            Json cached = Json::object();
-            cached["kind"] = "manual_bot";
-            cached["result"] = res;
-            storage::save_idempotency_result(e.db(), key, cached, e.now_iso());
-        }
+        if (!key.empty()) storage::save_idempotency_result(e.db(), key, {{"kind", "manual_bot"}, {"result", res}}, e.now_iso());
     });
     e.emit(engine::make_event("compensation_queued", comp));
     e.touch();
@@ -400,43 +375,6 @@ Json queue_manual_bot_order(engine::EngineContext& e, storage::BotConfig bot, co
 // a marketable limit at quote x (1 +/- slippage) snapped to the tick ladder, then the engine's split submitter.
 // M4-Fix-1 P0-2 (strategy_engine.py:9345-9347): the engine-level idempotency record of `k`.  A "manual_bot" result is
 // replayed (a live order of it is re-read); any other kind under the same key is a 409, never a second order.
-Json replay_tw_split_orders(engine::EngineContext& e, const std::vector<storage::OrderRecord>& legs, std::int64_t req_qty) {
-    bool any_u = false;
-    std::int64_t sent_q = 0, total_leg_q = 0;
-    Json split_orders = Json::array();
-    for (const auto& o : legs) {
-        total_leg_q += o.quantity.count();
-        if (o.status == core::OrderStatus::Unknown || o.status == core::OrderStatus::NeedsReview) any_u = true;
-        if (o.status == core::OrderStatus::Filled || o.status == core::OrderStatus::Submitted ||
-            o.status == core::OrderStatus::PartiallyFilled || o.status == core::OrderStatus::PendingSubmit ||
-            o.status == core::OrderStatus::CancelPending) {
-            sent_q += o.quantity.count();
-        }
-        split_orders.push_back(engine::order_json(o));
-    }
-    const std::int64_t eff_req = req_qty > 0 ? req_qty : total_leg_q;
-    const std::int64_t failed_q = std::max<std::int64_t>(eff_req - sent_q, 0);
-    const bool partial = failed_q > 0 && sent_q > 0;
-    Json rep = manual_replay(e, legs[0]);
-    if (any_u) {
-        rep["event"] = "order_unknown";
-        rep["message"] = "台股拆單中途狀態不明（預計 " + engine::fmt_qty(core::Shares::of(eff_req)) + " 股，已送 " +
-                         engine::fmt_qty(core::Shares::of(sent_q)) + " 股），已中止剩餘子單，請核對大戶投 App";
-    } else if (partial) {
-        rep["message"] = "⚠️ 台股拆單部分送出（已送 " + engine::fmt_qty(core::Shares::of(sent_q)) + "/" +
-                         engine::fmt_qty(core::Shares::of(eff_req)) + " 股，尚有 " + engine::fmt_qty(core::Shares::of(failed_q)) +
-                         " 股未送出）";
-    }
-    rep["requested_quantity"] = eff_req;
-    rep["sent_quantity"] = sent_q;
-    rep["failed_quantity"] = failed_q;
-    rep["partial_failure"] = partial;
-    rep["unknown"] = any_u;
-    rep["split_orders"] = std::move(split_orders);
-    rep["split_legs_count"] = static_cast<std::int64_t>(legs.size());
-    return rep;
-}
-
 std::optional<Json> replay_manual_bot_record(engine::EngineContext& e, const std::string& k) {
     const auto cached = storage::get_idempotency_result(e.db(), k);
     if (!cached) return std::nullopt;
@@ -444,10 +382,27 @@ std::optional<Json> replay_manual_bot_record(engine::EngineContext& e, const std
         !(*cached)["result"].is_object()) {
         throw HttpError(409, "此 X-Idempotency-Key 已被其他操作使用，請勿重複沿用（請重新整理頁面後再送出）");
     }
-    const Json& res = (*cached)["result"];
+    Json res = (*cached)["result"];
+    if (res.contains("compensation") && res.at("compensation").is_object()) {
+        const auto live = e.db().get_compensation_order(res.at("compensation").value("id", ""));
+        if (live) res["compensation"] = codec::encode_comp(*live);
+        res["queued"] = live && (live->status == core::CompStatus::Queued || live->status == core::CompStatus::Processing ||
+                                  live->status == core::CompStatus::RestingLimit);
+    }
+    engine::etf::refresh_manual_basket_queue(e, k, res);
     const auto attach_t1 = [&](Json& out) {
-        if (res.contains("t1_queued_quantity")) out["t1_queued_quantity"] = res["t1_queued_quantity"];
-        if (res.contains("t1_compensation")) out["t1_compensation"] = res["t1_compensation"];
+        for (const std::string prefix : {"t1", "today"}) {
+            const auto name = prefix + "_compensation";
+            const auto count = prefix + "_queued_quantity";
+            if (!res.contains(name) || !res.at(name).is_object()) continue;
+            const auto& saved = res.at(name);
+            const auto live = e.db().get_compensation_order(saved.value("id", std::string{}));
+            out[name] = live ? codec::encode_comp(*live) : saved;
+            const bool active = live && (live->status == core::CompStatus::Queued || live->status == core::CompStatus::Processing ||
+                                         live->status == core::CompStatus::RestingLimit);
+            out[count] = active ? live->quantity.count() : 0;
+        }
+        refresh_today_split(out);
     };
     if (res.contains("split_legs_count") || res.contains("split_results") || res.contains("split_orders")) {
         const auto live_legs = e.db().find_orders_by_idempotency_prefix(k + "|twleg|");
@@ -456,14 +411,14 @@ std::optional<Json> replay_manual_bot_record(engine::EngineContext& e, const std
             attach_t1(out);
             return out;
         }
-        Json r = res; r["idempotent_replay"] = true; return r;
+        Json r = res; attach_t1(r); r["idempotent_replay"] = true; return r;
     }
     if (res.contains("order") && res["order"].is_object()) {
         if (const auto live = e.db().get_order_by_id(res["order"].value("id", std::string()))) {
             Json out = manual_replay(e, *live); attach_t1(out); return out;
         }
     }
-    Json r = res; r["idempotent_replay"] = true; return r;
+    Json r = res; attach_t1(r); r["idempotent_replay"] = true; return r;
 }
 
 Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, const std::string& bot_id, core::Action action,
@@ -471,6 +426,7 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
                             const std::string& key) {
     if (!key.empty()) {
         if (auto r = replay_manual_bot_record(e, key)) return *r;
+        if (auto r = engine::etf::replay_manual_etf_trigger(e, bot_id, action, key)) return *r;
     }
     if (auto prev = e.db().find_order_by_idempotency_key(key)) return manual_replay(e, *prev);
     if (!key.empty()) {
@@ -503,14 +459,7 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
         return engine::arm_classic_grid_manual_exit(e, gw, bot->id, key);
     }
     if (e.must_queue_for_rth(sess, s)) return queue_manual_bot_order(e, *bot, action, quantity, key, false);
-    const feeds::Quote q = e.broker().get_quote(bot->symbol);
-    const bool q_ok = action == core::Action::Sell
-                          ? (engine::quote_exit_tradable(e, q, sess) && engine::us_exit_trigger_grade(e, q, sess))
-                          : ((engine::quote_tradable(e, q, true) && engine::us_trigger_grade(e, q, sess)) ||
-                             (sess.is_rth && engine::us_thin_rth_tradable(e, q, sess)));
-    if (!q_ok) {
-        throw engine::EngineError("即時報價暫時無法取得、尚未開盤成交或標的暫停交易，" + std::string(e.profile().strict_acct_zh()) + "禁止送單");
-    }
+    const Px reference = manual_bot_reference(e, bot->symbol, action, sess);
     core::Shares qty, t1_rem;
     Px limit;
     const Ratio slip = bot->slippage_limit_pct;
@@ -524,7 +473,7 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
         }
         qty = quantity ? core::Shares::of(*quantity) : def;
         if (!qty.is_positive()) throw engine::EngineError("買進股數必須大於 0");
-        const Px raw = Px::from_raw(core::mul_div_or_throw(q.price.raw(), Ratio::from_units(100).raw() + slip.raw(),
+        const Px raw = Px::from_raw(core::mul_div_or_throw(reference.raw(), Ratio::from_units(100).raw() + slip.raw(),
                                                            Ratio::from_units(100).raw(), core::Round::HalfEven));
         limit = engine::round_market_price(e, raw, bot->symbol, core::Round::Ceil, true, core::Action::Buy);
     } else {
@@ -559,42 +508,71 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
             throw engine::EngineError("目前所有持股皆有在途賣單（或撤單尚待券商確認），請待既有賣單撤銷確認後再操作，避免超賣！");
         }
         qty = engine::min_shares(want, free_sell);
-        const Px raw = Px::from_raw(core::mul_div_or_throw(q.price.raw(), Ratio::from_units(100).raw() - slip.raw(),
+        const Px raw = Px::from_raw(core::mul_div_or_throw(reference.raw(), Ratio::from_units(100).raw() - slip.raw(),
                                                            Ratio::from_units(100).raw(), core::Round::HalfEven));
         limit = engine::round_market_price(e, raw, bot->symbol, core::Round::Floor, true, core::Action::Sell);
     }
-    const auto raw_leg_event = [&](const engine::LegRun& lr) -> Json {
-        for (const auto& ev : lr.events) {
-            if (ev.payload.is_object() && ev.payload.contains("order")) {
-                Json r = ev.payload;
-                if (!r.contains("event")) r["event"] = ev.type;
-                return r;
-            }
-        }
-        return lr.to_json();
-    };
-    const auto tag_leg_event = [&](const engine::LegRun& lr) -> Json {
+    const auto tag_leg_event = [&](Json& r) {
         const std::string lbl = std::string(core::text::py_strip(s.account_label)).empty()
                                     ? std::string(notify::default_account_label(e.account()))
                                     : std::string(core::text::py_strip(s.account_label));
-        Json r = raw_leg_event(lr);
         r["account_id"] = std::string(core::to_string(e.account()));
         r["account_label"] = lbl;
-        if (r.contains("order")) r["_notified"] = true;
-        return r;
     };
-    const auto queue_t1_remainder = [&](Json& out, bool save_primary) {
-        if (!t1_rem.is_positive()) return;
-        if (auto fb = e.db().get_bot(bot_id)) {
-            Json t1_ev = queue_manual_bot_order(e, *fb, core::Action::Sell, t1_rem.count(), key.empty() ? key : key + "|t1", true);
-            out["t1_queued_quantity"] = t1_rem.count(); out["t1_compensation"] = t1_ev["compensation"];
-            if (out.contains("message") && out["message"].is_string() && !out["message"].get<std::string>().empty()) {
-                out["message"] = out["message"].get<std::string>() + "；另將今日買進 " + engine::fmt_qty(t1_rem) + " 股排入次一交易日 08:30 自動賣出";
+    std::string last_accepted_order_id;
+    Json today_receipt = nullptr;
+    const auto prepare_sale = [&](engine::SellExec& x, core::Shares today_left) {
+        if (key.empty() || !e.profile().tw()) return;
+        const auto draft = [&](core::Shares q, bool next) {
+            return q.is_positive() ? queue_manual_bot_order(e, *bot, action, q.count(), key + (next ? "|t1" : "|today_rem"), next, limit)
+                                   : Json(nullptr);
+        };
+        today_receipt = draft(today_left, false);
+        if (!last_accepted_order_id.empty()) {
+            // Consume only this leg in the PendingSubmit transaction. Later legs still need a receipt.
+            x.persist_pending = [&](const auto&) {
+                storage::finish_today_leg(e.db(), last_accepted_order_id, e.now_iso(), nullptr, today_receipt);
+            };
+            return;
+        }
+        if (!today_left.is_positive() && !t1_rem.is_positive()) return;
+        x.persist_pending = [&, t1 = draft(t1_rem, true)](const storage::OrderRecord& order) {
+            storage::defer_t1_sale(e.db(), order, key, t1, e.now_iso(), today_receipt);
+        };
+    };
+    const auto remember_sale = [&](const engine::LegRun& run) {
+        if (action != core::Action::Sell || key.empty() || !e.profile().tw() || run.orders.empty()) return;
+        const auto& attempted = run.orders.back();
+        if (last_accepted_order_id.empty()) {
+            if (attempted.status == core::OrderStatus::Submitted || attempted.status == core::OrderStatus::PartiallyFilled ||
+                attempted.status == core::OrderStatus::Filled) last_accepted_order_id = attempted.id;
+        } else if (run.unknown) {
+            e.db().atomic([&] { storage::finish_today_leg(e.db(), last_accepted_order_id, e.now_iso(), &attempted); });
+        }
+    };
+    const auto queue_t1_remainder = [&](Json& out) {
+        if (last_accepted_order_id.empty()) return;
+        e.db().atomic([&] {
+            // A pre-gate refusal never reached persist_pending.
+            storage::finish_today_leg(e.db(), last_accepted_order_id, e.now_iso(), nullptr, today_receipt);
+            if (!t1_rem.is_positive() && today_receipt.is_null()) return;
+            const auto order = e.db().get_order_by_id(last_accepted_order_id);
+            if (!order) return;
+            engine::settle_manual_sale(e, *order, s.kill_switch);
+            if (const auto today = storage::get_idempotency_result(e.db(), key + "|today_rem")) {
+                out["today_compensation"] = today->at("result").at("compensation");
+                out["today_queued_quantity"] = out.at("today_compensation").at("quantity");
+                refresh_today_split(out);
             }
-        }
-        if (save_primary && !key.empty()) {
+            if (const auto receipt = storage::get_idempotency_result(e.db(), key + "|t1")) {
+                out["t1_queued_quantity"] = t1_rem.count();
+                out["t1_compensation"] = receipt->at("result").at("compensation");
+                if (out.contains("message") && out["message"].is_string() && !out["message"].get<std::string>().empty())
+                    out["message"] = out["message"].get<std::string>() + "；另將今日買進 " + engine::fmt_qty(t1_rem) + " 股排入次一交易日 09:00 自動賣出";
+            }
             storage::save_idempotency_result(e.db(), key, Json{{"kind", "manual_bot"}, {"result", out}}, e.now_iso());
-        }
+        });
+        if (out.contains("t1_compensation")) e.emit(engine::make_event("compensation_queued", out["t1_compensation"]));
     };
     const auto tw_split = e.profile().tw() ? engine::tw_legs(e, qty, true) : std::vector<core::Shares>{qty};
     if (e.profile().tw() && tw_split.size() > 1) {
@@ -608,7 +586,7 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
             }
         }
         Json leg_results = Json::array();
-        std::int64_t sent_qty = 0;
+        std::int64_t sent_qty = 0, uncertain_qty = 0;
         bool any_unk = false;
         const char* base_lbl = action == core::Action::Buy ? "手動一鍵加碼" : "手動一鍵賣出";
         for (std::size_t li = 0; li < tw_split.size(); ++li) {
@@ -623,21 +601,27 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
                 engine::BuyExec x; x.tranche_index = waiting_tranche; x.quantity = lq; x.limit = limit; x.note = sub_note; x.idempotency_key = sub_idem;
                 sub_run = engine::execute_buy_all_legs(e, gw, bot_id, x);
             } else {
-                engine::SellExec x; x.quantity = lq; x.limit = limit; x.note = sub_note; x.idempotency_key = sub_idem; x.quote_ref = q.price;
+                engine::SellExec x; x.quantity = lq; x.limit = limit; x.note = sub_note; x.idempotency_key = sub_idem; x.quote_ref = reference;
+                prepare_sale(x, qty - core::Shares::of(sent_qty) - lq);
                 sub_run = engine::execute_sell_all_legs(e, gw, bot_id, x);
+                remember_sale(sub_run);
             }
-            Json sub_res = raw_leg_event(sub_run);
+            Json sub_res = raw_leg_event(e, sub_run);
             const std::string ev_name = sub_res.value("event", std::string());
             leg_results.push_back(sub_res);
-            if (sub_run.unknown || ev_name == "order_unknown") any_unk = true;
+            if (sub_run.unknown || sub_res.value("unknown", false)) {
+                any_unk = true;
+                const auto booked = std::min(sub_run.filled.count(), lq.count());
+                sent_qty += booked;
+                uncertain_qty = lq.count() - booked;
+                break;
+            }
             if (sub_run.accepted()) {
-                if (sub_res.contains("order") && sub_res["order"].is_object()) {
-                    sent_qty += sub_res["order"].value("quantity", std::int64_t{0});
-                } else {
-                    sent_qty += sub_run.sent.count();
-                }
+                sent_qty += sub_run.sent.count();
             } else {
-                if (li == 0 && !any_unk) {
+                const auto booked = std::clamp<std::int64_t>(sub_run.filled.count(), 0, lq.count());
+                sent_qty += booked;
+                if (li == 0 && !booked) {
                     const std::string msg = sub_run.message.empty()
                                                 ? std::string("防違約安全閘門攔截") + (action == core::Action::Buy ? "買進" : "賣出")
                                                 : sub_run.message;
@@ -651,24 +635,10 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
             }
         }
         e.touch();
-        const std::int64_t failed_qty = std::max<std::int64_t>(qty.count() - sent_qty, 0);
-        const bool partial = failed_qty > 0 && sent_qty > 0;
-        Json res = !leg_results.empty() && leg_results[0].is_object() ? leg_results[0] : Json::object();
-        const std::string first_ev = res.value("event", std::string("order_rejected"));
-        res["event"] = any_unk ? std::string("order_unknown") : first_ev;
-        res["requested_quantity"] = qty.count(); res["sent_quantity"] = sent_qty; res["failed_quantity"] = failed_qty;
-        res["partial_failure"] = partial; res["unknown"] = any_unk;
+        Json res = any_unk ? leg_results.back() : leg_results.front();
+        summarize_tw_split(res, qty.count(), sent_qty, uncertain_qty, any_unk);
         res["split_legs_count"] = static_cast<std::int64_t>(leg_results.size()); res["split_results"] = leg_results;
-        if (any_unk) {
-            res["message"] = "台股拆單中途狀態不明（預計 " + engine::fmt_qty(qty) + " 股，已送 " +
-                             engine::fmt_qty(core::Shares::of(sent_qty)) + " 股），已中止剩餘子單，請核對大戶投 App";
-        } else if (partial) {
-            res["message"] = "⚠️ 台股拆單部分送出（已送 " + engine::fmt_qty(core::Shares::of(sent_qty)) + "/" + engine::fmt_qty(qty) +
-                             " 股，尚有 " + engine::fmt_qty(core::Shares::of(failed_qty)) + " 股未送出）";
-        } else {
-            res["message"] = res.value("message", std::string());
-        }
-        if (sent_qty > 0 && !any_unk) queue_t1_remainder(res, false);
+        if (sent_qty > 0 && !any_unk) queue_t1_remainder(res);
         if (!key.empty() && (sent_qty > 0 || any_unk)) {
             storage::save_idempotency_result(e.db(), key, Json{{"kind", "manual_bot"}, {"result", res}}, e.now_iso());
         }
@@ -694,23 +664,23 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
         x.limit = limit;
         x.note = "手動一鍵賣出";
         x.idempotency_key = key;
-        x.quote_ref = q.price;
+        x.quote_ref = reference;
+        prepare_sale(x, {});
         run = engine::execute_sell_all_legs(e, gw, bot_id, x);
+        remember_sale(run);
     }
     e.touch();
-    // _execute_buy / _execute_sell return the (tagged, already pushed) order event of the first leg.
-    for (const auto& ev : run.events) {
-        if (ev.payload.is_object() && ev.payload.contains("order")) {
-            Json out = tag_leg_event(run);
-            if (run.accepted() && !run.unknown) queue_t1_remainder(out, true);
-            return out;
-        }
+    Json out = raw_leg_event(e, run);
+    if (out.contains("order") || out.value("unknown", false)) {
+        tag_leg_event(out);
+        if (run.accepted() && !out.value("unknown", false)) queue_t1_remainder(out);
+        return out;
     }
     if (run.empty() || !run.accepted()) {
         throw engine::EngineError(run.message.empty() ? std::string("防違約安全閘門攔截") + (action == core::Action::Buy ? "買進" : "賣出")
                                                       : run.message);
     }
-    return run.to_json();
+    return out;
 }
 
 HttpResponse manual_order(AppContext& ctx, const HttpRequest& req, const RouteParams& p) {
@@ -727,11 +697,11 @@ HttpResponse manual_order(AppContext& ctx, const HttpRequest& req, const RoutePa
     const std::string key = require_idempotency_key(req, body_key);
     const std::string id = p.at("bot_id");
     const core::Action act = action == "BUY" ? core::Action::Buy : core::Action::Sell;
-    return with_replay(ctx, a, key, req, [&](bool /*replayed*/) {
+    return with_replay(ctx, a, key, req, [&](bool replayed) {
         MutationOptions o;
         o.idempotency_key = key;
-        o.on_late = [&ctx, a](const Json& r) {
-            if (r.is_object() && r.contains("event")) ctx.notify_json(a, r);
+        o.on_late = [&ctx, a, replayed](const Json& r) {
+            if (manual_bot_notification_due(r, replayed)) ctx.notify_json(a, r);
             ctx.refresh(a);
         };
         Json res;
@@ -751,34 +721,39 @@ HttpResponse manual_order(AppContext& ctx, const HttpRequest& req, const RoutePa
                 // main.py enqueue_telegram_events tags the returned event dict in place
                 if (!res.contains("account_id")) res["account_id"] = std::string(core::to_string(a));
                 if (!res.contains("account_label")) res["account_label"] = ctx.label(a);
-                if (!res.value("idempotent_replay", false)) res["_notified"] = true;
-                ctx.notify_json(a, res);
+                if (manual_bot_notification_due(res, replayed)) {
+                    ctx.notify_json(a, res);
+                    res["_notified"] = true;
+                }
             }
         }
         ctx.refresh(a);
         if (res.is_object()) {
             const std::string ev = res.value("event", std::string());
+            if ((res.value("etf_basket", false) || res.contains("split_legs_count")) && res.value("unknown", false)) {
+                res["detail"] = (res.value("etf_basket", false) ? "自組 ETF 委託狀態不明：" : "") + res.value("message", std::string());
+                auto response = HttpResponse::json(400, res);
+                response.set("X-Order-Outcome", "unknown");
+                return response;
+            }
             if (ev == "broker_unhealthy_alert" || ev == "broker_unhealthy_suppressed") {
                 throw HttpError(503, res.value("message", std::string("券商連線異常或降級中，未送出委託")));
             }
-            if (ev == "order_rejected" || ev == "order_unknown" || ev == "order_blocked" || ev == "blocked_kill_switch" ||
+            const bool unknown = ev == "order_unknown" || ev == "order_needs_review" || res.value("unknown", false);
+            if (ev == "order_rejected" || unknown || ev == "order_blocked" || ev == "blocked_kill_switch" ||
                 ev == "buy_blocked_insufficient_cash") {
                 std::string msg = res.value("message", std::string());
                 if (msg.empty()) msg = res.value("reason", std::string());
                 if (msg.empty() && res.contains("order") && res["order"].is_object()) msg = res["order"].value("note", std::string());
                 if (msg.empty()) {
-                    msg = ev == "order_unknown"
+                    msg = unknown
                               ? "委託結果不明，請先檢查歷史委託" + std::string(dto::is_live_account(a) ? "與永豐大戶投 App" : "") + "，切勿重複送單"
                               : "委託未成功送出，請檢查歷史委託";
                 }
-                if (ev == "order_unknown" && msg.find("不明") == std::string::npos) msg = "委託結果不明：" + msg;
+                if (unknown && msg.find("不明") == std::string::npos) msg = "委託結果不明：" + msg;
                 std::vector<Header> h;
-                if (ev == "order_unknown") h.push_back({"X-Order-Outcome", "unknown"});
+                if (unknown) h.push_back({"X-Order-Outcome", "unknown"});
                 throw HttpError(400, msg, h);
-            }
-            if (res.value("etf_basket", false) && res.value("unknown", false)) {
-                throw HttpError(400, "自組 ETF 委託狀態不明：" + res.value("message", std::string()),
-                                std::vector<Header>{{"X-Order-Outcome", "unknown"}});
             }
         }
         return ok_json(res);

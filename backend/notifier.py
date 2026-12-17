@@ -164,8 +164,16 @@ def _format_event_body(ev: dict[str, Any]) -> Optional[str]:
         )
     if kind == "order_needs_review":
         ord_d = ev.get("order") or {}
+        reason = str(ev.get("reason") or "")
+        cancel = ev.get("cancel_unverified") or ord_d.get("review_kind") == "cancel_unverified"
+        automatic = (cancel or ev.get("auto_reconcile") or "重新核對" in reason or "會繼續核對" in reason
+                     or ord_d.get("review_kind") == "price_conflict")
+        automatic = automatic and not (ev.get("cross_day") or "跨日" in reason or "人工" in reason)
+        title = "委託成交價待自動核對" if automatic else "跨日未決委託 · 需人工核對"
+        if automatic and cancel:
+            title = "委託撤單結果待自動核對"
         return (
-            f"<b>[⚠️ 跨日未決委託 · 需人工核對]</b> {esc(ord_d.get('symbol'))} {esc(ord_d.get('action'))} "
+            f"<b>[⚠️ {title}]</b> {esc(ord_d.get('symbol'))} {esc(ord_d.get('action'))} "
             f"{esc(ord_d.get('quantity'))} 股（單號 {esc(ord_d.get('broker_order_id') or ord_d.get('id'))}）\n"
             f"說明：{esc(ev.get('reason', ''))}"
         )
@@ -345,7 +353,10 @@ def _format_event_body(ev: dict[str, Any]) -> Optional[str]:
         queued = kind == "etf_bot_basket_queued"
         warn = "⚠️ " if (ev.get("unknown") or ev.get("partial_failure")) else ""
         status_zh = {
-            "filled": "成交", "submitted": "已送出", "rejected": "拒單待補", "needs_review": "狀態不明", "deferred": "暫緩", "skipped": "未送出",
+            "filled": "成交", "submitted": "已送出", "rejected": "券商拒單", "needs_review": "狀態不明",
+            "cancelled": "已撤銷", "partially_filled": "部分成交", "cancel_pending": "撤單中",
+            "unknown": "狀態不明", "pending_submit": "待確認", "expired": "已失效",
+            "deferred": "暫緩", "skipped": "未送出",
         }
         lines = [f"<b>[{warn}自組 ETF 機器人{'整籃排隊' if queued else act_zh}]</b> {esc(ev.get('bot_name'))}（{esc(ev.get('ticker'))}）"]
         if queued:
@@ -360,7 +371,11 @@ def _format_event_body(ev: dict[str, Any]) -> Optional[str]:
             lines.append(f"說明：{esc(ev.get('message'))}")
         for lg in (ev.get("legs") or [])[:12]:
             px = float(lg.get("fill_price") or lg.get("limit_price") or 0)
-            st = "" if queued else f" [{esc(status_zh.get(str(lg.get('status')), lg.get('status')))}]"
+            status = str(lg.get("status"))
+            label = status_zh.get(status, "待確認")
+            if status == "rejected" and (lg.get("retry_queued") or lg.get("queued")):
+                label = "拒單待補"
+            st = "" if queued else f" [{esc(label)}]"
             lines.append(f"• {esc(lg.get('symbol'))} {act_zh} {esc(lg.get('quantity'))} 股 @ {cur}{px:.2f}{st}")
         return "\n".join(lines)
     if kind == "custom_etf_queued":

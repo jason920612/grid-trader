@@ -17,10 +17,9 @@ from typing import Any, Callable, Literal, Optional
 
 logger = logging.getLogger(__name__)
 
-from ..engine.market_hours import is_sinopac_maintenance_window
+from ..engine.market_hours import ET_TZ, is_sinopac_maintenance_window
 from ..models import AppSettings, BrokerType, KBar, Quote
 from .base import (
-    ORDER_DETAIL_INACTIVE_PENDING,
     BrokerAccountBalance,
     BrokerAdapter,
     BrokerConnectionStatus,
@@ -29,6 +28,7 @@ from .base import (
     BrokerOrderUpdate,
     BrokerPosition,
     is_quote_valuation_stale,
+    fresh_us_source,
     quote_market_epoch,
 )
 from .paper import MarketDataProvider
@@ -39,7 +39,11 @@ from .shioaji_common import (
     ca_status_fields,
     classify_place_order_exception,
     inspect_cancel_response,
-    is_inactive_status,
+    parse_execution,
+    stage_snapshots,
+    account_identity,
+    owns_account, account_error, session_account_ok, overlay_halt,
+    cancel_target_matches,
     map_shioaji_status,
     read_ca_expiry,
 )
@@ -53,7 +57,9 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         self,
         settings: AppSettings,
         market_data: MarketDataProvider,
+        *, ledger=None,
     ) -> None:
+        self._ledger = ledger
         self.settings = settings
         self.market_data = market_data
         self.broker_type: BrokerType = (
@@ -61,6 +67,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         )
         self._api: Any = None
         self._us_account: Any = None
+        self._pinned_account_identity: tuple[str, str, str] | None = None
         self._connected: bool = False
         self._degraded: bool = False
         self._quote_fallback_active: bool = False
@@ -79,6 +86,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         self._account_id: str = "未連線"
         self._active_trades: dict[str, Any] = {}
         self._snap_cache: dict[str, tuple[float, Quote]] = {}
+        self._spike_candidates: dict[str, tuple[float, float, float, int]] = {}
         self._snap_ttl_sec: float = 15.0
         self._subscribed_snap_ttl_sec: float = 60.0
         self._offhours_subscribed_snap_ttl_sec: float = 180.0
@@ -92,6 +100,11 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         self._subscribed_symbols: dict[str, Any] = {}
         self._desired_symbols: list[str] = []
         self._halted_symbols: set[str] = set()
+        self._tradable_stamp: dict[str, float] = {}
+        self._resume_after_ts: dict[str, float] = {}
+        self._resume_print_ts: dict[str, float] = {}
+        self._market_resume_after = 0.0
+        self._market_halt_stamp = 0.0
         self._market_wide_halted: bool = False
         self._last_stream_mono: float = 0.0
         self._stream_tick_count: int = 0
@@ -100,6 +113,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         self._last_trade_poll_mono: float = 0.0
         self._trade_poll_min_interval_sec: float = 25.0
         self._cached_trade_updates: dict[str, BrokerOrderUpdate] = {}
+        self._dated_trade_updates: dict[str, dict[str, BrokerOrderUpdate]] = {}
         # Cached api.usage() telemetry (5-minute TTL, zero network I/O on get_status())
         self._usage_cache: Optional[dict] = None
         self._usage_fetched_mono: float = 0.0
@@ -199,16 +213,15 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 )
                 return self.get_status()
 
-            # Check signed status when SDK exposes `signed` attribute (P1-8)
-            signed = getattr(us_acc, "signed", None)
-            if signed is False and not self.settings.shioaji_simulation:
+            error = account_error(self, us_acc, "H")
+            if error:
                 self._safe_logout(api)
                 self._api = None
                 self._us_account = None
                 self._connected = False
-                self._account_id = f"H-{getattr(us_acc, 'account_id', 'UNSIGNED')}"
-                self._last_error = "偵測到美股複委託 H 帳戶尚未完成永豐 API 約定書簽署（signed=False），實盤禁止連線。"
+                self._last_error = error
                 return self.get_status()
+            self._pinned_account_identity = account_identity(us_acc)
 
             self._api = api
             self._us_account = us_acc
@@ -226,6 +239,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             self._last_health_probe_mono = now_mono
             self._active_trades.clear()
             self._cached_trade_updates.clear()
+            self._dated_trade_updates.clear()
             self._trades_dirty = True
             self._order_callback_registered = False
             self._maintenance_block_until_mono = 0.0
@@ -233,8 +247,6 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             self._refresh_ca_expiry(api, us_acc, force=True)
             with self._sub_lock:
                 self._subscribed_symbols.clear()
-                self._halted_symbols.clear()
-                self._market_wide_halted = False
             try:
                 api.set_order_callback(
                     lambda stat, msg, _g=session_gen: self._on_shioaji_callback(stat, msg, expected_gen=_g)
@@ -313,8 +325,6 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         with self._sub_lock:
             subs_copy = list(self._subscribed_symbols.values())
             self._subscribed_symbols.clear()
-            self._halted_symbols.clear()
-            self._market_wide_halted = False
         if api is not None:
             sj = self._import_shioaji()
             if subs_copy and hasattr(api, "unsubscribe"):
@@ -343,8 +353,10 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         self._connected_at_mono = 0.0
         self._quote_error_symbols.clear()
         self._snap_cache.clear()
+        self._spike_candidates.clear()
         self._active_trades.clear()
         self._cached_trade_updates.clear()
+        self._dated_trade_updates.clear()
 
     def _refresh_ca_expiry(self, api: Any = None, account: Any = None, *, force: bool = False) -> None:
         now = time.monotonic()
@@ -373,8 +385,16 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             self._reconnect_attempts = 0
             self._next_reconnect_mono = 0.0
 
+    def _session_account_ok(self):
+        return session_account_ok(self, getattr(self, "_us_account", None), "H", "us_account")
+
+    def order_account_identity(self):
+        if not self._session_account_ok():
+            return None
+        return account_identity(self._us_account)
+
     def is_healthy(self) -> bool:
-        return bool(self._connected and not self._degraded and self._api is not None and self._us_account is not None)
+        return bool(self._session_account_ok() and not self._degraded and self._api is not None and self._us_account is not None)
 
     def supports_live_balance_check(self) -> bool:
         """Real SinoPac Live H-account supports authoritative USD buying-power verification."""
@@ -384,7 +404,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         """Proactive session liveness check when idle (0 open orders) so overnight drops self-heal automatically.
         Uses streaming tick activity to avoid unnecessary `update_status()` probes!
         """
-        if not self._connected or self._api is None:
+        if not self._session_account_ok() or self._api is None:
             return False
         if self._degraded:
             return False
@@ -406,6 +426,8 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
 
     def ensure_connected(self) -> bool:
         """Reconnect with bounded exponential backoff (30s..300s) when disconnected or degraded (never overflows)."""
+        if self._connected and not self._session_account_ok():
+            return False
         if self.is_healthy():
             return True
         now = time.monotonic()
@@ -429,6 +451,8 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         return bool(st.connected and not st.degraded)
 
     def get_status(self) -> BrokerConnectionStatus:
+        if self._connected:
+            self._session_account_ok()
         installed = self._import_shioaji() is not None
         mode_text = (
             "永豐 Shioaji 美股模擬 (H帳戶)"
@@ -497,9 +521,11 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
 
     def _effective_snap_ttl(self, sym: str) -> float:
         """Subscribed symbols rely on passive 0-quota streaming ticks and only fallback-poll rarely."""
+        cached = self._snap_cache.get(sym)
+        if cached is not None and not fresh_us_source(cached[1]):
+            return 0.0
         if self._snap_ttl_sec < 5.0:
             return self._snap_ttl_sec
-        cached = self._snap_cache.get(sym)
         # Price-frozen window (weekend / NYSE holiday): hold the confirmed close until the next session
         if self._quiet_hold_valid(cached):
             self.quiet_hold_hits += 1
@@ -517,24 +543,119 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             if expected_gen is not None and expected_gen != self._session_gen:
                 return
             scope = str(getattr(getattr(halt, "scope", None), "value", getattr(halt, "scope", "")) or "").lower()
-            is_halted = bool(getattr(halt, "is_halted", False))
+            if getattr(halt, "is_halted", None) is None:
+                return
+            is_halted = bool(halt.is_halted)
             code = str(getattr(halt, "code", "") or "").upper().strip()
+            source = (getattr(halt, "exchange_datetime", None) or getattr(halt, "datetime", None)
+                      or getattr(halt, "ts", None))
+            stamp = self._us_source_time(source, fresh=False)
+            if source is not None and stamp is None and not is_halted:
+                return
+            stamp = stamp or round(time.time(), 6)
             with self._sub_lock:
                 if "market" in scope:
+                    if stamp < self._market_halt_stamp or (
+                            not is_halted and source is not None and stamp == self._market_halt_stamp):
+                        return
+                    self._market_halt_stamp = stamp
                     self._market_wide_halted = is_halted
+                    if not is_halted:
+                        self._market_resume_after = max(self._market_resume_after, stamp)
                 elif code:
+                    prior = self._tradable_stamp.get(code, 0)
+                    if stamp < prior or (not is_halted and source is not None and stamp == prior):
+                        return
+                    self._tradable_stamp[code] = stamp
                     if is_halted:
                         self._halted_symbols.add(code)
                     else:
                         self._halted_symbols.discard(code)
-            if code and code in self._snap_cache:
-                ts_c, q_c = self._snap_cache[code]
-                self._snap_cache[code] = (
-                    ts_c,
-                    q_c.model_copy(update={"is_halted": bool(is_halted or self._market_wide_halted)}),
-                )
+                affected = list(self._snap_cache) if "market" in scope else [code]
+                if "market" in scope:
+                    self._spike_candidates.clear()
+                else:
+                    self._spike_candidates.pop(code, None)
+                for symbol in affected:
+                    if not is_halted:
+                        self._resume_after_ts[symbol] = max(stamp, self._resume_after_ts.get(symbol, 0))
+                    cached = self._snap_cache.get(symbol)
+                    if cached is None:
+                        continue
+                    ts_c, q_c = cached
+                    halted = self._market_wide_halted or symbol in self._halted_symbols
+                    flags = {"is_halted": halted}
+                    if halted:
+                        flags["rth_session_ready"] = False
+                    if not is_halted and not halted:
+                        # A resume is not itself a validated post-halt trade.
+                        flags.update(is_stale=True, rth_session_ready=False)
+                    self._snap_cache[symbol] = (ts_c, q_c.model_copy(update=flags))
         except Exception:
             logger.debug("Error handling Shioaji US halt event", exc_info=True)
+
+    @staticmethod
+    def _regular_us_session(session, stamp):
+        if session:
+            return session.rsplit(".", 1)[-1] == "regular"
+        ny = datetime.fromtimestamp(stamp, ET_TZ)
+        return 570 <= ny.hour * 60 + ny.minute < 960
+
+    def _observe_tradable(self, code, raw, source):
+        """Price validity and suspension are independent. Missing status cannot resume trading."""
+        try:
+            status = Decimal(str(getattr(raw, "value", raw)))
+            if not status.is_finite():
+                status = None
+        except InvalidOperation:
+            status = None
+        stamp = self._us_source_time(source, fresh=False)
+        with self._sub_lock:
+            halted = status in (2, 3)
+            prior = max(self._tradable_stamp.get(code, 0), self._market_resume_after)
+            if halted and (stamp is None or stamp >= prior):
+                self._tradable_stamp[code] = max(prior, stamp or time.time())
+                self._halted_symbols.add(code)
+                self._spike_candidates.pop(code, None)
+                if code in self._snap_cache:
+                    received, old = self._snap_cache[code]
+                    self._snap_cache[code] = (received, overlay_halt(old, True))
+            elif status in (0, 1) and stamp and stamp > prior:
+                self._tradable_stamp[code] = stamp
+                if code in self._halted_symbols:
+                    # The first tradable price can itself re-open the symbol. A
+                    # standalone exchange event still requires a later trade.
+                    if status == 1:
+                        self._resume_print_ts[code] = stamp
+                        self._resume_after_ts[code] = max(stamp - 1, self._resume_after_ts.get(code, 0))
+                    else:
+                        self._resume_after_ts[code] = max(stamp, self._resume_after_ts.get(code, 0))
+                self._halted_symbols.discard(code)
+            return halted or self._market_wide_halted or code in self._halted_symbols
+
+    def _before_us_resume(self, code, stamp):
+        floor = max(self._market_resume_after, self._resume_after_ts.get(code, 0))
+        # Source times are fractional seconds. Block delayed prints within
+        # the last second too, while accepting the exact resume print.
+        return floor > 0 and (stamp is None or stamp <= floor or stamp < self._resume_print_ts.get(code, 0))
+
+    def _store_us_quote(self, code, received, quote):
+        # A halt may arrive between parsing a snapshot and publishing it.
+        with self._sub_lock:
+            prior = self._snap_cache.get(code)
+            stamp = quote_market_epoch(quote)
+            if self._before_us_resume(code, stamp):
+                return self._with_halt(code, prior[1]) if prior else None
+            if prior:
+                old = prior[1]
+                then = quote_market_epoch(old)
+                if (then and old.price > 0 and not old.is_override
+                        and old.source == "shioaji_us" and (stamp is None or then > stamp)):
+                    return overlay_halt(old, self._market_wide_halted or code in self._halted_symbols)
+            if self._market_wide_halted or code in self._halted_symbols:
+                quote = overlay_halt(quote, True)
+            self._snap_cache[code] = (received, quote)
+            return quote
 
     def _on_us_tick(self, tick: Any, expected_gen: Optional[int] = None) -> None:
         """Process real-time pushed `UsTick` into `_snap_cache` (ZERO daily quota bytes!)."""
@@ -555,21 +676,20 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 except Exception:
                     return 0.0
 
+            ts_dt = (getattr(tick, "exchange_datetime", None) or getattr(tick, "datetime", None)
+                     or getattr(tick, "ts", None))
+            is_halted = self._observe_tradable(code, getattr(tick, "tradable_status", None), ts_dt)
+            stamp = self._us_source_time(ts_dt)
+            if stamp is None or self._before_us_resume(code, stamp) or getattr(tick, "stale", False):
+                return
             close_f = _to_f(getattr(tick, "close", None))
             price_f = _to_f(getattr(tick, "price", None))
-            updates_last = getattr(tick, "updates_last", True)
+            if getattr(tick, "updates_last", True) in (False, 0):
+                return
             prev_cached = self._snap_cache.get(code)
             prev_q = prev_cached[1] if prev_cached is not None else None
-
-            if close_f > 0:
-                eff_price = close_f
-            elif updates_last and price_f > 0:
-                eff_price = price_f
-            elif prev_q is not None and prev_q.price > 0:
-                eff_price = prev_q.price
-            elif price_f > 0:
-                eff_price = price_f
-            else:
+            eff_price = close_f if close_f > 0 else price_f
+            if eff_price <= 0:
                 return
 
             raw_sess = getattr(tick, "session", None)
@@ -596,27 +716,17 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 ext_sess = None
 
             open_f = _to_f(getattr(tick, "open", None))
-            rth_session_ready = not (open_f <= 0.0 or sess_is_extended)
-
-            raw_tstat = getattr(tick, "tradable_status", 0)
-            try:
-                tstat_int = int(raw_tstat or 0)
-            except Exception:
-                tstat_int = 0
-            with self._sub_lock:
-                is_halted = bool(tstat_int in (2, 3) or code in self._halted_symbols or self._market_wide_halted)
-
-            ts_dt = getattr(tick, "datetime", None) or getattr(tick, "exchange_datetime", None)
-            if isinstance(ts_dt, datetime):
-                if ts_dt.tzinfo is None:
-                    ts_dt = ts_dt.replace(tzinfo=timezone.utc)
-                ts_iso = ts_dt.astimezone(timezone.utc).isoformat()
-            else:
-                ts_iso = datetime.now(timezone.utc).isoformat()
+            rth_session_ready = open_f > 0 and not sess_is_extended and self._regular_us_session(sess_val, stamp)
+            ts_iso = datetime.fromtimestamp(stamp, tz=timezone.utc).isoformat()
 
             # Zero-network 52W enrichment from RAM cache
             base = self.market_data.get_cached_raw_quote_no_override(code)
             base_is_live = bool(base.high_52w_is_live and base.source != "snapshot")
+            reference = _to_f(getattr(tick, "reference", None)) or (base.prev_close if base_is_live else 0)
+            if is_halted:
+                rth_session_ready = False
+            elif not self._confirm_us_price(code, eff_price, stamp, reference, regular=rth_session_ready):
+                return
             if base_is_live:
                 high_52w = max(base.high_52w, eff_price)
                 low_52w = min(base.low_52w, eff_price) if base.low_52w > 0 else eff_price
@@ -628,10 +738,8 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 high_52w = eff_price
                 low_52w = eff_price
 
-            prev_close = (
-                prev_q.prev_close
-                if (prev_q is not None and prev_q.prev_close > 0)
-                else (base.prev_close if base_is_live else round(eff_price, 2))
+            prev_close = reference if reference > 0 else (
+                prev_q.prev_close if prev_q is not None and prev_q.prev_close > 0 else round(eff_price, 2)
             )
             pct_chg_raw = getattr(tick, "pct_chg", None)
             if pct_chg_raw is not None and pct_chg_raw != "":
@@ -663,7 +771,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 rth_session_ready=rth_session_ready,
                 is_halted=is_halted,
             )
-            self._snap_cache[code] = (now_mono, q)
+            self._store_us_quote(code, now_mono, q)
             self._last_stream_mono = now_mono
             self._last_broker_ok_mono = now_mono
             self._stream_tick_count += 1
@@ -745,7 +853,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                         continue
                     q = self._parse_snapshot_quote(code, snap)
                     if q is not None:
-                        self._snap_cache[code] = (now, q)
+                        self._store_us_quote(code, now, q)
                         self._quote_fallback_active = False
                         self._consecutive_quote_errors = 0
                         self._quote_error_symbols.discard(code)
@@ -763,7 +871,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 f"無法取得美股合約 {symbol.upper()}（需 shioaji==1.8.0 並支援 contracts.get(symbol, region='US')）。"
             )
         c = contracts.get(symbol.upper(), region="US")
-        if c is None:
+        if c is None or str(getattr(c, "code", "") or "").strip().upper() != symbol.upper():
             raise RuntimeError(f"找不到美股合約 {symbol.upper()}（region='US'）。")
         return c
 
@@ -779,30 +887,70 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         except (InvalidOperation, ValueError, TypeError):
             return Decimal("0")
 
-    def _parse_snapshot_quote(self, symbol: str, snap: Any) -> Optional[Quote]:
-        close_p = float(getattr(snap, "close", 0) or getattr(snap, "last_price", 0) or 0)
-        if close_p <= 0:
+    @staticmethod
+    def _us_source_time(raw, *, fresh=True):
+        try:
+            if isinstance(raw, datetime):
+                stamp = (raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)).timestamp()
+            else:
+                stamp = float(raw)
+                if stamp >= 1e18:
+                    stamp /= 1e9
+                elif stamp >= 1e15:
+                    stamp /= 1e6
+                elif stamp >= 1e12:
+                    stamp /= 1e3
+            # Compare at the same precision as the cached ISO datetime.
+            now = time.time()
+            return round(stamp, 6) if 0 < stamp <= now + 60 and (not fresh or now - stamp <= 60) else None
+        except (TypeError, ValueError, OverflowError, OSError):
             return None
-        # Check snapshot timestamp freshness (nanoseconds or seconds epoch)
-        is_stale = False
-        ts_iso = datetime.now(timezone.utc).isoformat()
-        raw_ts = getattr(snap, "ts", None)
-        if raw_ts:
-            try:
-                ts_num = float(raw_ts)
-                if ts_num > 1e15:  # nanoseconds
-                    ts_sec = ts_num / 1e9
-                elif ts_num > 1e12:  # milliseconds
-                    ts_sec = ts_num / 1e3
-                else:
-                    ts_sec = ts_num
-                snap_dt = datetime.fromtimestamp(ts_sec, tz=timezone.utc)
-                ts_iso = snap_dt.isoformat()
-                age_sec = time.time() - ts_sec
-                if age_sec > 900:  # > 15 minutes stale
-                    is_stale = True
-            except Exception:
-                pass
+
+    def _confirm_us_price(self, code, price, stamp, reference, *, regular=True):
+        """Use two distinct exchange observations for an unanchored or >8% move."""
+        now = time.monotonic()
+        with self._sub_lock:
+            if self._before_us_resume(code, stamp):
+                return False
+            cached = self._snap_cache.get(code)
+            anchor = reference
+            if cached:
+                prior = cached[1]
+                prior_ts = quote_market_epoch(prior)
+                if prior_ts and (stamp < prior_ts or (stamp == prior_ts and round(price, 2) != prior.price)):
+                    return False
+                if (prior_ts and prior.rth_session_ready and not prior.extended_session
+                        and not prior.is_stale and not prior.is_halted and not prior.is_override
+                        and prior.source == "shioaji_us" and fresh_us_source(prior)
+                        and 0 <= stamp - prior_ts <= 60
+                        and datetime.fromtimestamp(prior_ts, ET_TZ).date() == datetime.fromtimestamp(stamp, ET_TZ).date()):
+                    anchor = prior.price
+            pending = self._spike_candidates.get(code) if regular else None
+            if pending and stamp <= pending[1]:
+                return False
+            anchored = math.isfinite(anchor) and anchor > 0
+            side = (1 if price > anchor else -1) if anchored else 0
+            if ((anchored and abs(price - anchor) <= anchor * .08)
+                    or (pending and 0 <= now - pending[0] <= 15 and abs(price - pending[2]) <= pending[2] * .05
+                        and (not side or not pending[3] or side == pending[3]))):
+                if regular:
+                    self._spike_candidates.pop(code, None)
+                return True
+            if regular:
+                self._spike_candidates[code] = (now, stamp, price, side)
+            return False
+
+    def _parse_snapshot_quote(self, symbol: str, snap: Any) -> Optional[Quote]:
+        symbol = symbol.strip().upper()
+        if str(getattr(snap, "code", "") or "").strip().upper() != symbol:
+            return None
+        is_halted = self._observe_tradable(symbol, getattr(snap, "tradable_status", None), getattr(snap, "ts", None))
+        close_p = float(self._parse_decimal(getattr(snap, "close", 0) or getattr(snap, "last_price", 0)))
+        stamp = self._us_source_time(getattr(snap, "ts", None))
+        if (not math.isfinite(close_p) or close_p <= 0 or stamp is None
+                or self._before_us_resume(symbol, stamp) or getattr(snap, "stale", False)):
+            return None
+        ts_iso = datetime.fromtimestamp(stamp, tz=timezone.utc).isoformat()
 
         # R1-P2-5 & R2-P1-1: Use non-blocking cached 52W reference on the live hot path, flag accurately whether
         # 52W data is real (NEVER pass static placeholder $120 off as live!), and warm Yahoo cache asynchronously!
@@ -818,6 +966,8 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         dd = round(((close_p - high_52w) / high_52w) * 100.0, 2) if high_52w > 0 else 0.0
         chg = round(float(getattr(snap, "change_rate", base.change_pct) or 0), 2)
         ref_p = float(getattr(snap, "reference", 0) or 0)
+        if not math.isfinite(ref_p) or ref_p <= 0:
+            ref_p = base.prev_close if base_is_live else 0
         prev_close = round(ref_p, 2) if ref_p > 0 else (base.prev_close if base_is_live else round(close_p, 2))
 
         # Calibrated to Shioaji v1.8.0 `UsSnapshot`:
@@ -855,23 +1005,14 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         if ext_price is None:
             ext_sess = None
 
-        raw_open = getattr(snap, "open", None)
-        open_zero_or_neg = False
-        if raw_open is not None:
-            try:
-                open_zero_or_neg = float(raw_open) <= 0.0
-            except Exception:
-                open_zero_or_neg = False
-        # P3-1: Treat `UsTradingSession.Unknown` like a missing session and rely on `open > 0`;
-        # block RTH-ready ONLY on `open <= 0` or explicit extended-hours sessions (PreMarket/AfterHours/Overnight).
-        rth_session_ready = not (open_zero_or_neg or sess_is_extended)
+        open_price = self._parse_decimal(getattr(snap, "open", None))
+        regular = self._regular_us_session(sess_val, stamp)
+        rth_session_ready = open_price > 0 and regular and not sess_is_extended
 
-        raw_tstat = getattr(snap, "tradable_status", 0)
-        try:
-            tstat_int = int(raw_tstat or 0)
-        except Exception:
-            tstat_int = 0
-        is_halted = tstat_int in (2, 3)
+        if is_halted:
+            rth_session_ready = False
+        elif not self._confirm_us_price(symbol, close_p, stamp, ref_p, regular=rth_session_ready):
+            return None
 
         return Quote(
             symbol=symbol.upper(),
@@ -884,7 +1025,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             timestamp=ts_iso,
             source="shioaji_us",
             is_override=False,
-            is_stale=is_stale,
+            is_stale=False,
             high_52w_is_live=base_is_live,
             extended_price=ext_price,
             extended_change_pct=ext_chg,
@@ -930,7 +1071,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                     continue
                 q = self._parse_snapshot_quote(code, snap)
                 if q is not None:
-                    self._snap_cache[code] = (now, q)
+                    self._store_us_quote(code, now, q)
                     self._quote_fallback_active = False
                     self._consecutive_quote_errors = 0
                     self._quote_error_symbols.discard(code)
@@ -950,6 +1091,15 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             if len(self._quote_error_symbols) >= 2:
                 self._quote_error_symbols.clear()
                 self._refresh_broker_trades()
+
+    def _with_halt(self, sym, quote):
+        with self._sub_lock:
+            if quote and self._before_us_resume(sym, quote_market_epoch(quote)):
+                quote = quote.model_copy(update={"is_stale": True, "rth_session_ready": False})
+            return overlay_halt(quote, self._market_wide_halted or sym in self._halted_symbols)
+
+    def _fallback_quote(self, sym):
+        return self._with_halt(sym, self.market_data.get_raw_quote_no_override(sym))
 
     def get_cached_quote_with_age(self, symbol: str) -> tuple[Optional[Quote], Optional[float]]:
         """P2-2 / R2 P2-3: Unified zero-network, override-immune cached real quote selector used
@@ -971,6 +1121,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 snap_q = snap_q.model_copy(update={"is_stale": True})
 
         raw_q, raw_age = self.market_data.get_cached_raw_quote_with_age_no_override(sym)
+        raw_q = self._with_halt(sym, raw_q)
         if raw_q is not None and is_quote_valuation_stale(raw_q, raw_age) and not raw_q.is_stale:
             raw_q = raw_q.model_copy(update={"is_stale": True})
 
@@ -1011,7 +1162,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         if cached and (now - cached[0]) < self._effective_snap_ttl(sym):
             return cached[1]
         if not (self._connected and self._api is not None):
-            return self.market_data.get_raw_quote_no_override(sym)
+            return self._fallback_quote(sym)
         # Single-flight: concurrent callers for the same symbol share ONE snapshots() request
         with self._single_flight_lock(sym):
             now = time.monotonic()
@@ -1025,16 +1176,20 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             # R1-P1-6: Missing/unsupported contract for ONE symbol (e.g. ZZZZ) MUST NOT count as a broker session error!
             try:
                 contract = self._get_us_contract(sym)
+                if str(getattr(contract, "code", "") or "").strip().upper() != sym:
+                    return self._fallback_quote(sym)
             except Exception as c_exc:
                 logger.debug("Shioaji contract lookup missed for %s (%s); using Yahoo quote", sym, c_exc)
-                return self.market_data.get_raw_quote_no_override(sym)
+                return self._fallback_quote(sym)
             try:
                 self._record_snapshot_call(1)
                 snaps = self._api.snapshots([contract])
                 if snaps:
                     q = self._parse_snapshot_quote(sym, snaps[0])
                     if q is not None:
-                        self._snap_cache[sym] = (now, q)
+                        q = self._store_us_quote(sym, now, q)
+                        if q is None:
+                            return self._fallback_quote(sym)
                         self._quote_fallback_active = False
                         self._consecutive_quote_errors = 0
                         self._quote_error_symbols.discard(sym)
@@ -1055,7 +1210,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 if len(self._quote_error_symbols) >= 2:
                     self._quote_error_symbols.clear()
                     self._refresh_broker_trades()
-        return self.market_data.get_raw_quote_no_override(sym)
+        return self._fallback_quote(sym)
 
     def get_kbars(self, symbol: str, days: int = 120) -> list[KBar]:
         # P1-1: Live/Sim Shioaji NEVER fabricates synthetic random-walk K-bars when real history is unavailable!
@@ -1137,7 +1292,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 message="限價單必須指定大於 0 的限價",
             )
 
-        if not self._connected or self._api is None or self._us_account is None:
+        if not self._session_account_ok() or self._api is None or self._us_account is None:
             return BrokerOrderResult(
                 broker_order_id="",
                 status="rejected",
@@ -1218,6 +1373,8 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             if isinstance(cls, type) and issubclass(cls, BaseException)
         )
         try:
+            if not self._session_account_ok():
+                return BrokerOrderResult("", "rejected", None, 0, 0, message=self._last_error)
             trade = self._api.place_order(contract, order)
         except Exception as exc:
             kind = classify_place_order_exception(sj, exc)
@@ -1296,12 +1453,20 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
                 fill_price=None,
                 notional_usd=round(req.limit_price * req.quantity, 2),
                 fee_usd=0.0,
+                initial_update=self._parse_trade_to_update(trade, placement=True),
                 message="永豐未回傳委託單號，已鎖定該批次並交由 list_trades 對帳確認",
             )
 
         # P0-1: Inspect immediate trade status BEFORE assuming submitted!
         parsed_init = self._parse_trade_to_update(trade)
-        if parsed_init is not None and parsed_init.status == "rejected":
+        if parsed_init is not None and (parsed_init.status == "unknown" or parsed_init.unproven_working):
+            self._active_trades[order_id] = trade
+            self._trades_dirty = True
+            return BrokerOrderResult(
+                broker_order_id=order_id, status="unknown", fill_price=None, notional_usd=0,
+                fee_usd=0, message=parsed_init.message, initial_update=parsed_init,
+            )
+        if parsed_init is not None and parsed_init.status == "rejected" and not parsed_init.filled_qty:
             return BrokerOrderResult(
                 broker_order_id=order_id,
                 status="rejected",
@@ -1319,6 +1484,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         return BrokerOrderResult(
             broker_order_id=order_id,
             status="submitted",
+            initial_update=parsed_init,
             fill_price=None,
             notional_usd=notional,
             fee_usd=fee,
@@ -1451,7 +1617,17 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         # P0-1: `Inactive` -> "unknown" (NEVER "cancelled")
         return map_shioaji_status(raw_status, filled_qty, order_qty)
 
-    def _parse_trade_to_update(self, trade: Any) -> Optional[BrokerOrderUpdate]:
+    def owns_trade_account(self, identity):
+        account = getattr(self, "_us_account", None)
+        pinned = getattr(self, "_pinned_account_identity", None)
+        return ((pinned is None or identity == pinned)
+                and ((pinned is None and not self._require_branch()) or self._session_account_ok())
+                and owns_account(account, identity, "H", self._require_branch()))
+
+    def _require_branch(self):
+        return not getattr(getattr(self, "settings", None), "shioaji_simulation", True)
+
+    def _parse_trade_to_update(self, trade: Any, *, placement: bool = False) -> Optional[BrokerOrderUpdate]:
         order_obj = getattr(trade, "order", None)
         status_obj = getattr(trade, "status", None)
         contract_obj = getattr(trade, "contract", None)
@@ -1459,7 +1635,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             return None
 
         order_id = str(getattr(order_obj, "id", "") or getattr(status_obj, "id", "") or "").strip()
-        if not order_id:
+        if not order_id and not placement:
             return None
         sym = str(getattr(contract_obj, "code", "") or "").upper().strip()
         # P0-4: Properly unwrap Shioaji Enum (`Action.Buy` -> `.value == 'Buy'`) instead of `str(enum).startswith('B')`!
@@ -1476,78 +1652,17 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             return None
 
         order_qty_dec = self._parse_decimal(getattr(order_obj, "quantity", 0))
-        order_qty = int(order_qty_dec)
-        order_price = float(getattr(order_obj, "price", 0) or 0)
+        order_price = getattr(order_obj, "price", 0) or 0
 
-        raw_st_obj = getattr(status_obj, "status", "Submitted") if status_obj else "Submitted"
-        raw_status = str(getattr(raw_st_obj, "value", raw_st_obj) or "Submitted")
-        filled_qty_dec = (
-            self._parse_decimal(getattr(status_obj, "deal_quantity", 0))
-            if status_obj
-            else Decimal("0")
-        )
-
-        # Compute exact weighted average fill price using Decimal; decide `has_fractional` STRICTLY
-        # from the CUMULATIVE `filled_qty_dec` (so [0.5, 2.5] -> 3.0 whole shares settles cleanly!).
-        avg_price: Optional[float] = None
-        tot_q_dec = Decimal("0")
-        deals = getattr(status_obj, "deals", None) if status_obj else None
-        if deals:
-            tot_val_dec = Decimal("0")
-            for d in deals:
-                dq_dec = self._parse_decimal(getattr(d, "quantity", 0))
-                dp_dec = self._parse_decimal(getattr(d, "price", 0))
-                if dq_dec > 0 and dp_dec > 0:
-                    tot_q_dec += dq_dec
-                    tot_val_dec += dq_dec * dp_dec
-            if tot_q_dec > 0:
-                filled_qty_dec = max(filled_qty_dec, tot_q_dec)
-                avg_price = round(float(tot_val_dec / tot_q_dec), 4)
-        has_fractional = abs(filled_qty_dec - Decimal(int(filled_qty_dec))) > Decimal("1e-6")
-
-        price_is_tentative = False
-        if filled_qty_dec > 0 and tot_q_dec < filled_qty_dec:
-            # Shioaji v1.8.0 US `OrderStatusInfo.avg_price` provides authoritative broker weighted-average fill price
-            raw_broker_avg = getattr(status_obj, "avg_price", None) if status_obj else None
-            broker_avg_f = 0.0
-            if raw_broker_avg is not None:
-                try:
-                    cand_avg = float(raw_broker_avg)
-                    if math.isfinite(cand_avg) and cand_avg > 0:
-                        broker_avg_f = cand_avg
-                except Exception:
-                    broker_avg_f = 0.0
-            if broker_avg_f > 0:
-                avg_price = round(broker_avg_f, 4)
-            else:
-                price_is_tentative = True
-                if avg_price is None and order_price > 0:
-                    avg_price = round(order_price, 4)
-
-        mapped = self._map_status(raw_status, filled_qty_dec, order_qty_dec)
-        msg = str(getattr(status_obj, "msg", "") or raw_status) if status_obj else raw_status
-        detail = ORDER_DETAIL_INACTIVE_PENDING if (is_inactive_status(raw_status) and mapped == "unknown") else ""
-        if detail:
-            msg = f"永豐委託尚未取得交易所確認（Inactive），維持圈存鎖定待回報：{msg}"
-        return BrokerOrderUpdate(
-            status_detail=detail,
-            broker_order_id=order_id,
-            symbol=sym,
-            action=act,
-            status=mapped,  # type: ignore[arg-type]
-            order_qty=order_qty,
-            filled_qty=int(filled_qty_dec),
-            avg_fill_price=avg_price,
-            limit_price=round(order_price, 4) if order_price > 0 else None,
-            deals_qty=int(tot_q_dec),
-            price_is_tentative=price_is_tentative,
-            has_fractional_fill=has_fractional,
-            exact_filled_qty=round(float(filled_qty_dec), 6) if has_fractional else None,
-            message=msg,
+        return parse_execution(
+            status_obj, order_id=order_id, symbol=sym, action=act,
+            order=order_obj, account=getattr(self, "_us_account", None),
+            require_branch=self._require_branch(),
+            quantity=order_qty_dec, limit=order_price, multiplier=1, us=True,
         )
 
     def _refresh_broker_trades(self) -> tuple[bool, list[Any]]:
-        if not self._connected or self._api is None:
+        if not self._session_account_ok() or self._api is None:
             return False, []
         # P1-3: Clear dirty flag BEFORE calling update_status() so any order callback firing concurrently
         # during the RPC re-sets `_trades_dirty = True` and is NEVER dropped!
@@ -1558,32 +1673,9 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             else:
                 self._api.update_status()
             live_trades = list(self._api.list_trades() or [])
-            # P0-5: filter strictly to THIS H account (never mix S-account / other-account trades)
-            us_acct_id = str(getattr(self._us_account, "account_id", "") or "").strip()
-            if us_acct_id:
-                live_trades = [
-                    tr for tr in live_trades
-                    if (lambda aid: not aid or aid == us_acct_id)(
-                        str(getattr(getattr(getattr(tr, "order", None), "account", None), "account_id", "") or "").strip()
-                    )
-                ]
             # P1-3: ALWAYS rebuild `_cached_trade_updates` right here so callers like `_reconcile_unknown_orders`
             # or `check_session_health` NEVER leave `sync_open_orders(force=False)` reading a stale cache!
-            fresh_cache: dict[str, BrokerOrderUpdate] = {}
-            live_ids: set[str] = set()
-            for tr in live_trades:
-                upd = self._parse_trade_to_update(tr)
-                if upd is not None:
-                    live_ids.add(upd.broker_order_id)
-                    fresh_cache[upd.broker_order_id] = upd
-                    if upd.status in ("filled", "cancelled", "rejected") and not upd.price_is_tentative:
-                        self._active_trades.pop(upd.broker_order_id, None)
-                    else:
-                        self._active_trades[upd.broker_order_id] = tr
-            self._cached_trade_updates = fresh_cache
-            for cached_id in list(self._active_trades.keys()):
-                if cached_id not in live_ids:
-                    self._active_trades.pop(cached_id, None)
+            live_trades = stage_snapshots(self, live_trades)
             self._last_trade_poll_mono = time.monotonic()
             self._mark_broker_healthy_ok()
             return True, live_trades
@@ -1602,20 +1694,13 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             return False, []
 
     def list_all_trades(self) -> list[BrokerOrderUpdate]:
-        ok, live_trades = self._refresh_broker_trades()
-        if not ok:
-            return []
-        out: list[BrokerOrderUpdate] = []
-        for tr in live_trades:
-            upd = self._parse_trade_to_update(tr)
-            if upd is not None:
-                out.append(upd)
-        return out
+        ok, _ = self._refresh_broker_trades()
+        return [u for day in self._dated_trade_updates.values() for u in day.values()] if ok else []
 
     def sync_open_orders(
         self, order_ids: list[str], *, force: bool = True
     ) -> dict[str, BrokerOrderUpdate]:
-        if not self._connected or self._api is None or not order_ids:
+        if not self._session_account_ok() or self._api is None or not order_ids:
             return {}
         now_mono = time.monotonic()
         # Callback-driven throttling: when order callback is active and no callback/order event occurred,
@@ -1627,37 +1712,17 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             and (now_mono - self._last_trade_poll_mono) < self._trade_poll_min_interval_sec
             and all(
                 oid in self._cached_trade_updates and not self._cached_trade_updates[oid].price_is_tentative
+                and self._cached_trade_updates[oid].status != "filled"
+                and not self._cached_trade_updates[oid].deal_conflict
+                and not self._cached_trade_updates[oid].price_conflict
                 for oid in order_ids
             )
         ):
             return {oid: self._cached_trade_updates[oid] for oid in order_ids}
-        ok, live_trades = self._refresh_broker_trades()
-        if not ok:
-            # Never return stale cached _active_trades as if fresh when update_status failed!
-            return {}
-
-        wanted = set(order_ids)
-        updates: dict[str, BrokerOrderUpdate] = {}
-        fresh_cache: dict[str, BrokerOrderUpdate] = {}
-        # P1-1: ONLY trust fresh `live_trades` from this `list_trades()` poll — NEVER synthesize
-        # fresh updates from stale `_active_trades` cache (so disappeared DAY orders are detected!).
-        live_ids: set[str] = set()
-        for tr in live_trades:
-            upd = self._parse_trade_to_update(tr)
-            if upd is not None:
-                live_ids.add(upd.broker_order_id)
-                fresh_cache[upd.broker_order_id] = upd
-                if upd.broker_order_id in wanted:
-                    updates[upd.broker_order_id] = upd
-                    if upd.status in ("filled", "cancelled", "rejected") and not upd.price_is_tentative:
-                        self._active_trades.pop(upd.broker_order_id, None)
-                    else:
-                        self._active_trades[upd.broker_order_id] = tr
-        self._cached_trade_updates = fresh_cache
-        # Prune cached trades that are no longer returned by broker's live list_trades()
-        for cached_id in list(self._active_trades.keys()):
-            if cached_id not in live_ids:
-                self._active_trades.pop(cached_id, None)
+        ok, _ = self._refresh_broker_trades()
+        # The refresh already staged this batch. A second parse would lose poll provenance.
+        updates = {oid: self._cached_trade_updates[oid] for oid in order_ids
+                   if ok and oid in self._cached_trade_updates}
         return updates
 
     def get_order_status(self, broker_order_id: str) -> Optional[BrokerOrderUpdate]:
@@ -1665,7 +1730,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         return res.get(broker_order_id)
 
     def list_positions(self) -> Optional[list[BrokerPosition]]:
-        if not self._connected or self._api is None or self._us_account is None:
+        if not self._session_account_ok() or self._api is None or self._us_account is None:
             return None
         try:
             raw_pos = self._api.list_positions(self._us_account) or []
@@ -1715,7 +1780,7 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
         receivables are tracked separately so unsettled sell proceeds NEVER mask unsettled buy payables!
         - In simulation mode, Shioaji returns a zero/placeholder balance, so return None (not authoritative).
         """
-        if not self._connected or self._api is None or self._us_account is None:
+        if not self._session_account_ok() or self._api is None or self._us_account is None:
             return None
         if self.settings.shioaji_simulation:
             return None
@@ -1858,34 +1923,27 @@ class ShioajiUSBroker(ShioajiQuotaMixin, BrokerAdapter):
             pending_payable_usd=round(pending_payable, 2),
             pending_receivable_usd=round(pending_receivable, 2),
             settlement_verified=settlement_verified,
+            buy_settlements_prefunded=True,
             raw_status=raw_status,
             message=errmsg or "已取得永豐複委託美元餘額",
         )
 
-    def cancel_order(self, broker_order_id: str) -> tuple[bool, str]:
-        if not self._connected or self._api is None:
+    def cancel_order(self, broker_order_id: str, *, verify=None) -> tuple[bool, str]:
+        if not self._session_account_ok() or self._api is None:
             return False, "永豐 Shioaji 尚未連線，無法撤單"
         cur = self.get_order_status(broker_order_id)
-        if cur is not None and cur.status == "filled":
+        if (cur is None or cur.identity_conflict or cur.unverified_cancel
+                or not cur.cancel_conserved() or not self.owns_trade_account(cur.account_identity) or (verify and not verify(cur))):
+            return False, "撤單前無法確認委託歸屬"
+        if cur.status == "filled":
             return False, f"委託 {broker_order_id} 已全部成交，無法撤單"
         if cur is not None and cur.status in ("cancelled", "rejected"):
             self._active_trades.pop(broker_order_id, None)
             return True, f"永豐委託 {broker_order_id} 已處於撤單／拒單終態"
 
         trade = self._active_trades.get(broker_order_id)
-        if trade is None:
-            acct_id = str(getattr(self._us_account, "account_id", "") or "").strip()
-            try:
-                for t in self._api.list_trades() or []:
-                    tid = str(getattr(getattr(t, "order", None), "id", ""))
-                    t_aid = str(getattr(getattr(getattr(t, "order", None), "account", None), "account_id", "") or "").strip()
-                    if tid == broker_order_id and (not acct_id or not t_aid or t_aid == acct_id):
-                        trade = t
-                        break
-            except Exception:
-                pass
-        if trade is None:
-            return False, f"找不到永豐委託單 {broker_order_id}"
+        if not cancel_target_matches(self, trade, cur, verify):
+            return False, "撤單前無法確認委託歸屬"
         try:
             self._trades_dirty = True
             resp = self._api.cancel_order(trade)

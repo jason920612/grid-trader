@@ -34,6 +34,7 @@ from ..brokers.base import DispositionInfo
 from ..database import utc_now_iso
 from ..models import BotConfig, OrderRecord, QueuedCompensationOrder, Quote, TakeProfitTierState
 from .calculator import is_tw_etf, round_tw_price, split_tw_common_odd, tw_tick_size
+from .spot_receipt import schedule_tw_comp, tw_comp_open_time, tw_scheduled_open
 from .corporate_actions import classify_corporate_action, fetch_tw_ex_rights_schedule
 from .market_hours import (
     ET_TZ,
@@ -148,6 +149,13 @@ class P1IntentsMixin:
                 out.append(r)
         return out
 
+    def _manual_transfer_locks(self) -> dict[str, int]:
+        raw = self.db.get_kv("manual_t0_transferred_locks")
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        return data["by_symbol"] if data["date"] == self._tw_today() else {}
+
     def _t0_locked(
         self,
         *,
@@ -175,6 +183,9 @@ class P1IntentsMixin:
                 if not (lt == "spot" or (not r.get("bot_id") and lt != "custom_etf")):
                     continue
             total += int(r["qty"])
+        if manual:
+            locks = self._manual_transfer_locks()
+            total += locks.get(sym_u, 0) if sym_u else sum(locks.values())
         return total
 
     def _tw_yd_map(self, *, force: bool = False) -> Optional[dict[str, Optional[int]]]:
@@ -812,7 +823,14 @@ class P1IntentsMixin:
         day (manual intents count real trading days and expire after 30 with a notification)."""
         today = (session.et_date_str or "").strip()
         tgt = (item.target_et_date or "").strip()
-        if not today or not tgt or tgt >= today:
+        if not today or not tgt:
+            return None
+        if tgt >= today:
+            if self.market == "TW":
+                previous = item.scheduled_open_tw
+                schedule_tw_comp(item, session)
+                if item.scheduled_open_tw != previous:
+                    self.db.save_compensation_order(item)
             return None
         passed = self._count_trading_days(tgt, today)
         if item.intent_max_days:
@@ -821,7 +839,10 @@ class P1IntentsMixin:
                 return self._expire_manual_intent(item)
         new_target = target_trading_date_for_session(session, self.market) or today  # type: ignore[attr-defined]
         item.target_et_date = new_target
-        item.scheduled_open_tw = session.next_rth_exec_tw
+        if self.market == "TW":
+            schedule_tw_comp(item, session)
+        else:
+            item.scheduled_open_tw = session.next_rth_exec_tw
         item.rested_et_date = None
         item.rested_during_real_rth = False
         self.db.save_compensation_order(item)  # type: ignore[attr-defined]
@@ -919,13 +940,17 @@ class P1IntentsMixin:
             intent_origin_date=sess_d.isoformat(),
         )
         is_best_open = bool(comp is not None and comp.cap_mode == "best_open")
+        kind = "MKT" if is_best_open else base.order_type
+        scheduled = (tw_scheduled_open(sess_d.isoformat(), next_d.isoformat(),
+                                       "09:00" if is_best_open else tw_comp_open_time(base))
+                     if self.market == "TW" else f"{next_d:%m/%d} 開盤")
         new_item = base.model_copy(
             update={
                 "id": new_id,
                 "quantity": rem,
                 "planned_exec_qty": None,
                 "status": "queued",
-                "order_type": "MKT" if is_best_open else base.order_type,
+                "order_type": kind,
                 "cap_mode": "best_open" if is_best_open else base.cap_mode,
                 "max_buy_limit_price": None if is_best_open else base.max_buy_limit_price,
                 "min_sell_floor_price": None if is_best_open else base.min_sell_floor_price,
@@ -934,7 +959,7 @@ class P1IntentsMixin:
                 "intent_max_days": max_days,
                 "intent_origin_date": base.intent_origin_date or sess_d.isoformat(),
                 "target_et_date": next_d.isoformat(),
-                "scheduled_open_tw": f"{next_d.strftime('%m/%d')} {'09:00 首筆成交後' if (is_best_open and self.market == 'TW') else ('08:30' if self.market == 'TW' else '開盤')}",  # type: ignore[attr-defined]
+                "scheduled_open_tw": scheduled,
                 "cash_deferred": False,
                 "rested_et_date": None,
                 "rested_during_real_rth": False,
@@ -1073,7 +1098,8 @@ class P1IntentsMixin:
             return None
         rem = max(int(o.quantity) - int(o.filled_quantity or 0), 0)
         next_attempt = int(o.reprice_attempts or 0) + 1
-        if rem <= 0 or next_attempt > MKT_OPEN_MAX_REPRICES or comp.status == "cancelled_user":
+        if (o.tif in ("IOC", "FOK") or comp.tif in ("IOC", "FOK")
+                or rem <= 0 or next_attempt > MKT_OPEN_MAX_REPRICES or comp.status == "cancelled_user"):
             o.mkt_reprice_done = True
             o.mkt_reprice_requested = False
             o.updated_at = utc_now_iso()
@@ -1126,7 +1152,8 @@ class P1IntentsMixin:
                 "BUY", rem, new_lmt, extra_monthly_vol_usd=other_open_buy_gross, symbol=o.symbol, order_type="LMT", tif=rp_tif
             )
             gate = self._evaluate_buy_cash_gate(  # type: ignore[attr-defined]
-                est_f.net_settlement_usd,
+                est_f.buy_cash_reserve_net,
+                candidate_gross_usd=est_f.gross_order_value_usd,
                 symbol=o.symbol,
                 notify_on_block=False,
                 read_only=True,
@@ -1192,6 +1219,7 @@ class P1IntentsMixin:
                 comp_id=o.comp_id,
                 idempotency_key=rp_idem,
                 mkt_reprice_anchor_price=anchor,
+                orig_order_type="MKT",
                 reprice_attempts=next_attempt,
             )
         except Exception as exc:
@@ -1277,6 +1305,9 @@ class P1IntentsMixin:
                         o_off.mkt_reprice_requested = False
                         o_off.updated_at = utc_now_iso()
                         self.db.save_order(o_off)  # type: ignore[attr-defined]
+                        comp = self.db.get_compensation_order(o_off.comp_id)  # type: ignore[attr-defined]
+                        if o_off.tif in ("IOC", "FOK") or (comp and comp.tif in ("IOC", "FOK")):
+                            continue
                         ev_r = self._on_order_session_expired(o_off)
                         if ev_r is not None:
                             rolled_evs.append(ev_r)
@@ -1345,6 +1376,7 @@ class P1IntentsMixin:
                 if (
                     o is None
                     or o.leg_type != "spot"
+                    or o.tif in ("IOC", "FOK")
                     or o.status not in ("submitted", "partially_filled")
                     or not o.broker_order_id
                     or not o.comp_id
@@ -1364,6 +1396,7 @@ class P1IntentsMixin:
                     comp is None
                     or comp.source != "spot"
                     or comp.cap_mode != "best_open"
+                    or comp.tif in ("IOC", "FOK")
                     or comp.status == "cancelled_user"
                 ):
                     continue
@@ -1413,6 +1446,7 @@ class P1IntentsMixin:
                 o = self.db.get_order_by_id(oid)  # type: ignore[attr-defined]
                 if (
                     o is None
+                    or o.tif in ("IOC", "FOK")
                     or o.status not in ("submitted", "partially_filled")
                     or max(int(o.quantity) - int(o.filled_quantity or 0), 0) <= 0
                     or o.user_cancel_requested

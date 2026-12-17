@@ -92,7 +92,7 @@ void totals(TwOrderPlan& plan, core::Action action) {
     if (action == core::Action::Buy) {
         plan.net_settlement = round2(plan.gross + plan.total_fees);
     } else {
-        plan.net_settlement = round2(core::max_of(plan.gross - plan.total_fees, Money{}));
+        plan.net_settlement = round2(plan.gross - plan.total_fees);
     }
 }
 
@@ -118,12 +118,24 @@ std::string_view to_string(TwLotStrategy s) noexcept {
     return "";
 }
 
+Money tw_settlement_commission(Shares original_lot, Money gross) {
+    const std::int64_t minimum = original_lot.count() >= Shares::kTwLot ? 20 : 1;
+    return Money::from_units(std::max(minimum, core::mul_div_or_throw(
+        gross.raw(), 1425, 1'000'000LL * Money::kScale, core::Round::Floor)));
+}
+
+Money tw_buy_leg_reserve(Shares original_lot, Money gross, Money booked_fee) {
+    return gross + core::max_of(booked_fee, tw_settlement_commission(original_lot, gross));
+}
+
 TwLegFee tw_leg_fee(core::Action action, Shares quantity, core::Px unit_price, core::OrderLot lot,
                     std::string_view symbol, const TwFeeParams& params) {
     TwLegFee leg;
     leg.quantity = quantity;
     leg.lot = lot;
-    leg.gross = round2(core::notional(unit_price, quantity));
+    leg.gross = (params.gross_override && params.gross_override->is_positive())
+                    ? round2(*params.gross_override)
+                    : round2(core::notional(unit_price, quantity));
     const Money min_fee = lot == core::OrderLot::IntradayOdd ? params.odd_lot_min_fee : params.common_lot_min_fee;
     // gross(1e-4) * 1425(1e-6) * discount(1e-8) -> 1e-18 TWD
     const I128 raw = mul3(leg.gross.raw(), 1'425, params.fee_discount.raw());
@@ -179,8 +191,10 @@ tl::expected<TwOrderPlan, std::string> optimize_tw_order_legs(core::Action actio
         else if (has_odd) plan.strategy = TwLotStrategy::CommonPlusOdd;
         else plan.strategy = n_common == 1 ? TwLotStrategy::SingleCommon : TwLotStrategy::MultiCommon499Cap;
     }
+    TwFeeParams leg_params = params;
+    if (spec.size() > 1) leg_params.gross_override.reset();
     for (const auto& l : spec) {
-        if (l.quantity.is_positive()) plan.legs.push_back(tw_leg_fee(action, l.quantity, price, l.lot, symbol, params));
+        if (l.quantity.is_positive()) plan.legs.push_back(tw_leg_fee(action, l.quantity, price, l.lot, symbol, leg_params));
     }
     totals(plan, action);
     switch (plan.strategy) {
@@ -230,7 +244,7 @@ TwFeeBreakdown compute_tw_order_fees(core::Action action, Shares quantity, core:
         plan.tax = leg.tax;
         plan.total_fees = leg.total_fees;
         plan.net_settlement = action == core::Action::Buy ? round2(leg.gross + leg.total_fees)
-                                                          : round2(core::max_of(leg.gross - leg.total_fees, Money{}));
+                                                          : round2(leg.gross - leg.total_fees);
     } else {
         core::OrderType eff_type = order_type;
         core::Tif eff_tif = tif;

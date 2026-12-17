@@ -1,5 +1,6 @@
 // GridTrader route C - M4-B P1 order intents (see intents.hpp).
 #include "engine/intents.hpp"
+#include "engine/working_evidence.hpp"
 #include "engine/position_protections.hpp"
 
 #include "core/text.hpp"
@@ -7,6 +8,7 @@
 #include "engine/cash_gate.hpp"
 #include "engine/close_out.hpp"
 #include "engine/typhoon.hpp"
+#include "engine/tw_schedule.hpp"
 #include "market/calendar_nyse.hpp"
 #include "market/session_tw.hpp"
 #include "market/session_us.hpp"
@@ -42,13 +44,14 @@ bool manual_leg(const storage::OrderRecord& o) {
     return o.leg_type == storage::LegType::Spot || o.leg_type == storage::LegType::ManualBot;
 }
 
-EngineEvent rolled_event(EngineContext& ctx, const QueuedCompensationOrder& c, const std::string& symbol, const std::string& reason) {
+EngineEvent rolled_event(EngineContext& ctx, const QueuedCompensationOrder& c, const std::string& symbol, const std::string& reason,
+                         bool emit_now = true) {
     Json p = Json::object();
     p["compensation"] = storage::codec::encode_comp(c);
     p["symbol"] = symbol;
     p["reason"] = reason;
     EngineEvent ev = make_event("manual_intent_rolled", std::move(p));
-    ctx.emit(ev);
+    if (emit_now) ctx.emit(ev);
     return ev;
 }
 
@@ -146,7 +149,7 @@ std::int64_t count_trading_days(EngineContext& ctx, const std::string& start_iso
     return n;
 }
 
-EngineEvent expire_manual_intent(EngineContext& ctx, QueuedCompensationOrder& item) {
+EngineEvent expire_manual_intent(EngineContext& ctx, QueuedCompensationOrder& item, bool emit_now) {
     comp_transition(item, core::CompStatus::ExpiredUnfilled);
     item.resolution_note = "手動委託意圖已達 " + std::to_string(item.intent_max_days) + " 個真實交易日有效期上限仍未成交，自動過期（未再送出新委託）";
     item.resolved_at = ctx.now_iso();
@@ -157,7 +160,7 @@ EngineEvent expire_manual_intent(EngineContext& ctx, QueuedCompensationOrder& it
     p["symbol"] = item.symbol;
     p["reason"] = item.resolution_note;
     EngineEvent ev = make_event("manual_intent_expired", std::move(p));
-    ctx.emit_and_notify(ev);
+    if (emit_now) ctx.emit_and_notify(ev);
     return ev;
 }
 
@@ -172,7 +175,9 @@ std::optional<EngineEvent> roll_comp_forward(EngineContext& ctx, QueuedCompensat
     }
     const std::string nt = market::target_trading_date_for_session(session, ctx.market());
     item.target_et_date = nt.empty() ? today : nt;
-    item.scheduled_open_tw = session.next_rth_exec_tw;
+    item.scheduled_open_tw = ctx.profile().tw()
+        ? tw_scheduled_open_for_date(market_today(ctx), *item.target_et_date, tw_comp_open_time(item))
+        : session.next_rth_exec_tw;
     item.rested_et_date.reset();
     item.rested_during_real_rth = false;
     ctx.db().save_compensation_order(item, ctx.now_iso());
@@ -180,7 +185,9 @@ std::optional<EngineEvent> roll_comp_forward(EngineContext& ctx, QueuedCompensat
     return std::nullopt;
 }
 
-std::optional<EngineEvent> on_order_session_expired(EngineContext& ctx, storage::OrderRecord& order) {
+std::optional<EngineEvent> on_order_session_expired(EngineContext& ctx, storage::OrderRecord& order, bool emit_now) {
+    if ((order.status != core::OrderStatus::Expired && order.status != core::OrderStatus::Cancelled) ||
+        outstanding_evidence(ctx, order)) return std::nullopt;
     // V-P1-03: never roll manual intents into tomorrow while Kill Switch is active
     if (ctx.kill().latched() || ctx.kill().is_active()) return std::nullopt;
     const Shares rem = remaining(order);
@@ -244,7 +251,7 @@ std::optional<EngineEvent> on_order_session_expired(EngineContext& ctx, storage:
                        std::to_string(days_used + 1) + "/" + std::to_string(max_days) + " 個交易日");
             ctx.db().save_compensation_order(*existing, ctx.now_iso());
             ctx.touch();
-            return rolled_event(ctx, *existing, order.symbol, existing->reason);
+            return rolled_event(ctx, *existing, order.symbol, existing->reason, emit_now);
         }
         new_id += "-" + order.id;  // already sent / finished: this leg rolls into its own sibling row
         if (ctx.db().get_compensation_order(new_id)) return std::nullopt;
@@ -271,7 +278,8 @@ std::optional<EngineEvent> on_order_session_expired(EngineContext& ctx, storage:
     item.intent_max_days = max_days;
     if (!item.intent_origin_date) item.intent_origin_date = core::to_iso(sess_d);
     item.target_et_date = core::to_iso(next_d);
-    item.scheduled_open_tw = mmdd(next_d) + (ctx.profile().tw() ? (is_best_open ? " 09:00 首筆成交後" : " 08:30") : " 開盤");
+    // Retain the dated receipt for a future session. Late expiry recovery can target today.
+    item.scheduled_open_tw = scheduled_open(item, ctx.profile().tw(), ctx.now_ms(), mmdd(next_d) + " 開盤", TwOpenDate::MonthDay);
     item.cash_deferred = false;
     item.rested_et_date.reset();
     item.rested_during_real_rth = false;
@@ -287,13 +295,14 @@ std::optional<EngineEvent> on_order_session_expired(EngineContext& ctx, storage:
     item.rolled_order_ids = {order.id};
     item.created_at = ctx.now_iso();
     item.resolved_at.reset();
-    if (days_used >= max_days) return expire_manual_intent(ctx, item);
+    if (days_used >= max_days) return expire_manual_intent(ctx, item, emit_now);
     ctx.db().save_compensation_order(item, ctx.now_iso());
     ctx.touch();
-    return rolled_event(ctx, item, order.symbol, item.reason);
+    return rolled_event(ctx, item, order.symbol, item.reason, emit_now);
 }
 
 std::optional<EngineEvent> roll_closure_cancelled_order(EngineContext& ctx, storage::OrderRecord& o) {
+    if (o.status != core::OrderStatus::Cancelled || outstanding_evidence(ctx, o)) return std::nullopt;
     const Shares rem = remaining(o);
     if (!o.closure_cancel_date || o.intent_closure_rolled || o.user_cancel_requested || !rem.is_positive() ||
         o.order_type != storage::OrderKind::Lmt || !manual_leg(o)) {
@@ -322,7 +331,8 @@ std::optional<EngineEvent> roll_closure_cancelled_order(EngineContext& ctx, stor
         item.planned_exec_qty.reset();
         item.status = core::CompStatus::Queued;  // new row
         item.target_et_date = core::to_iso(target);
-        item.scheduled_open_tw = target != *day ? mmdd(target) + " 08:30（休市順延）" : mmdd(*day) + " 盤中（撤銷誤判休市）";
+        item.scheduled_open_tw = scheduled_open(item, true, ctx.now_ms(), {}) +
+            (target != *day ? "（休市順延）" : "（撤銷誤判休市）");
         item.wait_code = "market_closed";
         item.max_buy_limit_price = o.action == core::Action::Buy ? std::optional<Px>(o.limit_price) : std::nullopt;
         item.min_sell_floor_price = o.action == core::Action::Sell ? std::optional<Px>(o.limit_price) : std::nullopt;
@@ -365,6 +375,14 @@ std::vector<EngineEvent> roll_queued_intents(EngineContext& ctx, const market::M
                   {{"corrupt_count", std::to_string(safe.corrupt.size())}});
     }
     for (auto q : safe.valid) {
+        if (ctx.profile().tw() && q.target_et_date == session.et_date_str && !session.et_date_str.empty()) {
+            const auto label = scheduled_open(q, true, ctx.now_ms(), {});
+            if (!q.scheduled_open_tw.starts_with(label)) {
+                q.scheduled_open_tw = label;
+                ctx.db().save_compensation_order(q, ctx.now_iso());
+                ctx.touch();
+            }
+        }
         if (q.custom_etf_id) continue;  // custom ETF baskets refill across days on their own (A8)
         if (reservation_target_closed(ctx, q.target_et_date)) {
             roll_forward_queued_reservations(ctx, *core::parse_iso_date(q.target_et_date->substr(0, 10)));
@@ -427,6 +445,8 @@ bool intent_seen_tracked(EngineContext& ctx, const storage::OrderRecord& o) {
 
 void stamp_intent_seen_working(EngineContext& ctx, const storage::OrderRecord& o) {
     try {
+        if ((o.status != core::OrderStatus::Submitted && o.status != core::OrderStatus::PartiallyFilled) ||
+            (o.status == core::OrderStatus::PartiallyFilled && !o.filled_quantity.is_positive()) || outstanding_evidence(ctx, o)) return;
         const std::string now = ctx.now_iso();
         ctx.db().set_kv(seen_key(o.id), now, now);
     } catch (const std::exception& e) {  // never fails the submit / sync that observed the order
@@ -436,6 +456,7 @@ void stamp_intent_seen_working(EngineContext& ctx, const storage::OrderRecord& o
 
 bool intent_alive_at_close(EngineContext& ctx, const storage::OrderRecord& o,
                            const std::optional<std::string>& broker_status_time) {
+    if (outstanding_evidence(ctx, o)) return false;
     const auto close = session_close_ms(ctx, o);
     if (!close) return false;
     const std::int64_t bar = *close - kIntentAliveAtCloseMs;

@@ -205,7 +205,10 @@ Json enrich_etf_bot(engine::EngineContext& ctx, const storage::BotConfig& bot, c
 
 }  // namespace
 
-DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDataProvider* md) {
+DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDataProvider* md,
+                                     const storage::PortfolioSnapshot* snap_override,
+                                     const storage::AppSettings* settings_override,
+                                     std::optional<std::int64_t> deadline_mono_ms) {
     DashboardLive L;
     broker::IBroker& br = ctx.broker();
     L.paper_broker = ctx.profile().paper;
@@ -215,9 +218,26 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
     } catch (const std::exception&) {
         L.broker = Json::object();
     }
-    const storage::AppSettings s = ctx.settings();
+    const auto check_deadline = [&] {
+        if (deadline_mono_ms && ctx.mono_ms() >= *deadline_mono_ms) throw storage::SqliteError(5, "overlay deadline expired");
+    };
+    const auto with_bounded_db = [&](auto&& fn) -> decltype(auto) {
+        if (!deadline_mono_ms) return fn();
+        check_deadline();
+        auto lk = ctx.db().try_lock_guard();
+        if (!lk.owns_lock() || !ctx.db().available()) throw storage::SqliteError(5, "ledger busy");
+        storage::ScopedReadDeadline guard(ctx.db().db(), *deadline_mono_ms, [&ctx] { return ctx.mono_ms(); });
+        return fn();
+    };
+    check_deadline();
+    const storage::AppSettings s = settings_override != nullptr ? *settings_override : ctx.settings();
     const std::string now = ctx.now_iso();
-    const auto snap = ctx.db().portfolio_snapshot(now);
+    std::optional<storage::PortfolioSnapshot> owned_snap;
+    if (snap_override == nullptr) {
+        // R12-20: dashboard collection is strictly read-only MVCC (zero BEGIN IMMEDIATE write locks!).
+        owned_snap.emplace(with_bounded_db([&] { return ctx.db().portfolio_snapshot_readonly(now); }));
+    }
+    const storage::PortfolioSnapshot& snap = snap_override != nullptr ? *snap_override : *owned_snap;
     std::map<std::string, const storage::CustomEtf*> etfs;
     for (const auto& e : snap.custom_etfs.valid) etfs[e.id] = &e;
     std::vector<std::string> syms;
@@ -249,18 +269,25 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
             if (!c.symbol.empty() && seen_etf.insert(c.symbol).second) etf_syms.push_back(c.symbol);
         }
     }
+    check_deadline();
     try {
         if (!prefetch_syms.empty()) br.prefetch_quotes(prefetch_syms);
     } catch (const std::exception&) {
     }
     for (const auto& sym : syms) {
+        check_deadline();
         if (L.quotes.count(sym) == 0) L.quotes[sym] = resolve(ctx, sym);
     }
     for (const auto& b : snap.bots.valid) {
         if (!b.custom_etf_id) continue;
         const auto it = etfs.find(*b.custom_etf_id);
         try {
-            L.etf_bots[b.id] = enrich_etf_bot(ctx, b, it == etfs.end() ? nullptr : it->second, L.quotes);
+            L.etf_bots[b.id] = with_bounded_db([&] {
+                return enrich_etf_bot(ctx, b, it == etfs.end() ? nullptr : it->second, L.quotes);
+            });
+        } catch (const storage::SqliteError& se) {
+            if (deadline_mono_ms && se.busy()) throw;
+            L.etf_bots[b.id] = engine::bot_json(b);
         } catch (const std::exception&) {
             L.etf_bots[b.id] = engine::bot_json(b);
         }
@@ -272,6 +299,7 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
     int live_uncached_etf_fetches = 0;
     constexpr int kMaxLiveUncachedEtfFetches = 4;
     for (const auto& sym : etf_syms) {
+        check_deadline();
         if (const auto lit = L.quotes.find(sym); lit != L.quotes.end() && lit->second.display) {
             etf_quotes.emplace(sym, *lit->second.display);
             continue;
@@ -309,22 +337,29 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
     }
     for (const auto& e : snap.custom_etfs.valid) {
         try {
-            L.etf_items[e.id] = engine::etf::enrich_custom_etf(ctx, e, &etf_quotes);
+            L.etf_items[e.id] = with_bounded_db([&] { return engine::etf::enrich_custom_etf(ctx, e, &etf_quotes); });
+        } catch (const storage::SqliteError& se) {
+            if (deadline_mono_ms && se.busy()) throw;
         } catch (const std::exception&) {
         }
     }
-    try {
-        const auto res = engine::buy_reservations(ctx, s, {}, true);
-        L.staged_buy_reserved = res.all;
-        L.unconfirmed_buy_reserved = res.unconfirmed;
-    } catch (const std::exception& e) {
+    const auto fail_reservation = [&](const std::exception& err) {
+        engine::log_event(core::LogLevel::Warn, "dashboard_reservation_failed", {{"error", std::string(err.what())}});
         L.reservation_degraded = true;
-        L.staged_buy_reserved = ctx.pools().broker_cash_usd;
+        L.staged_buy_reserved = snap.pools.broker_cash_usd;
         L.unconfirmed_buy_reserved = L.staged_buy_reserved;
         L.effective_free = Money{};
         L.cash_block_active = true;
-        L.cash_block_reason = std::string("買進圈存計算失敗：") + e.what();
+        L.cash_block_reason = "無法確認買進圈存，暫停顯示可用資金。請稍後重新整理並核對在途委託。";
+    };
+    try {
+        const auto res = with_bounded_db([&] { return engine::buy_reservations(ctx, s, {}, true); });
+        L.staged_buy_reserved = res.all;
+        L.unconfirmed_buy_reserved = res.unconfirmed;
+    } catch (const std::exception& e) {
+        fail_reservation(e);
     }
+    check_deadline();
     L.usd_twd_rate = md != nullptr ? md->cached_usd_twd_rate() : Px{};
     if (!L.usd_twd_rate.is_positive()) L.usd_twd_rate = Px::from_raw(325'000);  // 32.5
     L.reconciliation = ctx.runtime().last_reconciliation;
@@ -425,20 +460,158 @@ std::optional<Json> DashboardCache::get(core::BrokerType a, std::uint64_t versio
     return *it->second.body;
 }
 
-std::optional<Json> DashboardCache::get_stale(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
-                                              std::int64_t max_age_ms) const {
+std::optional<DashboardCache::StaleDashboardHit> DashboardCache::get_meta(
+    core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+    std::optional<storage::LedgerStamp> expected_stamp) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = entries_.find(a);
+    if (it == entries_.end() || !it->second.body || !it->second.quote_fresh) return std::nullopt;
+    if (it->second.version != version || mono_now - it->second.at_mono > ttl_ms_ || mono_now < it->second.at_mono) {
+        return std::nullopt;
+    }
+    if (expected_stamp) {
+        if (!expected_stamp->valid || !it->second.ledger_stamp.valid || it->second.ledger_stamp != *expected_stamp) {
+            return std::nullopt;
+        }
+    }
+    return StaleDashboardHit{*it->second.body, it->second.version, false, it->second.ledger_stamp};
+}
+
+std::optional<DashboardCache::StaleDashboardHit> DashboardCache::get_stale_meta(core::BrokerType a, std::uint64_t version,
+                                                                                std::int64_t mono_now,
+                                                                                std::int64_t max_age_ms) const {
     const std::lock_guard<std::mutex> lock(mu_);
     const auto it = entries_.find(a);
     if (it == entries_.end() || !it->second.body) return std::nullopt;
     if (it->second.version != version || mono_now - it->second.at_mono > max_age_ms || mono_now < it->second.at_mono) {
         return std::nullopt;
     }
+    return StaleDashboardHit{*it->second.body, it->second.version, false, it->second.ledger_stamp};
+}
+
+std::optional<Json> DashboardCache::get_stale(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+                                              std::int64_t max_age_ms) const {
+    auto h = get_stale_meta(a, version, mono_now, max_age_ms);
+    if (!h) return std::nullopt;
+    return std::move(h->body);
+}
+
+std::optional<Json> DashboardCache::get_any_stale(core::BrokerType a, std::int64_t mono_now,
+                                                  std::int64_t max_age_ms) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = entries_.find(a);
+    if (it == entries_.end() || !it->second.body) return std::nullopt;
+    if (mono_now - it->second.at_mono > max_age_ms || mono_now < it->second.at_mono) return std::nullopt;
     return *it->second.body;
 }
 
-void DashboardCache::put(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body) {
+std::optional<DashboardCache::StaleDashboardHit> DashboardCache::get_any_stale_meta(
+    core::BrokerType a, std::uint64_t expected_version, std::int64_t mono_now, std::int64_t max_age_ms) const {
     const std::lock_guard<std::mutex> lock(mu_);
-    entries_[a] = Entry{version, mono_now, true, std::make_shared<const Json>(body)};
+    const auto it = entries_.find(a);
+    if (it == entries_.end() || !it->second.body) return std::nullopt;
+    if (mono_now - it->second.at_mono > max_age_ms || mono_now < it->second.at_mono) return std::nullopt;
+    const bool cv = expected_version > 0 && it->second.version != expected_version;
+    return StaleDashboardHit{*it->second.body, it->second.version, cv, it->second.ledger_stamp};
+}
+
+std::pair<std::shared_ptr<DashboardCache::RenderFlight>, bool> DashboardCache::join_or_start_render(
+    core::BrokerType a, std::uint64_t version) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const std::uint64_t ep = inv_epochs_[a];
+    if (const auto it = inflight_renders_.find(a);
+        it != inflight_renders_.end() && it->second && it->second->epoch == ep && it->second->version == version) {
+        return {it->second, false};
+    }
+    auto fl = std::make_shared<RenderFlight>(ep, version);
+    inflight_renders_[a] = fl;
+    return {std::move(fl), true};
+}
+
+void DashboardCache::finish_render(core::BrokerType a, const std::shared_ptr<RenderFlight>& flight,
+                                   RenderResult result) noexcept {
+    try {
+        {
+            const std::lock_guard<std::mutex> lock(mu_);
+            if (const auto it = inflight_renders_.find(a); it != inflight_renders_.end() && it->second == flight) {
+                inflight_renders_.erase(it);
+            }
+        }
+        if (flight) flight->prom.set_value(std::move(result));
+    } catch (...) {
+    }
+}
+
+void DashboardCache::put(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body,
+                         std::optional<std::uint64_t> expected_epoch, storage::LedgerStamp stamp) {
+    auto shared = std::make_shared<const Json>(body);
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (expected_epoch && inv_epochs_[a] != *expected_epoch) return;
+    entries_[a] = Entry{version, mono_now, true, std::move(shared), stamp};
+}
+
+std::optional<DashboardCache::OverlayHit> DashboardCache::get_overlay_meta(
+    core::BrokerType a, std::uint64_t version, std::int64_t mono_now, bool allow_any_stale, std::int64_t max_age_ms,
+    std::optional<storage::LedgerStamp> expected_stamp) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = overlay_entries_.find(a);
+    if (it == overlay_entries_.end() || !it->second.body) return std::nullopt;
+    if (mono_now < it->second.at_mono) return std::nullopt;
+    // R12-19 + NEW-R12-P3-1: fail closed symmetrically whenever stamp verification is requested & either stamp is invalid!
+    const bool stamp_mismatch =
+        expected_stamp.has_value() &&
+        (!expected_stamp->valid || !it->second.ledger_stamp.valid || it->second.ledger_stamp != *expected_stamp);
+    const bool version_mismatch = (version > 0 && it->second.version != version) || stamp_mismatch;
+    const bool expired_ttl = (!it->second.quote_fresh || mono_now - it->second.at_mono > ttl_ms_);
+    if (!allow_any_stale) {
+        if (expired_ttl || version_mismatch) return std::nullopt;
+    } else if (mono_now - it->second.at_mono > max_age_ms) {
+        return std::nullopt;
+    }
+    return OverlayHit{*it->second.body, it->second.version, it->second.at_mono, version_mismatch,
+                      allow_any_stale && (expired_ttl || version_mismatch), it->second.ledger_stamp};
+}
+
+std::optional<Json> DashboardCache::get_overlay(core::BrokerType a, std::uint64_t version, std::int64_t mono_now,
+                                                bool allow_any_stale, std::int64_t max_age_ms) const {
+    auto h = get_overlay_meta(a, version, mono_now, allow_any_stale, max_age_ms);
+    if (!h) return std::nullopt;
+    return std::move(h->body);
+}
+
+void DashboardCache::put_overlay(core::BrokerType a, std::uint64_t version, std::int64_t mono_now, const Json& body,
+                                 std::optional<std::uint64_t> expected_epoch, storage::LedgerStamp stamp) {
+    auto shared = std::make_shared<const Json>(body);
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (expected_epoch && inv_epochs_[a] != *expected_epoch) return;
+    overlay_entries_[a] = Entry{version, mono_now, true, std::move(shared), stamp};
+}
+
+std::pair<std::shared_ptr<DashboardCache::RenderFlight>, bool> DashboardCache::join_or_start_overlay(
+    core::BrokerType a, std::uint64_t version) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const std::uint64_t ep = inv_epochs_[a];
+    if (const auto it = inflight_overlays_.find(a);
+        it != inflight_overlays_.end() && it->second && it->second->epoch == ep && it->second->version == version) {
+        return {it->second, false};
+    }
+    auto fl = std::make_shared<RenderFlight>(ep, version);
+    inflight_overlays_[a] = fl;
+    return {std::move(fl), true};
+}
+
+void DashboardCache::finish_overlay(core::BrokerType a, const std::shared_ptr<RenderFlight>& flight,
+                                    RenderResult result) noexcept {
+    try {
+        {
+            const std::lock_guard<std::mutex> lock(mu_);
+            if (const auto it = inflight_overlays_.find(a); it != inflight_overlays_.end() && it->second == flight) {
+                inflight_overlays_.erase(it);
+            }
+        }
+        if (flight) flight->prom.set_value(std::move(result));
+    } catch (...) {
+    }
 }
 
 std::optional<Json> DashboardCache::get_watchlist(core::BrokerType a, std::int64_t mono_now, std::int64_t max_age_ms,
@@ -453,7 +626,7 @@ std::optional<Json> DashboardCache::get_watchlist(core::BrokerType a, std::int64
 
 void DashboardCache::put_watchlist(core::BrokerType a, std::int64_t mono_now, const Json& body) {
     const std::lock_guard<std::mutex> lock(mu_);
-    wl_entries_[a] = Entry{0, mono_now, true, std::make_shared<const Json>(body)};
+    wl_entries_[a] = Entry{0, mono_now, true, std::make_shared<const Json>(body), {}};
 }
 
 bool DashboardCache::try_claim_watchlist_warm(core::BrokerType a, std::int64_t mono_now, std::int64_t cooldown_ms) {
@@ -467,19 +640,30 @@ bool DashboardCache::try_claim_watchlist_warm(core::BrokerType a, std::int64_t m
 void DashboardCache::invalidate_quotes(core::BrokerType a) {
     const std::lock_guard<std::mutex> lock(mu_);
     if (const auto it = entries_.find(a); it != entries_.end()) it->second.quote_fresh = false;
+    if (const auto it = overlay_entries_.find(a); it != overlay_entries_.end()) it->second.quote_fresh = false;
     if (const auto it = wl_entries_.find(a); it != wl_entries_.end()) it->second.quote_fresh = false;
 }
 
 void DashboardCache::invalidate(core::BrokerType a) {
     const std::lock_guard<std::mutex> lock(mu_);
+    ++inv_epochs_[a];
     entries_.erase(a);
+    overlay_entries_.erase(a);
     wl_entries_.erase(a);
+    inflight_renders_.erase(a);
+    inflight_overlays_.erase(a);
 }
 
 void DashboardCache::invalidate_all() {
     const std::lock_guard<std::mutex> lock(mu_);
+    for (auto& [k, ep] : inv_epochs_) ++ep;
+    for (const auto& [k, _] : entries_) ++inv_epochs_[k];
+    for (const auto& [k, _] : overlay_entries_) ++inv_epochs_[k];
     entries_.clear();
+    overlay_entries_.clear();
     wl_entries_.clear();
+    inflight_renders_.clear();
+    inflight_overlays_.clear();
 }
 
 void warm_live_watchlist_off_strand(storage::DataStore& store, core::BrokerType a, broker::IBroker* br,

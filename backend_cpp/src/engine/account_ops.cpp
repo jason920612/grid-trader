@@ -231,7 +231,7 @@ bool seed_initial_demo_data_if_empty(EngineContext& ctx) {
     db.atomic([&] {
         db.save_bot(smh, now);
         db.save_order(o);
-        db.record_order_fill(f);
+        if (!db.record_order_fill(f)) throw EngineError("示範建倉已有成交紀錄，未重複扣款。");
         storage::AccountPools pools = ctx.pools();
         pools.broker_cash_usd = r2(pools.broker_cash_usd - t1_notional - t1_fee);
         ctx.save_pools(pools);

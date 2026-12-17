@@ -1,10 +1,12 @@
 // GridTrader route C - M4-A bot leg bookkeeping (see bot_legs.hpp).
 #include "engine/bot_legs.hpp"
 
+#include "engine/bot_rules.hpp"
 #include "engine/calculator.hpp"
 #include "engine/classic_grid_exec.hpp"
 #include "engine/close_out.hpp"
 #include "engine/etf/etf_bot_basket.hpp"
+#include "engine/reservations.hpp"
 
 #include <algorithm>
 
@@ -24,7 +26,7 @@ bool same_cycle(const storage::OrderRecord& o, const storage::BotConfig& bot) {
     return !o.cycle_count.has_value() || *o.cycle_count == bot.cycle_count;
 }
 
-bool any_unclear(const std::vector<storage::OrderRecord>& v) {
+bool any_unconfirmed_sibling(const std::vector<storage::OrderRecord>& v) {
     return std::any_of(v.begin(), v.end(), [](const storage::OrderRecord& s) {
         return s.status == core::OrderStatus::Unknown || s.status == core::OrderStatus::NeedsReview;
     });
@@ -33,6 +35,10 @@ bool any_unclear(const std::vector<storage::OrderRecord>& v) {
 std::string ref_of(const storage::OrderRecord& o) { return o.broker_order_id.empty() ? o.id : o.broker_order_id; }
 
 }  // namespace
+
+std::string classic_level_hold_key(const storage::BotConfig& bot, std::int64_t index) {
+    return "classic_grid_hold:" + bot.id + ":" + std::to_string(bot.cycle_count) + ":" + std::to_string(index);
+}
 
 storage::TrancheState* find_tranche(storage::BotConfig& bot, std::int64_t index) {
     for (auto& t : bot.tranches) {
@@ -51,9 +57,10 @@ storage::TakeProfitTierState* find_tier(storage::BotConfig& bot, std::int64_t ti
 std::vector<storage::OrderRecord> open_buy_orders_for_tranche_safe(EngineContext& ctx, const std::string& bot_id,
                                                                    std::int64_t tranche_index,
                                                                    std::optional<std::int64_t> cycle_count,
-                                                                   const std::string& exclude_order_id, bool* out_corrupt) {
+                                                                   const std::string& exclude_order_id, bool* out_corrupt,
+                                                                   bool include_unbooked = false) {
     // V-P1-04: use _safe so a single corrupt reserved order row NEVER rolls back unrelated live fills!
-    auto safe = ctx.db().list_reserved_orders_safe();
+    auto safe = ctx.db().list_reserved_orders_safe(include_unbooked);
     if (!safe.corrupt.empty()) {
         if (out_corrupt) *out_corrupt = true;
         log_event(core::LogLevel::Error, "reserved_orders_corrupt_in_bot_legs",
@@ -73,8 +80,9 @@ std::vector<storage::OrderRecord> open_buy_orders_for_tranche_safe(EngineContext
 }
 
 std::vector<storage::OrderRecord> open_tier_sell_orders_safe(EngineContext& ctx, const storage::BotConfig& bot,
-                                                             std::int64_t tier_index, bool* out_corrupt) {
-    auto safe = ctx.db().list_reserved_orders_safe();
+                                                             std::int64_t tier_index, bool* out_corrupt,
+                                                             bool include_unbooked = false) {
+    auto safe = ctx.db().list_reserved_orders_safe(include_unbooked);
     if (!safe.corrupt.empty()) {
         if (out_corrupt) *out_corrupt = true;
         log_event(core::LogLevel::Error, "reserved_orders_corrupt_in_bot_legs",
@@ -90,6 +98,13 @@ std::vector<storage::OrderRecord> open_tier_sell_orders_safe(EngineContext& ctx,
     return out;
 }
 
+Shares remaining_tranche_shares(EngineContext& ctx, const storage::BotConfig& bot, const storage::TrancheState& tr) {
+    Shares reserved;
+    for (const auto& o : open_buy_orders_for_tranche_safe(ctx, bot.id, tr.index, bot.cycle_count, {}, nullptr, true))
+        reserved = reserved + reserved_quantity(ctx, o);
+    return max_shares(tr.planned_shares - tr.filled_shares - reserved, Shares{});
+}
+
 std::vector<storage::OrderRecord> open_buy_orders_for_tranche(EngineContext& ctx, const std::string& bot_id,
                                                               std::int64_t tranche_index,
                                                               std::optional<std::int64_t> cycle_count,
@@ -98,8 +113,8 @@ std::vector<storage::OrderRecord> open_buy_orders_for_tranche(EngineContext& ctx
 }
 
 std::vector<storage::OrderRecord> open_tier_sell_orders(EngineContext& ctx, const storage::BotConfig& bot,
-                                                        std::int64_t tier_index) {
-    return open_tier_sell_orders_safe(ctx, bot, tier_index, nullptr);
+                                                        std::int64_t tier_index, bool include_unbooked) {
+    return open_tier_sell_orders_safe(ctx, bot, tier_index, nullptr, include_unbooked);
 }
 
 bool bot_exit_active(const storage::BotConfig& bot) noexcept {
@@ -130,7 +145,7 @@ core::TierStatus idle_tier_status(EngineContext& ctx, const storage::BotConfig& 
                               }),
                sibs.end());
     if (!sibs.empty()) {
-        if (any_unclear(sibs)) return TiS::Unknown;
+        if (any_unconfirmed_sibling(sibs)) return TiS::Unknown;
         return (tier.tier == 3 && tier.exit_active) ? TiS::Exiting : TiS::Submitted;
     }
     if (tier.tier == 3 && tier.exit_active && bot.total_shares.is_positive()) return TiS::Exiting;
@@ -152,7 +167,7 @@ void relock_or_release_tranche(EngineContext& ctx, const storage::BotConfig& bot
     bool has_corrupt = false;
     const auto sibs = open_buy_orders_for_tranche_safe(ctx, bot.id, tr.index, bot.cycle_count, exclude_order_id, &has_corrupt);
     if (!sibs.empty()) {
-        set_tranche_status(tr, any_unclear(sibs) ? TrS::Unknown : TrS::Submitted);
+        set_tranche_status(tr, any_unconfirmed_sibling(sibs) ? TrS::Unknown : TrS::Submitted);
         tr.staged_order_id = ref_of(sibs.front());
         return;
     }
@@ -181,6 +196,12 @@ void set_bot_leg_status(EngineContext& ctx, const storage::OrderRecord& order, L
                                                     : (status == LegStatus::CancelPending ? TrS::CancelPending : TrS::Submitted);
         for (auto& tr : bot->tranches) {
             if (tr.index != order.leg_index || tr.status == TrS::Filled || !owns_leg(tr.staged_order_id, order)) continue;
+            if (status == LegStatus::Filled) {
+                const bool done = !tr.planned_shares.is_positive() || tr.filled_shares >= tr.planned_shares;
+                relock_or_release_tranche(ctx, *bot, tr, order.id, done ? TrS::Filled : TrS::Waiting);
+                changed = true;
+                continue;
+            }
             set_tranche_status(tr, to);
             if (staged_order_id) tr.staged_order_id = staged_order_id->empty() ? std::nullopt : staged_order_id;
             changed = true;
@@ -190,6 +211,26 @@ void set_bot_leg_status(EngineContext& ctx, const storage::OrderRecord& order, L
                                                     : (status == LegStatus::CancelPending ? TiS::CancelPending : TiS::Submitted);
         for (auto& t : bot->tp_tiers) {
             if (t.tier != order.leg_index || t.status == TiS::Filled || !owns_leg(t.staged_order_id, order)) continue;
+            if (status == LegStatus::Filled) {
+                if (t.tier == 3 && t.exit_active) {
+                    if (!bot->total_shares.is_positive()) { set_tier_status(t, TiS::Filled); t.exit_active = false; }
+                    else if (t.status == TiS::Unknown) { set_tier_status(t, TiS::Exiting); }
+                    t.staged_order_id.reset(); t.staged_at.reset();
+                } else {
+                    auto left = open_tier_sell_orders(ctx, *bot, t.tier);
+                    left.erase(std::remove_if(left.begin(), left.end(), [&](const auto& o) { return o.id == order.id; }), left.end());
+                    if (!left.empty()) {
+                        set_tier_status(t, any_unconfirmed_sibling(left) ? TiS::Unknown : TiS::Submitted);
+                        t.staged_order_id = ref_of(left.front());
+                    } else {
+                        const bool done = !t.planned_shares.is_positive() || t.filled_shares >= t.planned_shares;
+                        set_tier_status(t, done ? TiS::Filled : idle_tier_status(ctx, *bot, t, order.id));
+                        t.staged_order_id.reset(); t.staged_at.reset();
+                    }
+                }
+                changed = true;
+                continue;
+            }
             if (t.tier == 3 && t.exit_active && status == LegStatus::Unknown && stale_exit_review_row(ctx, order)) {
                 // M5-Fix P1-B: a prior-day exit order that vanished (needs review) is dead at the broker: Tier 3 stays
                 // `exiting` and drops the stale staged id, so the 08:30 carry-over / next tick keeps protecting

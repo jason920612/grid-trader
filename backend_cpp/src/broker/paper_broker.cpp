@@ -228,11 +228,19 @@ std::optional<BrokerTradeStatus> PaperBroker::get_order_status(const std::string
     Resting rest;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
-        if (cancelled_.count(id) != 0) {
+        if (const auto cit = cancelled_.find(id); cit != cancelled_.end()) {
             BrokerTradeStatus st;
             st.broker_order_id = id;
             st.status = TradeStatus::Cancelled;
             st.message = "模擬盤已撤銷委託單";
+            if (cit->second) {
+                st.symbol = cit->second->req.symbol.value();
+                st.action = cit->second->req.action;
+                st.has_action = true;
+                st.order_qty = cit->second->req.quantity;
+                st.limit_price = cit->second->limit;
+                st.trade_date_ymd = cit->second->date;
+            }
             return st;
         }
         const auto it = resting_.find(id);
@@ -243,22 +251,30 @@ std::optional<BrokerTradeStatus> PaperBroker::get_order_status(const std::string
     st.broker_order_id = id;
     st.symbol = rest.req.symbol.value();
     st.action = rest.req.action;
+    st.has_action = true;
     st.order_qty = rest.req.quantity;
     st.limit_price = rest.limit;
+    st.trade_date_ymd = rest.date;
     const auto cal = calendar_.snapshot();
     const auto sess = market::market_session(opt_.market, clock_.now_utc_ms(), *cal);
     // P2-15: the lock was released while the quote was read - a concurrent cancel (or another status poll) may have
     // settled the order meanwhile.  Only the caller that removes the resting entry reports the transition.
-    const auto settle = [this, &id](bool to_cancelled) -> std::optional<TradeStatus> {
+    const auto settle = [this, &id, &rest](bool to_cancelled) -> std::optional<TradeStatus> {
         const std::lock_guard<std::mutex> lock(mutex_);
         if (cancelled_.count(id) != 0) return TradeStatus::Cancelled;   // cancel won: never a fill after a cancel
         if (resting_.erase(id) == 0) return std::nullopt;                // already reported by another caller
-        if (to_cancelled) cancelled_.insert(id);
+        if (to_cancelled) cancelled_[id] = rest;
         return to_cancelled ? TradeStatus::Cancelled : TradeStatus::Filled;
     };
-    const auto cancelled_status = [&id]() {
+    const auto cancelled_status = [&id, &rest]() {
         BrokerTradeStatus c;
         c.broker_order_id = id;
+        c.symbol = rest.req.symbol.value();
+        c.action = rest.req.action;
+        c.has_action = true;
+        c.order_qty = rest.req.quantity;
+        c.limit_price = rest.limit;
+        c.trade_date_ymd = rest.date;
         c.status = TradeStatus::Cancelled;
         c.message = "模擬盤已撤銷委託單";
         return c;
@@ -304,9 +320,19 @@ std::optional<BrokerTradeStatus> PaperBroker::get_order_status(const std::string
 
 std::pair<bool, std::string> PaperBroker::cancel_order(const std::string& id) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    resting_.erase(id);
-    cancelled_.insert(id);
+    std::optional<Resting> meta;
+    if (const auto it = resting_.find(id); it != resting_.end()) {
+        meta = it->second;
+        resting_.erase(it);
+    }
+    cancelled_[id] = std::move(meta);
     return {true, "模擬盤已撤銷限價單 " + id + "，釋放圈存資金"};
+}
+
+BrokerCancelOutcome PaperBroker::cancel_order_checked(const std::string& id, const CancelTargetHint& hint,
+                                                       bool /*force_through_price_conflict*/) {
+    // Paper fills are all-or-nothing and have no broker price dispute to resolve.
+    return IBroker::cancel_order_checked(id, hint, false);
 }
 
 void PaperBroker::restore_resting_order(const std::string& id, const BrokerOrderRequest& req, const std::string& date) {

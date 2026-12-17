@@ -10,6 +10,7 @@
 
 #include "engine/engine_context.hpp"
 
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -19,7 +20,10 @@ namespace gt::engine {
 std::string unknown_group_key(const storage::OrderRecord& o);
 std::set<std::string> manual_unknown_freeze_keys(EngineContext& ctx);
 void record_manual_unknown_freeze_key(EngineContext& ctx, const storage::OrderRecord& o);
+using RecoveredReports = std::map<std::string, broker::BrokerTradeStatus>;  // keyed by local order ID
+void finish_recovered_orders(EngineContext& ctx, const RecoveredReports& bound, std::vector<EngineEvent>& events,
+                             bool* out_had_errors);
 std::vector<EngineEvent> reconcile_unknown_orders(EngineContext& ctx, bool throw_on_trade_error = false,
-                                                  bool* out_had_errors = nullptr);
+                                                  bool* out_had_errors = nullptr, RecoveredReports* deferred = nullptr);
 
 }  // namespace gt::engine

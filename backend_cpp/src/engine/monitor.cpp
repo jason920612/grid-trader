@@ -10,10 +10,12 @@
 #include "engine/disposition.hpp"
 #include "engine/event_dispatcher.hpp"
 #include "engine/intents.hpp"
+#include "engine/order_cancel.hpp"
 #include "engine/order_sync.hpp"
 #include "engine/position_protections.hpp"
 #include "engine/reconcile.hpp"
 #include "engine/recovery.hpp"
+#include "engine/etf/etf_replay.hpp"
 #include "engine/subscriptions.hpp"
 #include "engine/typhoon.hpp"
 #include "engine/watcher_index.hpp"
@@ -68,12 +70,31 @@ AccountCycleReport run_account_cycle(EngineContext& ctx, OrderGateway& gw, const
     stage(r, ctx, "kill_persist", [&]() -> std::size_t {
         if (!ctx.kill().latched()) return 0;
         const auto pr = ctx.kill().ensure_persisted();
+        std::size_t work = 0;
         if (!pr.ok) {
             (void)ctx.kill().write_marker();
             log_event(core::LogLevel::Error, "kill_persist_retry_failed", {{"error", pr.error}});
-            return 1;
+            ++work;
+        } else if (pr.newly_persisted) {
+            ++work;
         }
-        return pr.newly_persisted ? 1 : 0;
+        // H01: durable background safety net — if Kill Switch is active and any Submitted/PartiallyFilled open order
+        // survived (e.g. crash/timeout during kill sweep), sweep & cancel them on the monitor cycle!
+        bool has_unstarted_open = false;
+        try {
+            for (const auto& o : ctx.db().list_open_orders_safe().valid) {
+                if (o.status == core::OrderStatus::Submitted || o.status == core::OrderStatus::PartiallyFilled) {
+                    has_unstarted_open = true;
+                    break;
+                }
+            }
+        } catch (const std::exception&) {
+        }
+        if (has_unstarted_open && ctx.recovery_complete() && (ctx.profile().paper || ctx.broker().is_healthy())) {
+            (void)emergency_cancel_all_open_orders(ctx, "急停背景巡檢自動補撤殘留掛單");
+            ++work;
+        }
+        return work;
     });
     if (options.broker_health) {  // M4 P1-1 main.py step 0: probe / reconnect + health transition + CA alerts
         stage(r, ctx, "broker_health", [&] { return monitor_broker_health(ctx).events.size(); });
@@ -86,6 +107,7 @@ AccountCycleReport run_account_cycle(EngineContext& ctx, OrderGateway& gw, const
     stage(r, ctx, "unsent_rollbacks", [&] { return static_cast<std::size_t>(flush_unsent_rollbacks(ctx)); });
     stage(r, ctx, "corrupt_rows", [&] { return report_corrupt_rows(ctx).size(); });
     if (!ctx.recovery_complete()) {
+        if (!ctx.profile().paper) invalidate_reconciliation(ctx, "啟動復原尚未完成，暫停庫存對帳。");
         ctx.runtime().monitor_cycles += 1;
         ctx.touch();
         r.elapsed_ms = ctx.mono_ms() - t0;
@@ -121,11 +143,14 @@ AccountCycleReport run_account_cycle(EngineContext& ctx, OrderGateway& gw, const
             n += sync_broker_orders(ctx, false, true, &forced_err).size();
             had_err = had_err || forced_err;
         }
-        order_sync_ok = !had_err;
+
         // P1-04: recover any pending reconnect resync lock after a clean forced/periodic strand sync.
-        if (order_sync_ok && !ctx.profile().paper) ctx.broker().complete_strand_resync(sync_gen);
+        if (!had_err && !ctx.profile().paper) ctx.broker().complete_strand_resync(sync_gen);
+        order_sync_ok = !had_err;
         return n;
     });
+    if (!ctx.profile().paper && (!order_sync_ok || !ctx.broker().is_healthy()))
+        invalidate_reconciliation(ctx, "券商連線或委託同步異常，庫存尚未核實。請重新同步。");
     stage(r, ctx, "reconcile", [&]() -> std::size_t {
         if (!order_sync_ok) return 0;  // V-P1-18: never reconcile after failed/degraded order_sync
         if (!ctx.profile().paper && !ctx.broker().is_healthy()) return 0;
@@ -154,6 +179,9 @@ AccountCycleReport run_account_cycle(EngineContext& ctx, OrderGateway& gw, const
     });
     stage(r, ctx, "bots", [&]() -> std::size_t { return sync_allows_exec ? evaluate_bots(ctx, gw).size() : 0; });
     stage(r, ctx, "position_protections", [&]() -> std::size_t { return sync_allows_exec ? evaluate_position_protections(ctx, gw).size() : 0; });
+    stage(r, ctx, "etf_resume", [&]() -> std::size_t {
+        return order_sync_ok ? etf::resume_pending_baskets(ctx, gw) : 0;
+    });
     stage(r, ctx, "compensation", [&]() -> std::size_t { return sync_allows_exec ? process_compensation_queue(ctx, gw).size() : 0; });
     if (options.subscriptions) {
         stage(r, ctx, "subscriptions", [&]() -> std::size_t {

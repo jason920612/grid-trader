@@ -5,6 +5,7 @@
 
 namespace gt::api {
 
+Json order_history_json(storage::LedgerDb& ledger);
 void register_orders_routes(RouteTable& t);
 
 }  // namespace gt::api

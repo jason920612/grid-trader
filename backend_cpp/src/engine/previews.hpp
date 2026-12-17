@@ -46,9 +46,10 @@ Json preview_bot(EngineContext& ctx, const PreviewBotRequest& req);
 // given as the existing engine::ManualOrderRequest (src/engine/manual_orders.hpp); ValueError -> EngineError.
 Json preview_spot_order(EngineContext& ctx, const ManualOrderRequest& req);
 
+struct UsBuyBook;
 // _calc_max_buyable_shares: largest whole quantity whose net settlement x (1 + buffer %) fits free_cash.
 Shares max_buyable_shares(EngineContext& ctx, Px unit, Money free_cash, Ratio buf_pct, Money other_open_buy_gross,
-                          const std::string& symbol, const storage::AppSettings& s);
+                          const std::string& symbol, const storage::AppSettings& s, const UsBuyBook* us_book = nullptr);
 
 // CRO-P1-04: enrich a live broker quote with real 52-week high/low from the free feed when broker snapshots omit it.
 feeds::Quote ensure_live_52w_reference(EngineContext& ctx, const std::string& sym, feeds::Quote q);

@@ -63,7 +63,7 @@ class _Rig:
                 self.live.get_price_limits = lambda sym: (  # type: ignore[attr-defined]
                     round(self.live._quotes[sym] * 0.9, 2), round(self.live._quotes[sym] * 1.1, 2)
                 )
-            self.eng.broker = self.live
+            self.live.attach(self.eng)
         self.events: list[dict] = []
         self.eng.on_notify_events = self.events.extend
         self.price(self.sym, 100.0)

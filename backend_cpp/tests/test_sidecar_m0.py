@@ -28,6 +28,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIDECAR_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "broker_sidecar"))
@@ -595,6 +596,27 @@ class FakeBrokerTest(SidecarTestCase):
     def _place(self, sc, sid, qty=1, price="2255"):
         return sc.call("order.place", order_params(sid, price=price, quantity=qty, custom_field="GT01"))
 
+    def test_r29_fake_callbacks_cannot_rewrite_an_earlier_ack_or_sync(self):
+        from fake_sidecar import FakeBroker
+
+        sc = types.SimpleNamespace(options={}, is_kill_active=lambda kind: False, emit=lambda *args: None)
+        fake = FakeBroker(sc)
+        sid = "sim"
+        fake.sessions[sid] = {"orders": {}}
+        fake.config.update(order_mode="partial_stay", partial_fills=[3])
+        # Force both callbacks before the RPC can serialize its PendingSubmit reply.
+        fake._later = lambda delay, callback, *args: callback(*args)
+        ack = fake.order_place(order_params(sid, quantity=10))
+        poll = fake.order_sync({"session_id": sid})["trades"][0]
+        done = fake.order_cancel({"session_id": sid, "order_id": ack["order_id"]})
+        for row, state, dealt, cancelled in ((ack, "PendingSubmit", 0, 0), (poll, "PartFilled", 3, 0),
+                                              (done, "Cancelled", 3, 7)):
+            status = row["trade"]["status"]
+            for source in (row, status):
+                self.assertEqual((source["status"], source["deal_quantity"], source["cancel_quantity"]),
+                                 (state, dealt, cancelled))
+            self.assertEqual(sum(d["quantity"] for d in status["deals"]), dealt)
+
     def test_order_full_fill(self):
         sc, _ = self.connected()
         sid = open_session(sc)["session_id"]
@@ -827,6 +849,8 @@ class FakeAction(enum.Enum):
 
 
 class FakeStatus(enum.Enum):
+    PendingSubmit = "PendingSubmit"
+    PreSubmitted = "PreSubmitted"
     Submitted = "Submitted"
     PartFilled = "PartFilled"
     Cancelled = "Cancelled"
@@ -885,17 +909,23 @@ def fake_trade(order_id="ab12", deals=()):
 
 class FakeApi:
     def __init__(self):
-        self.stock_account = FakeOrderObj(person_id="A123456789", account_id="0000001", broker_id="9A95")
+        self.stock_account = FakeOrderObj(account_type="S", person_id="A123456789", account_id="0000001", broker_id="9A95")
         self.Contracts = FakeOrderObj(Stocks={"2330": FakeContract()})
         self.place_calls, self.cancel_calls, self.update_calls = [], [], 0
         self.place_exc = self.cancel_exc = self.update_exc = None
         self.trades = [fake_trade(deals=[FakeDeal("d1", D("2255.5"), 1, 1733272862000000000)])]
+        self.trades[0].order.account = self.stock_account
 
     def place_order(self, contract, order, timeout=None):
         self.place_calls.append((contract, order, timeout))
         if self.place_exc is not None:
             raise self.place_exc
-        return fake_trade("new01")
+        reply = fake_trade("new01")
+        reply.contract = contract
+        if isinstance(order, FakeStockOrder):
+            reply.order.__dict__.update({k: v for k, v in order.kw.items() if k != "price"})
+            reply.status.order_quantity = order.kw["quantity"]
+        return reply
 
     def list_trades(self):
         return list(self.trades)
@@ -1108,6 +1138,22 @@ class SdkErrorTest(unittest.TestCase):
             self.assertEqual((err.data["retryable"], err.data["outcome_unknown"]), (False, False), repr(exc))
         self.assertEqual(sc_mod.sdk_error(HttpError("x", 429), mutation=True).data["status_code"], 429)
 
+    def test_wave15_dead_session_metadata_does_not_prove_mutation_unsent(self):
+        for exc in (HttpError("denied", 401), Exception("StatusCode: 401, Detail: Token is expired"),
+                    ConnectionError("TOKEN IS EXPIRED"), RuntimeError("StatusCode: 401"),
+                    type("TokenError", (Exception,), {})("expired")):
+            err = sc_mod.sdk_error(exc)
+            self.assertEqual(err.data["status_code"], 401)
+            self.assertEqual(err.data["exc_type"], type(exc).__name__)
+            self.assertIs(err.data["session_invalid"], True)
+            self.assertIs(err.data["retryable"], False)
+            self.assertIs(sc_mod.sdk_error(exc, mutation=True).data["outcome_unknown"], True)
+        for exc in (RuntimeError("SolClient SessionNotEstablished"), ConnectionError("SESSION NOT ESTABLISHED"),
+                    type("SessionNotEstablished", (Exception,), {})("down")):
+            self.assertIs(sc_mod.sdk_error(exc).data["session_invalid"], True)
+            self.assertIs(sc_mod.sdk_error(exc, mutation=True).data["outcome_unknown"], True)
+        self.assertNotIn("session_invalid", sc_mod.sdk_error(ConnectionError("ordinary timeout")).data)
+
     def test_m2_p1_3_not_sent_requires_an_sdk_class(self):
         """M2 red-team P1-3: a not-sent class NAME from outside the shioaji package proves nothing."""
         for exc in (ValidationError("pydantic: 1 validation error"), ImpostorMaintenance("503"),
@@ -1234,8 +1280,644 @@ class ShioajiBrokerUnitTest(unittest.TestCase):
             self.assertIs(ctx.exception.data["retryable"], False, exc)
             self.assertIs(ctx.exception.data["outcome_unknown"], unknown, exc)
 
+    def test_r17_status_tokens_survive_sdk_conversion(self):
+        trade = fake_trade()
+        trade.status.deal_quantity = 0
+        for token in (FakeStatus.PendingSubmit, FakeStatus.PreSubmitted, FakeStatus.Submitted, "NewState"):
+            trade.status.status = token
+            wire = self.broker._trade_to_wire(trade, is_us=False)
+            self.assertEqual(wire["status"], getattr(token, "value", token))
+            self.assertEqual(wire["trade"]["status"]["status"], wire["status"])
+            self.assertFalse(wire.get("deal_conflict"))
+
+    def test_r27_sync_requires_explicit_ownership_even_for_a_zero_fill_cancel(self):
+        for kind in ("S", "H"):
+            acct = dict(account_type=kind, broker_id="9A95", account_id="0000001")
+            for missing in (None, "account", "account_type", "account_id", "broker_id"):
+                with self.subTest(kind=kind, missing=missing):
+                    row = fake_trade()
+                    row.status.status, row.status.deal_quantity, row.status.cancel_quantity = "Cancelled", 0, 3
+                    if missing != "account":
+                        row.order.account = FakeOrderObj(**{k: v for k, v in acct.items() if k != missing})
+                    self.api.trades = [row]
+                    wire = self.broker.order_sync({"session_id": self.sid})["trades"][0]
+                    owner = wire["trade"]["order"]["account"]
+                    self.assertEqual(set(owner), set(acct))
+                    if missing:
+                        self.assertTrue(wire["identity_conflict"])
+                        self.assertTrue(wire["trade"]["status"]["identity_conflict"])
+                        self.assertTrue(wire["unverified_cancel"])
+                        self.assertEqual(wire["status"], "Unknown")
+                        self.assertEqual(wire["trade"]["status"]["raw_status"], "Cancelled")
+                        self.assertIsNone(owner["account_id" if missing == "account" else missing])
+                    else:
+                        self.assertEqual(owner, acct)
+                        self.assertFalse(wire.get("identity_conflict"))
+                        self.assertEqual(wire["status"], "Cancelled")
+
+    def test_r27_sync_simulation_only_waives_an_unconfigured_branch(self):
+        del self.api.stock_account.broker_id
+        params = {"session_id": self.sid}
+        wire = self.broker.order_sync(params)["trades"][0]
+        self.assertIsNone(wire["trade"]["order"]["account"]["broker_id"])
+        self.assertFalse(wire.get("identity_conflict"))
+        self.broker.sessions[self.sid].simulation = False
+        self.assertTrue(self.broker.order_sync(params)["trades"][0]["identity_conflict"])
+        self.broker.sessions[self.sid].simulation = True
+        self.api.stock_account.account_id = " "
+        self.assertTrue(self.broker.order_sync(params)["trades"][0]["identity_conflict"])
+
+    def test_r27_single_snapshot_requires_the_requested_code(self):
+        self.api.contracts = FakeOrderObj(get=lambda code, **kw: FakeContract(code))
+        for region, symbol in (("TW", "2330"), ("US", "AAPL")):
+            params = dict(session_id=self.sid, region=region, codes=[symbol])
+            for bad in ({}, {"code": ""}, {"code": "   "}, {"code": None}, {"code": 2330}, {"code": "OTHER"}):
+                with self.subTest(region=region, bad=bad):
+                    self.api.snapshots = lambda *args, **kw: [bad]
+                    with self.assertRaises(sc_mod.RpcError) as error:
+                        self.broker.quote_snapshots(params)
+                    self.assertEqual(error.exception.code, sc_mod.SDK_ERROR)
+            self.api.snapshots = lambda *args, **kw: [{"code": symbol}, {"code": symbol}]
+            with self.assertRaises(sc_mod.RpcError):
+                self.broker.quote_snapshots(params)
+            self.api.snapshots = lambda *args, **kw: [{"code": symbol}]
+            self.assertEqual(self.broker.quote_snapshots(params)["snapshots"], [{"code": symbol}])
+
+    def test_r30_tw_autocancel_requires_explicit_zero_fill_evidence(self):
+        missing = object()
+        for tif in ("IOC", "FOK"):
+            for quantity in (missing, None, 0):
+                for deals in (missing, None, []):
+                    with self.subTest(tif=tif, quantity=quantity, deals=deals):
+                        trade = fake_trade()
+                        trade.order.quantity, trade.order.time_in_force = 10, tif
+                        trade.status.status, trade.status.order_quantity = "Cancelled", 0
+                        for name, value in (("deal_quantity", quantity), ("deals", deals)):
+                            if value is missing:
+                                delattr(trade.status, name)
+                            else:
+                                setattr(trade.status, name, value)
+                        wire = self.broker._trade_to_wire(trade, is_us=False)
+                        status = wire["trade"]["status"]
+                        verified = quantity == 0 or deals == []
+                        for source in (wire, status):
+                            self.assertEqual(source["status"], "Cancelled" if verified else "Unknown")
+                            self.assertEqual(source.get("unverified_cancel", False), not verified)
+                        if not verified:
+                            self.assertEqual(status["raw_status"], "Cancelled")
+
+    def test_r29_tw_autocancel_needs_no_fills_and_explicit_zero_remaining(self):
+        for tif in ("IOC", "FOK"):
+            for state, dealt, remaining, cancelled, expected in (
+                    ("Cancelled", 3, 0, None, False), ("Cancelled", 3, 0, 0, False),
+                    ("Cancelled", 0, None, None, False), ("Cancelled", 0, 1, 0, False),
+                    ("Expired", 0, 0, None, False), ("Cancelled", 0, 0, None, True),
+                    ("Cancelled", 0, "0.00", 0, True), ("Cancelled", 3, 0, 7, True)):
+                with self.subTest(tif=tif, state=state, dealt=dealt, remaining=remaining, cancelled=cancelled):
+                    t = fake_trade()
+                    t.order.quantity, t.order.time_in_force = 10, tif
+                    t.status.status, t.status.deal_quantity = state, dealt
+                    if remaining is None:
+                        del t.status.order_quantity
+                    else:
+                        t.status.order_quantity = remaining
+                    if cancelled is None:
+                        del t.status.cancel_quantity
+                    else:
+                        t.status.cancel_quantity = cancelled
+                    wire = self.broker._trade_to_wire(t, is_us=False)
+                    status = wire["trade"]["status"]
+                    self.assertEqual(wire["status"], state if expected else "Unknown")
+                    self.assertEqual(status["status"], wire["status"])
+                    self.assertEqual(bool(wire.get("unverified_cancel")), not expected)
+                    self.assertEqual(bool(status.get("unverified_cancel")), not expected)
+                    self.assertEqual(wire["deal_quantity"], dealt)
+                    if not expected:
+                        self.assertEqual(status["raw_status"], state)
+
+    def test_r29_autocancel_cannot_ignore_deals_or_borrow_a_top_level_zero(self):
+        t = fake_trade(deals=[FakeDeal("one", D("100"), 3, 17)])
+        t.order.quantity, t.order.time_in_force = 10, "IOC"
+        t.status.status, t.status.deal_quantity, t.status.order_quantity = "Cancelled", 0, 0
+        self.assertTrue(self.broker._trade_to_wire(t, is_us=False)["unverified_cancel"])
+        t.status.deals = []
+        wire = self.broker._trade_to_wire(t, is_us=False)
+        self.assertEqual(wire["status"], "Cancelled")
+        del wire["trade"]["status"]["order_quantity"]
+        self.assertTrue(self.broker._enforce_cancel_evidence_on_wire(wire, False)["unverified_cancel"])
+
+    def test_r28_hour_only_offsets_match_the_same_utc_deal(self):
+        base = {"seq": "one", "quantity": 1, "price": "100", "ts": "2026-12-15T15:00:00Z"}
+        for alias in ("2026-12-15T10:00:00-05", "2026-12-15T10:00:00-0500",
+                      "2026-12-15T10:00:00-05:00", "2026-12-16T00:00:00+09"):
+            with self.subTest(alias=alias):
+                self.assertEqual(self.broker._norm_deal_ts_ms(alias), "1797346800000")
+                for us in (False, True):
+                    wire = self.broker._trade_to_wire(fake_trade(deals=[base, dict(base, ts=alias)]), is_us=us)
+                    self.assertFalse(wire.get("deal_conflict"))
+                    self.assertEqual(wire["priced_filled_qty"], "1")
+        for invalid in ("-5", "-24", "+0x", "+010"):
+            self.assertIsNone(self.broker._iso_epoch_ms("2026-12-15T10:00:00" + invalid, require_zone=True))
+
+    def test_r27_duplicate_deal_timestamps_compare_the_utc_instant(self):
+        for us in (False, True):
+            base = {"seq": "one", "quantity": 1, "price": "100", "ts": "2026-12-15T15:00:00.123Z"}
+            for alias in ("2026-12-15T10:00:00.123-05:00", "2026-12-16T00:00:00.123000+0900",
+                          1797346800123, "1797346800.123"):
+                with self.subTest(us=us, alias=alias):
+                    t = fake_trade(deals=[base, dict(base, ts=alias)])
+                    wire = self.broker._trade_to_wire(t, is_us=us)
+                    self.assertFalse(wire.get("deal_conflict"))
+                    self.assertEqual(wire["priced_filled_qty"], "1")
+                    self.assertEqual(wire["trade"]["status"]["deals"][0]["ts"], base["ts"])
+            t = fake_trade(deals=[base, dict(base, ts="2026-12-15T10:00:00.124-05:00")])
+            self.assertTrue(self.broker._trade_to_wire(t, is_us=us)["deal_conflict"])
+
+    def test_r26_preserve_price_evidence_and_quantity_for_the_checked_cancel(self):
+        for us in (False, True):
+            t = fake_trade(deals=[FakeDeal("A", D("99"), 2, 1733272862), FakeDeal("B", D("102"), 1, 1733272863)])
+            t.order.quantity = t.status.order_quantity = 10
+            t.status.deal_quantity, t.status.avg_price = 3, D("101")
+            wire = self.broker._trade_to_wire(t, is_us=us)
+            assert_no_floats(self, wire)
+            status = wire["trade"]["status"]
+            self.assertEqual(status["avg_price"], "101")
+            self.assertEqual([(d["seq"], d["quantity"], d["price"]) for d in status["deals"]],
+                             [("A", 2, "99"), ("B", 1, "102")])
+            for src in (wire, status):
+                self.assertEqual(src["deal_quantity"], 3)
+                self.assertEqual(src["priced_filled_qty"], "3")
+                self.assertFalse(src.get("deal_conflict"))
+                self.assertFalse(src.get("deal_data_anomaly"))
+                self.assertFalse(src.get("unverified_cancel"))
+            # A genuine quantity contradiction must remain visible even with disagreeing averages.
+            t.order.avg_price = D("100")
+            t.status.cancel_quantity = 8
+            bad = self.broker._trade_to_wire(t, is_us=us)
+            for src in (bad, bad["trade"]["status"]):
+                self.assertTrue(src["price_conflict"])
+                self.assertTrue(src["deal_conflict"])
+                self.assertTrue(src["deal_data_anomaly"])
+                self.assertTrue(src["unverified_cancel"])
+                self.assertNotIn("priced_filled_qty", src)
+
+    def test_r26_retransmissions_keep_original_timestamps_for_independent_validation(self):
+        for us in (False, True):
+            for first in (None, 1733272862):
+                for last in (1733272862000, 1733272862000000, 1733272862000000000):
+                    t = fake_trade(deals=[FakeDeal("A", D("100"), 1, first), FakeDeal("A", D("100"), 1, last)])
+                    t.status.avg_price = D("100")
+                    wire = self.broker._trade_to_wire(t, is_us=us)
+                    self.assertEqual(wire["status"], "PartFilled")
+                    self.assertFalse(wire.get("deal_conflict"))
+                    self.assertEqual(wire["priced_filled_qty"], "1")
+                    self.assertEqual([d.get("ts") for d in wire["trade"]["status"]["deals"]], [first, last])
+
+    def test_r26_weighted_average_dispute_is_a_price_lock_without_a_quantity_conflict(self):
+        for us in (False, True):
+            t = fake_trade(deals=[FakeDeal("A", D("99"), 2, 1733272862), FakeDeal("B", D("102"), 1, 1733272863)])
+            t.order.quantity = t.status.order_quantity = 10
+            t.status.deal_quantity = 3
+            t.status.avg_price = D("101")
+            wire = self.broker._trade_to_wire(t, is_us=us)
+            assert_no_floats(self, wire)
+            for src in (wire, wire["trade"]["status"]):
+                self.assertEqual(src["status"], "Unknown")
+                self.assertTrue(src["price_conflict"])
+                self.assertTrue(src["unproven_working"])
+                self.assertEqual(src["deal_quantity"], 3)
+                self.assertEqual(src["priced_filled_qty"], "3")
+                for flag in ("deal_conflict", "deal_data_anomaly", "identity_conflict", "unverified_cancel"):
+                    self.assertFalse(src.get(flag))
+            self.assertEqual(wire["trade"]["status"]["raw_status"], "PartFilled")
+            t.status.avg_price = D("100")
+            good = self.broker._trade_to_wire(t, is_us=us)
+            self.assertEqual(good["status"], "PartFilled")
+            self.assertFalse(good.get("price_conflict"))
+            t.order.avg_price = D("101")
+            divergent = self.broker._trade_to_wire(t, is_us=us)
+            self.assertTrue(divergent["price_conflict"])
+            self.assertFalse(divergent.get("deal_conflict"))
+
+    def test_r26_only_complete_breakdowns_can_dispute_the_average_at_sdk_precision(self):
+        t = fake_trade(deals=[FakeDeal("A", D("100"), 2, 1733272862), FakeDeal("B", D("101"), 1, 1733272863)])
+        t.order.quantity = t.status.order_quantity = 10
+        t.status.deal_quantity = 3
+        t.status.avg_price = D("100.333333")
+        self.assertFalse(self.broker._trade_to_wire(t, is_us=True).get("price_conflict"))
+        self.assertTrue(self.broker._trade_to_wire(t, is_us=False)["price_conflict"])
+        t.status.avg_price = D("100.33333333")
+        self.assertFalse(self.broker._trade_to_wire(t, is_us=False).get("price_conflict"))
+        for cumulative in (2, 4):
+            t.status.deal_quantity, t.status.avg_price = cumulative, D("99")
+            self.assertFalse(self.broker._trade_to_wire(t, is_us=True).get("price_conflict"))
+
+    def test_r26_same_sequence_rejects_a_time_change_but_allows_timestamp_backfill(self):
+        for us in (False, True):
+            for first in (None, 1733272862):
+                a = {"seq": 0, "quantity": 2, "price": 99, "ts": first}
+                b = {"seq": "B", "quantity": 1, "price": 102, "ts": 1733272863}
+                same = {"seqno": "0", "quantity": 2, "price": 99, "ts": 1733272862000000000}
+                t = fake_trade(deals=[a, b, same, dict(a, ts=1733272864)])
+                t.order.quantity = t.status.order_quantity = 10
+                t.status.deal_quantity, t.status.avg_price = 3, D("100")
+                wire = self.broker._trade_to_wire(t, is_us=us)
+                for src in (wire, wire["trade"]["status"]):
+                    self.assertEqual(src["status"], "Unknown")
+                    self.assertTrue(src["deal_data_anomaly"])
+                    self.assertTrue(src["deal_conflict"])
+                    self.assertFalse(src.get("price_conflict"))
+                    self.assertNotIn("priced_filled_qty", src)
+                    self.assertEqual(src["deal_quantity"], 3)
+                t.status.deals = [a, b, same]
+                clean = self.broker._trade_to_wire(t, is_us=us)
+                self.assertFalse(clean.get("deal_conflict"))
+                self.assertEqual(clean["priced_filled_qty"], "3")
+                self.assertEqual(clean["status"], "PartFilled")
+
+    def test_r26_cancel_preserves_the_price_dispute_without_tainting_a_clean_reply(self):
+        t = fake_trade(deals=[FakeDeal("A", D("100"), 3, 1733272862)])
+        t.order.quantity = t.status.order_quantity = 10
+        t.order.account = self.api.stock_account
+        t.status.deal_quantity, t.status.avg_price = 3, D("101")
+        self.api.trades = [t]
+
+        def cancel(row, timeout):
+            self.api.cancel_calls.append((row, timeout))
+            row.status.status, row.status.cancel_quantity, row.status.avg_price = "Cancelled", 7, D("100")
+            return row
+
+        self.api.cancel_order = cancel
+        reply = self.broker.order_cancel({"session_id": self.sid, "order_id": "ab12"})
+        self.assertEqual(len(self.api.cancel_calls), 1)
+        self.assertTrue(reply["cancel_dispatched"])
+        self.assertEqual(reply["status"], "Cancelled")
+        self.assertTrue(reply["cancel_evidence"]["price_conflict"])
+        self.assertFalse(reply["cancel_evidence"].get("deal_conflict"))
+        for flag in ("price_conflict", "deal_conflict", "unverified_cancel", "cancel_evidence_conflict"):
+            self.assertFalse(reply.get(flag))
+
+    def test_r21_duplicate_deals_never_raise_the_cumulative_floor_and_clean_poll_recovers(self):
+        for is_us, qty in ((False, 4), (True, 4), (True, D("4.5"))):
+            for explicit in (True, False):
+                with self.subTest(is_us=is_us, qty=qty, explicit=explicit):
+                    deal = {"price": D("100"), "quantity": qty}
+                    t = fake_trade(deals=[deal, dict(deal)])
+                    t.order.quantity = t.status.order_quantity = 10
+                    t.status.deal_quantity = qty if explicit else None
+                    t.status.avg_price = D("100")
+                    w = self.broker._trade_to_wire(t, is_us=is_us)
+                    self.assertEqual(len(w["trade"]["status"]["deals"]), 2)
+                    for src in (w, w["trade"]["status"]):
+                        self.assertEqual(src["status"], "Unknown")
+                        for flag in ("deal_conflict", "deal_data_anomaly", "unproven_working"):
+                            self.assertTrue(src[flag])
+                        self.assertFalse(src.get("unverified_cancel"))
+                        self.assertFalse(src.get("cancel_evidence_conflict"))
+                        # deal_quantity is the wire's exact cumulative quantity, in broker units.
+                        self.assertEqual(D(src.get("deal_quantity") or 0), qty if explicit else 0)
+                        self.assertNotIn("priced_filled_qty", src)
+                    if explicit:
+                        self.assertNotEqual(w["trade"]["status"].get("status_detail"), "partial_without_fill")
+                    assert_no_floats(self, w)
+
+                    t.status.deals, t.status.deal_quantity = [deal], qty
+                    good = self.broker._trade_to_wire(t, is_us=is_us)
+                    for src in (good, good["trade"]["status"]):
+                        self.assertEqual(src["status"], "PartFilled")
+                        self.assertEqual(D(src["deal_quantity"]), qty)
+                        self.assertEqual(D(src["priced_filled_qty"]), qty)
+                        for flag in ("deal_conflict", "deal_data_anomaly", "unproven_working", "unverified_cancel"):
+                            self.assertFalse(src.get(flag))
+                    t.status.status, t.status.cancel_quantity = "Cancelled", 10 - qty
+                    done = self.broker._trade_to_wire(t, is_us=is_us)
+                    self.assertEqual(done["status"], "Cancelled")
+                    self.assertFalse(done.get("unverified_cancel"))
+                    self.assertEqual(D(done["cancel_quantity"]) + D(done["deal_quantity"]), 10)
+
+    def test_r21_anonymous_excess_and_corrupt_sequences_are_distinct_from_proven_fills(self):
+        deal = {"price": 100, "quantity": 4}
+        for rows in ([deal, dict(deal, seq="A")], [deal, dict(deal, price=99)],
+                     [dict(deal, seq="A"), dict(deal, seq="B"), dict(deal, seq="B", price=99)]):
+            t = fake_trade(deals=rows)
+            t.order.quantity = t.status.order_quantity = 10
+            t.status.deal_quantity = 4
+            w = self.broker._trade_to_wire(t, is_us=True)
+            self.assertTrue(w["deal_data_anomaly"])
+            self.assertTrue(w["deal_conflict"])
+            self.assertEqual(w["deal_quantity"], 4)
+            self.assertNotIn("priced_filled_qty", w)
+        t.status.deals = [deal, dict(deal)]
+        t.status.deal_quantity = 8
+        good = self.broker._trade_to_wire(t, is_us=True)
+        self.assertEqual(good["priced_filled_qty"], "8")
+        self.assertFalse(good.get("deal_conflict"))
+        t.status.deal_quantity = 4
+        t.status.deals = [dict(deal, seq=0), dict(deal, seqno=0)]
+        self.assertEqual(self.broker._trade_to_wire(t, is_us=True)["priced_filled_qty"], "4")
+
+    def test_r21_unsent_check_with_bad_deals_does_not_imply_cancel_ambiguity(self):
+        t = fake_trade(deals=[{"quantity": 1, "price": 100}] * 2)
+        wire = {"trade": sc_mod.trade_to_slim_wire(t), "cancel_dispatched": False, "cancel_verified": False}
+        observed = self.broker._enforce_cancel_evidence_on_wire(wire, False)
+        self.assertTrue(observed["deal_data_anomaly"])
+        self.assertEqual(observed["trade"]["status"]["deal_quantity"], 1)
+        self.assertFalse(observed.get("unverified_cancel"))
+        self.assertFalse(observed.get("cancel_evidence_conflict"))
+
+    def test_r19_unpriced_deal_vetoes_stale_average_until_same_sequence_backfill(self):
+        for is_us in (False, True):
+            for cumulative in (None, 0, 1, 2):
+                for missing in ({}, {"price": None}, {"price": 0}):
+                    with self.subTest(is_us=is_us, cumulative=cumulative, missing=missing):
+                        t = fake_trade(deals=[{"seq": "A", "quantity": 1, "price": D("90")},
+                                              {"seqno": "B", "quantity": 1, **missing}])
+                        t.status.deal_quantity = cumulative
+                        t.status.avg_price = D("90")
+                        w = self.broker._trade_to_wire(t, is_us=is_us)
+                        status = w["trade"]["status"]
+                        self.assertEqual(w["status"], "PartFilled")
+                        self.assertEqual(w["deal_quantity"], cumulative)
+                        self.assertEqual(status["raw_avg_price"], "90")
+                        self.assertNotIn("avg_price", status)
+                        self.assertFalse(w.get("deal_conflict"))
+                        self.assertFalse(w.get("unverified_cancel"))
+                        self.assertEqual(status["deals"][1]["seqno"], "B")
+                        for src in (status, w):
+                            self.assertTrue(src["unpriced_deals_present"])
+                            self.assertEqual(src["priced_filled_qty"], "1")
+                            self.assertEqual((src["deal_min_price"], src["deal_max_price"]), ("90", "90"))
+                        t.status.deals = status["deals"] + [{"seq": "B", "quantity": 1, "price": D("100")}]
+                        t.status.avg_price = D("95")
+                        fixed = self.broker._trade_to_wire(t, is_us=is_us)
+                        self.assertEqual(fixed["priced_filled_qty"], "2")
+                        self.assertEqual(fixed["deal_max_price"], "100")
+                        self.assertEqual(fixed["trade"]["status"]["avg_price"], "95")
+                        self.assertFalse(fixed.get("unpriced_deals_present"))
+                        assert_no_floats(self, fixed)
+
+        t = fake_trade(deals=[{"seq": "A", "quantity": "0.5", "price": D("90")},
+                              {"seq": "B", "quantity": "0.25"}])
+        t.status.deal_quantity, t.status.avg_price = D("0.75"), D("90")
+        t.status.status, t.status.cancel_quantity = "Cancelled", D("2.25")
+        w = self.broker._trade_to_wire(t, is_us=True)
+        self.assertEqual(w["priced_filled_qty"], "0.5")
+        self.assertTrue(w["unpriced_deals_present"])
+        self.assertTrue(w["unverified_cancel"])
+        self.assertEqual(w["status"], "Unknown")
+
+        t = fake_trade(deals=[{"seqno": "B"}])
+        t.status.avg_price = D("90")
+        w = self.broker._trade_to_wire(t, is_us=False)
+        self.assertTrue(w["deal_data_anomaly"])
+        self.assertTrue(w["unpriced_deals_present"])
+        self.assertNotIn("avg_price", w["trade"]["status"])
+        self.assertFalse(w.get("unverified_cancel"))
+
+    def test_r19_price_observations_do_not_inherit_prior_transition_or_wire_conflicts(self):
+        for prices in (("100", "99", "99", "99"), ("100", "99", "100", "99")):
+            t = fake_trade()
+            snapshots = []
+            for price in prices:
+                t.status.avg_price = D(price)
+                t.status.deals = [FakeDeal("A", D(price), 1, 1)]
+                snapshots.append(self.broker._trade_to_wire(t, is_us=False))
+            self.assertEqual(tuple(w["trade"]["status"]["avg_price"] for w in snapshots), prices)
+            for w, price in zip(snapshots, prices):
+                self.assertFalse(w.get("price_conflict"))
+                self.assertEqual(w["deal_min_price"], price)
+                self.assertEqual(w["deal_max_price"], price)
+            t.order.avg_price = D("101")
+            self.assertTrue(self.broker._trade_to_wire(t, is_us=False)["price_conflict"])
+            del t.order.avg_price
+            self.assertFalse(self.broker._trade_to_wire(t, is_us=False).get("price_conflict"))
+
+    def test_r19_unordered_limit_violations_survive_exact_wire_serialization(self):
+        for low, high in (("99", "101"), ("99.99999999", "100.00000001")):
+            for action in ("Buy", "Sell"):
+                t = fake_trade(deals=[{"quantity": 5, "price": D(high), "ts": 1733272862},
+                                      {"quantity": 5, "price": D(low)}])
+                t.order.action, t.order.price, t.order.quantity = action, D("100"), 10
+                t.status.status, t.status.deal_quantity, t.status.avg_price = "Filled", 10, D("100")
+                w = self.broker._trade_to_wire(t, is_us=True)
+                self.assertEqual(w["status"], "Filled")
+                for src in (w, w["trade"]["status"]):
+                    self.assertEqual(src["deal_min_price"], low)
+                    self.assertEqual(src["deal_max_price"], high)
+                    self.assertEqual(src["priced_filled_qty"], "10")
+                assert_no_floats(self, w)
+
+    def test_r19_undated_rejection_and_reused_id_remain_distinct_observations(self):
+        t = fake_trade()
+        del t.status.order_datetime
+        t.status.status, t.status.deal_quantity = "Rejected", 0
+        refused = self.broker._trade_to_wire(t, is_us=False)
+        t.status.status, t.order.action = "Submitted", "Sell"
+        reused = self.broker._trade_to_wire(t, is_us=False)
+        self.assertEqual(refused["order_id"], reused["order_id"])
+        self.assertEqual((refused["status"], reused["status"]), ("Rejected", "Submitted"))
+        self.assertNotEqual(refused["trade"]["order"]["action"], reused["trade"]["order"]["action"])
+        for w in (refused, reused):
+            self.assertNotIn("trade_date", w["trade"]["order"])
+            self.assertNotIn("order_datetime", w["trade"]["status"])
+            self.assertFalse(w.get("identity_conflict"))
+
+    def test_r19_malformed_working_deals_do_not_create_cancel_locks_and_clear_on_next_poll(self):
+        for is_us in (False, True):
+            for broken in (123, [None], [{"quantity": "bad"}], [{"quantity": 1, "price": "-1"}],
+                           [{"quantity": 1, "price": "99.000000001"}]):
+                t = fake_trade()
+                t.status.deal_quantity = 0
+                t.status.deals = broken
+                for token in ("Submitted", "Working", "PartFilled", "PendingCancel", "Cancelled", "Expired"):
+                    with self.subTest(token=token, broken=broken):
+                        t.status.status = token
+                        w = self.broker._trade_to_wire(t, is_us=is_us)
+                        self.assertEqual(w["status"], "Unknown")
+                        self.assertEqual(w["trade"]["status"]["raw_status"], token)
+                        for src in (w, w["trade"]["status"]):
+                            self.assertTrue(src["deal_data_anomaly"])
+                            self.assertTrue(src["deal_conflict"])
+                            self.assertTrue(src["unproven_working"])
+                            self.assertEqual(bool(src.get("unverified_cancel")), token in ("PendingCancel", "Cancelled", "Expired"))
+                t.status.status, t.status.deals = "Submitted", []
+                good = self.broker._trade_to_wire(t, is_us=is_us)
+                self.assertEqual(good["status"], "Submitted")
+                for key in ("deal_data_anomaly", "deal_conflict", "unverified_cancel", "unproven_working"):
+                    self.assertFalse(good.get(key))
+                    self.assertFalse(good["trade"]["status"].get(key))
+
+        def corrupt_after_dispatch(trade, timeout):
+            trade.status.status, trade.status.deals = "Submitted", [{"quantity": "bad"}]
+            return trade
+
+        self.api.cancel_order = corrupt_after_dispatch
+        result = self.broker.order_cancel({"session_id": self.sid, "order_id": "ab12"})
+        self.assertTrue(result["cancel_dispatched"])
+        self.assertTrue(result["deal_data_anomaly"])
+        self.assertTrue(result["unverified_cancel"])
+
+    def test_r18_averages_keep_full_precision_in_slim_trade_and_cancel_snapshots(self):
+        for is_us in (False, True):
+            for avg in ("100.00001", "99.99999", "100.00000001"):
+                for n in (0, 1, 2):
+                    t = fake_trade(deals=[FakeDeal(str(i), D(avg), 1, i) for i in range(n)])
+                    t.status.deal_quantity = 2
+                    t.status.avg_price = D(avg)
+                    w = self.broker._trade_to_wire(t, is_us=is_us)
+                    self.assertEqual(w["trade"]["status"]["avg_price"], avg)
+                    self.assertEqual(w["status"], "PartFilled")
+                    assert_no_floats(self, w)
+                for source in (t.order, t):
+                    source.avg_price = D("100")
+                    w = self.broker._trade_to_wire(t, is_us=is_us)
+                    self.assertTrue(w["price_conflict"])
+                    self.assertEqual(w["status"], "Unknown")
+                    del source.avg_price
+        t = fake_trade()
+        t.order.account = self.api.stock_account
+        t.status.avg_price = D("100.0000")
+        self.api.trades = [t]
+
+        def cancel(row, timeout):
+            row.status.avg_price = D("100.00004")
+            return row
+
+        self.api.cancel_order = cancel
+        reply = self.broker.order_cancel({"session_id": self.sid, "order_id": "ab12"})
+        self.assertEqual(reply["cancel_evidence"]["trade"]["status"]["avg_price"], "100")
+        self.assertEqual(reply["trade"]["status"]["avg_price"], "100.00004")
+
+    def test_r18_partial_requires_real_execution_including_fractional_or_lagging_cumulative(self):
+        for is_us in (False, True):
+            for token in ("PartFilled", "PartiallyFilled", "Status.Part_Filled"):
+                t = fake_trade()
+                t.status.status, t.status.deal_quantity = token, 0
+                for wrapped in (False, True):
+                    if wrapped:
+                        t.status.status, t.status.raw_status = "Submitted", token
+                    w = self.broker._trade_to_wire(t, is_us=is_us)
+                    self.assertEqual(w["status"], "Unknown")
+                    self.assertEqual(w["trade"]["status"]["raw_status"], token)
+                    self.assertEqual(w["trade"]["status"]["status_detail"], "partial_without_fill")
+                    self.assertFalse(w.get("deal_conflict"))
+                    self.assertFalse(w.get("unverified_cancel"))
+                    self.assertTrue(w["unproven_working"])
+                t.status.deal_quantity = -1
+                malformed = self.broker._trade_to_wire(t, is_us=is_us)
+                self.assertTrue(malformed["deal_conflict"])
+                self.assertTrue(malformed["deal_data_anomaly"])
+                self.assertFalse(malformed.get("unverified_cancel"))
+                t.status.status = token
+                for qty in ((1, D("0.5")) if is_us else (1,)):
+                    for deals_only in (False, True):
+                        t.status.deals = [FakeDeal("A", D("100.00"), qty, 1)] if deals_only else []
+                        t.status.deal_quantity = 0 if deals_only else qty
+                        w = self.broker._trade_to_wire(t, is_us=is_us)
+                        self.assertEqual(w["status"], token)
+                        self.assertFalse(w.get("deal_conflict"))
+                        self.assertFalse(w.get("unproven_working"))
+
+    def test_r18_order_echo_checks_identity_kind_and_tif_without_inventing_missing_terms(self):
+        self.broker.sessions[self.sid].us_account = FakeOrderObj(account_type="H", broker_id="mock", account_id="mock")
+        self.api.contracts = types.SimpleNamespace(get=lambda code, **kw: FakeContract(code))
+        for is_us in (False, True):
+            params = order_params(self.sid, quantity=3)
+            if is_us:
+                params.update(account="us", code="AAPL", time_in_force="ATC")
+                del params["order_lot"], params["order_cond"]
+            for state in ("PartFilled", "Rejected"):
+                t = fake_trade()
+                t.status.status = state
+                t.status.deal_quantity = 1 if state == "PartFilled" else 0
+                t.contract.code = "aapl" if is_us else "2330.tw"
+                t.order.action = "b"
+                t.order.price_type = "lmt"
+                t.order.time_in_force = "atc" if is_us else "day"
+                t.order.order_type = "OrderType.ATC" if is_us else "ROD"
+                self.api.place_order = lambda *a, **kw: t
+                self.assertEqual(self.broker.order_place(params)["status"], state)
+                for obj, key, value in ((t.contract, "code", "OTHER"), (t.order, "action", "Sell"),
+                                        (t.order, "quantity", 2), (t.order, "price_type", "MKT"),
+                                        (t.order, "order_type", "MKT"), (t.order, "time_in_force", "DAY" if is_us else "IOC"),
+                                        (t.order, "tif", "FOK"), (t.order, "price_type", 42)):
+                    with self.subTest(is_us=is_us, state=state, key=key):
+                        with patch.object(obj, key, value, create=True):
+                            w = self.broker.order_place(params)
+                            self.assertEqual(w["order_id"], "ab12")
+                            self.assertEqual(w["status"], "Unknown")
+                            self.assertTrue(w["identity_conflict"])
+                            self.assertEqual(w["trade"]["status"]["raw_status"], state)
+                del t.order.order_type, t.order.price_type, t.order.time_in_force
+                self.assertEqual(self.broker.order_place(params)["status"], state)
+                t.order.order_type = "DAY" if is_us else "FOK"
+                self.assertEqual(self.broker.order_place(params)["status"], "Unknown")
+
+    def test_r17_cancel_freezes_live_fractional_evidence_before_mutation_or_timeout(self):
+        owner = FakeOrderObj(account_type="H", broker_id="mock", account_id="fixture")
+        self.broker.sessions[self.sid].us_account = owner
+        params = {"session_id": self.sid, "account": "us", "order_id": "ab12"}
+        for qty in ("0.5", "1.50000001"):
+            for error in (True, False):
+                trade = fake_trade(deals=[FakeDeal("d", D("100"), D(qty), 1733272862)])
+                trade.order.account = owner
+                trade.status.deal_quantity = D(qty)
+                trade.status.avg_price = D("100")
+                self.api.trades = [trade]
+
+                def cancel(row, timeout):
+                    row.status.avg_price = D("99")
+                    row.status.deals[0].price = D("99")
+                    if error:
+                        raise TimeoutError("no response")
+                    return row
+
+                self.api.cancel_order = cancel
+                if error:
+                    with self.assertRaises(sc_mod.RpcError) as ctx:
+                        self.broker.order_cancel(params)
+                    self.assertTrue(ctx.exception.data["outcome_unknown"])
+                    reply = ctx.exception.data["cancel_evidence"]
+                else:
+                    reply = self.broker.order_cancel(params)
+                self.assertEqual(reply["trade"]["status"]["avg_price"], "99")
+                original = reply["cancel_evidence"]["trade"]["status"]
+                self.assertEqual(original["deal_quantity"], qty)
+                self.assertEqual(original["avg_price"], "100")
+                self.assertEqual(original["deals"][0]["price"], "100")
+
+    def test_r17_first_fractional_fill_arrives_during_cancel_timeout(self):
+        owner = FakeOrderObj(account_type="H", broker_id="mock", account_id="fixture")
+        self.broker.sessions[self.sid].us_account = owner
+        trade = fake_trade(deals=[])
+        trade.order.account = owner
+        trade.status.deal_quantity = 0
+        self.api.trades = [trade]
+
+        def cancel(row, timeout):
+            row.status.deal_quantity = D("0.50000001")
+            row.status.avg_price = D("99")
+            raise TimeoutError("missing acknowledgement")
+
+        self.api.cancel_order = cancel
+        with self.assertRaises(sc_mod.RpcError) as ctx:
+            self.broker.order_cancel({"session_id": self.sid, "account": "us", "order_id": "ab12"})
+        data = ctx.exception.data
+        self.assertTrue(data["outcome_unknown"])
+        self.assertEqual(data["cancel_evidence"]["deal_quantity"], "0.50000001")
+
+    def test_r17_same_execution_at_two_prices_stays_quarantined(self):
+        trade = fake_trade(deals=[FakeDeal("d", D(p), 1, 1733272862) for p in ("100", "99")])
+        reply = self.broker._trade_to_wire(trade, is_us=False)
+        self.assertTrue(reply["price_conflict"])
+        self.assertTrue(reply["deal_conflict"])
+        self.assertEqual(reply["status"], "Unknown")
+
     def test_cancel_paths(self):
-        ok = self.broker.order_cancel({"session_id": self.sid, "order_id": "ab12", "timeout_ms": 900})
+        # This case expects a zero-duration lookup. Real scheduling delays consume the cancel budget.
+        with patch.object(sc_mod, "time") as clock:
+            clock.monotonic.return_value = 10
+            ok = self.broker.order_cancel({"session_id": self.sid, "order_id": "ab12", "timeout_ms": 900})
         self.assertEqual((ok["order_id"], self.api.cancel_calls[0][1]), ("ab12", 900))
         self.assertEqual(ok["trade"]["status"]["deals"][0]["price"], "2255.5")
         self.api.cancel_exc = TimeoutError("cancel timed out")
@@ -1246,7 +1928,9 @@ class ShioajiBrokerUnitTest(unittest.TestCase):
         self.api.cancel_exc, self.api.update_exc = None, ConnectionError("down")
         with self.assertRaises(sc_mod.RpcError) as ctx:  # not in list_trades -> update_status -> dropped link
             self.broker.order_cancel({"session_id": self.sid, "order_id": "zz99"})
-        self.assertEqual((ctx.exception.data["retryable"], ctx.exception.data["outcome_unknown"]), (False, True))
+        self.assertEqual((ctx.exception.data["retryable"], ctx.exception.data["outcome_unknown"]), (False, False))
+        self.assertIs(ctx.exception.data["cancel_dispatched"], False)
+        self.assertEqual(len(self.api.cancel_calls), 2)
         self.api.update_exc = None
         with self.assertRaises(sc_mod.RpcError) as ctx:
             self.broker.order_cancel({"session_id": self.sid, "order_id": "zz99"})
@@ -1275,8 +1959,10 @@ class ShioajiBrokerUnitTest(unittest.TestCase):
         full = json.dumps(sc_mod.to_wire(self.api.trades[0]))
         self.assertLess(len(json.dumps(trade)), len(full))
         self.assertNotIn("limit_up", json.dumps(trade))
-        for name, cls in (("order", "order"), ("status", "status")):
-            self.assertTrue(set(trade[name]) <= set(sc_mod.TRADE_WIRE_FIELDS[cls]) | {"account", "deals"}, name)
+        # Derived execution evidence is computed from allowlisted deals, never copied from SDK attributes.
+        self.assertEqual(set(trade["order"]) - set(sc_mod.TRADE_WIRE_FIELDS["order"]), {"account"})
+        self.assertEqual(set(trade["status"]) - set(sc_mod.TRADE_WIRE_FIELDS["status"]),
+                         {"deals", "priced_filled_qty", "deal_min_price", "deal_max_price"})
 
     def test_m3_p1_5_settlements_none_is_json_null(self):
         self.api.settlements = lambda acc: None
@@ -1440,6 +2126,633 @@ class ShioajiBrokerUnitTest(unittest.TestCase):
         before_invalid = len(self.stub.invalid)
         api.callbacks["us_tick"]()  # IndexError on empty args -> caught cleanly
         self.assertEqual(len(self.stub.invalid), before_invalid + 1)
+
+    def test_r9_06_cancel_disambiguation_timezone_single_candidate_and_lot(self):
+        """R9-06: US Taipei-vs-NY cross-day timezone conversion, single-candidate contradiction rejection, and exact TW lot scaling."""
+        # 1. Cross-day US timezone: old order is Taipei D 02:00+08:00 (= NY D-1 13:00-05:00),
+        #    new order is Taipei D+1 02:00+08:00 (= NY D 13:00-05:00). Requesting NY date D MUST select new order only!
+        us_acct = FakeOrderObj(account_type="H", broker_id="9A95", account_id="H-1")
+        tr_old = FakeOrderObj(
+            contract=FakeOrderObj(code="NVDA", exchange="NASDAQ"),
+            order=FakeOrderObj(id="REC-US", action="Buy", quantity=10, account=us_acct),
+            status=FakeOrderObj(status="Filled", order_datetime="2026-12-15 02:00:00+08:00"),
+            tag="old_ny_d_minus_1",
+        )
+        tr_new = FakeOrderObj(
+            contract=FakeOrderObj(code="NVDA", exchange="NASDAQ"),
+            order=FakeOrderObj(id="REC-US", action="Buy", quantity=10, account=us_acct),
+            status=FakeOrderObj(status="Submitted", order_datetime="2026-12-16 02:00:00+08:00"),
+            tag="new_ny_d",
+        )
+        self.api.trades = [tr_old, tr_new]
+        sess = self.broker._session({"session_id": self.sid})
+        picked = self.broker._find_trade(
+            sess, "REC-US", lambda fn, *a, **kw: fn(*a, **kw), want_acct=us_acct,
+            expected={"symbol": "NVDA", "action": "Buy", "quantity": 10, "order_date": "2026-12-15"},
+            final_check=True,
+        )
+        self.assertIs(picked, tr_new)
+
+        # 2. Single-candidate contradiction (stale cache only has old NY D-1 trade, or wrong symbol/lot): MUST NOT cancel!
+        self.api.trades = [tr_old]
+        self.assertIsNone(self.broker._find_trade(
+            sess, "REC-US", lambda fn, *a, **kw: fn(*a, **kw), want_acct=us_acct,
+            expected={"symbol": "NVDA", "action": "Buy", "quantity": 10, "order_date": "2026-12-15"},
+            final_check=False,
+        ))
+        with self.assertRaises(sc_mod.RpcError) as ctx_old:
+            self.broker._find_trade(
+                sess, "REC-US", lambda fn, *a, **kw: fn(*a, **kw), want_acct=us_acct,
+                expected={"symbol": "NVDA", "action": "Buy", "quantity": 10, "order_date": "2026-12-15"},
+                final_check=True,
+            )
+        self.assertTrue(ctx_old.exception.data.get("ambiguous"))
+
+        # 3. Exact TW lot scaling: Common qty=1 (=1000 shares) MUST reject odd-lot hint quantity=1, and accept quantity=1000!
+        tw_acct = FakeOrderObj(account_type="S", broker_id="9A95", account_id="S-1")
+        tr_common = FakeOrderObj(
+            contract=FakeOrderObj(code="2330", exchange="TSE"),
+            order=FakeOrderObj(id="TW-LOT", action="Buy", quantity=1, order_lot="Common", account=tw_acct),
+            status=FakeOrderObj(status="Submitted", order_datetime="2026-12-15 09:30:00"),
+        )
+        self.api.trades = [tr_common]
+        with self.assertRaises(sc_mod.RpcError) as ctx_lot:
+            self.broker._find_trade(
+                sess, "TW-LOT", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_acct,
+                expected={"symbol": "2330", "action": "Buy", "quantity": 1, "order_date": "2026-12-15"},
+                final_check=True,
+            )
+        self.assertTrue(ctx_lot.exception.data.get("ambiguous"))
+        self.assertIs(self.broker._find_trade(
+            sess, "TW-LOT", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_acct,
+            expected={"symbol": "2330", "action": "Buy", "quantity": 1000, "order_date": "2026-12-15"},
+            final_check=True,
+        ), tr_common)
+
+    def test_r10_09_ag_r10_p1_1_decimal_qty_string_qty_action_alias_enum_and_zero_price_unseq(self):
+        """AG-R10-P1-1 + R10-09: Decimal US qty, string TW qty, B/S action aliases, Enum AccountType, trade_date fallback & zero-price unseq."""
+        from decimal import Decimal
+        import enum
+
+        class FakeAcctType(enum.Enum):
+            Intl = "H"
+            Stock = "S"
+
+        class FakeOrderObj:
+            def __init__(self, **kw):
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+        sess = self.broker._session({"session_id": self.sid})
+
+        # 1. AG-R10-P1-1 (P1): Shioaji 1.8.1 US OrderResult.quantity is Decimal! Mismatch Decimal("100") vs 5 MUST reject!
+        us_enum_acct = FakeOrderObj(account_type=FakeAcctType.Intl, broker_id="9A95", account_id="H-1")
+        tr_us_wrong = FakeOrderObj(
+            contract=FakeOrderObj(code="NVDA", exchange="NASDAQ"),
+            order=FakeOrderObj(id="U-DEC", action="B", quantity=Decimal("100"), trade_date="20261214", account=us_enum_acct),
+            status=FakeOrderObj(status="Submitted", order_datetime=None),
+        )
+        self.api.trades = [tr_us_wrong]
+        with self.assertRaises(sc_mod.RpcError) as ctx_dec:
+            self.broker._find_trade(
+                sess, "U-DEC", lambda fn, *a, **kw: fn(*a, **kw), want_acct=us_enum_acct,
+                expected={"symbol": "NVDA", "action": "Buy", "quantity": 5, "order_date": "2026-12-14"},
+                final_check=True, is_us=True,
+            )
+        self.assertTrue(ctx_dec.exception.data.get("ambiguous"))
+        # Matching Decimal("100") + action alias "B" + Enum AccountType + order.trade_date fallback "20261214" MUST succeed!
+        self.assertIs(self.broker._find_trade(
+            sess, "U-DEC", lambda fn, *a, **kw: fn(*a, **kw), want_acct=us_enum_acct,
+            expected={"symbol": "NVDA", "action": "Buy", "quantity": 100, "order_date": "2026-12-14"},
+            final_check=True, is_us=True,
+        ), tr_us_wrong)
+        # Wrong date against order.trade_date fallback MUST reject!
+        with self.assertRaises(sc_mod.RpcError) as ctx_td:
+            self.broker._find_trade(
+                sess, "U-DEC", lambda fn, *a, **kw: fn(*a, **kw), want_acct=us_enum_acct,
+                expected={"symbol": "NVDA", "action": "Buy", "quantity": 100, "order_date": "2026-12-15"},
+                final_check=True, is_us=True,
+            )
+        self.assertTrue(ctx_td.exception.data.get("ambiguous"))
+
+        # 2. R10-09: TW string quantity "2" on Common (=2000 shares) MUST reject expected 1000, accept 2000; garbage qty rejects!
+        tw_enum_acct = FakeOrderObj(account_type=FakeAcctType.Stock, broker_id="9A95", account_id="S-1")
+        tr_tw_str = FakeOrderObj(
+            contract=FakeOrderObj(code="2330", exchange="TSE"),
+            order=FakeOrderObj(id="TW-STR", action="S", quantity="2", order_lot="Common", account=tw_enum_acct),
+            status=FakeOrderObj(status="Submitted", order_datetime="2026-12-15 09:30:00"),
+        )
+        self.api.trades = [tr_tw_str]
+        with self.assertRaises(sc_mod.RpcError) as ctx_s1:
+            self.broker._find_trade(
+                sess, "TW-STR", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_enum_acct,
+                expected={"symbol": "2330", "action": "Sell", "quantity": 1000, "order_date": "2026-12-15"},
+                final_check=True, is_us=False,
+            )
+        self.assertTrue(ctx_s1.exception.data.get("ambiguous"))
+        self.assertIs(self.broker._find_trade(
+            sess, "TW-STR", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_enum_acct,
+            expected={"symbol": "2330", "action": "Sell", "quantity": 2000, "order_date": "2026-12-15"},
+            final_check=True, is_us=False,
+        ), tr_tw_str)
+
+        # 3. _enforce_cancel_evidence_on_wire: null deal_quantity + unsequenced zero-price backfill [5@0, 5@100] -> quarantine!
+        wire_dup = {
+            "order_id": "Z1",
+            "status": "Cancelled",
+            "deal_quantity": None,
+            "cancel_quantity": 0,
+            "trade": {
+                "order": {"id": "Z1", "quantity": 10},
+                "status": {
+                    "status": "Cancelled",
+                    "deal_quantity": None,
+                    "cancel_quantity": 0,
+                    "deals": [
+                        {"seq": "", "quantity": 5, "price": 0, "ts": 1000},
+                        {"seq": "", "quantity": 5, "price": 100, "ts": 1000},
+                    ],
+                },
+            },
+        }
+        out = sc_mod.ShioajiBroker._enforce_cancel_evidence_on_wire(wire_dup, True)
+        self.assertTrue(out.get("unverified_cancel"))
+        self.assertEqual(out.get("status"), "Unknown")
+
+    def test_r11_wave13_acct_type_tw_fallback_date_undated_and_explicit_dq_deals(self):
+        """R11-07 + R11-10 + R11-11 + NEW-R11-P2-3 + NEW-R11-P3-3: raw INTL/STOCK canonicalization, TW fallback trade_date,
+        undated rejection on final_check=False & multi-candidate ambiguity, and explicit deal_quantity + mixed-unit deals[]!"""
+        class FakeObj:
+            def __init__(self, **kw):
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+        sess = self.broker._session({"session_id": self.sid})
+
+        # 1. R11-10: raw INTL/SUBBROKERAGE/US -> "H" and STOCK/TW -> "S" in BOTH trade_to_slim_wire & _trade_to_wire!
+        for raw_at, want_at in [("INTL", "H"), ("SUBBROKERAGE", "H"), ("US", "H"), ("STOCK", "S"), ("TW", "S")]:
+            tr = FakeObj(
+                contract=FakeObj(code="NVDA" if want_at == "H" else "2330", exchange="NASDAQ" if want_at == "H" else "TSE"),
+                order=FakeObj(
+                    id="AT-1", action="Buy", quantity=10, price=100,
+                    account=FakeObj(account_type=raw_at, broker_id="9A95", account_id="A1"),
+                ),
+                status=FakeObj(status="Submitted", order_datetime="2026-12-15 09:30:00", deal_quantity=0, cancel_quantity=0),
+            )
+            slim = sc_mod.trade_to_slim_wire(tr)
+            full = self.broker._trade_to_wire(tr, is_us=(want_at == "H"))
+            self.assertEqual(slim["order"]["account"]["account_type"], want_at)
+            self.assertEqual(full["trade"]["order"]["account"]["account_type"], want_at)
+            self.assertEqual(sc_mod._canonical_acct_type(tr.order.account), want_at)
+
+        # 2. R11-07 + NEW-R11-P2-3: TW fallback-only order.trade_date (with order_datetime=None) matches right day & rejects wrong day!
+        tw_acct = FakeObj(account_type="STOCK", broker_id="9A95", account_id="S-1")
+        tr_tw_td = FakeObj(
+            contract=FakeObj(code="2330", exchange="TSE"),
+            order=FakeObj(id="TW-TD", action="Buy", quantity=1, order_lot="Common", trade_date="20261215", account=tw_acct),
+            status=FakeObj(status="Submitted", order_datetime=None),
+        )
+        self.api.trades = [tr_tw_td]
+        self.assertIs(self.broker._find_trade(
+            sess, "TW-TD", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_acct,
+            expected={"symbol": "2330", "action": "Buy", "quantity": 1000, "order_date": "2026-12-15"},
+            final_check=False, is_us=False,
+        ), tr_tw_td)
+        with self.assertRaises(sc_mod.RpcError) as ctx_tw_wrong:
+            self.broker._find_trade(
+                sess, "TW-TD", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_acct,
+                expected={"symbol": "2330", "action": "Buy", "quantity": 1000, "order_date": "2026-12-14"},
+                final_check=True, is_us=False,
+            )
+        self.assertTrue(ctx_tw_wrong.exception.data.get("ambiguous"))
+
+        # 3. R11-07: undated candidate MUST be rejected on final_check=False AND fail closed as ambiguous when paired with dated match!
+        tr_undated = FakeObj(
+            contract=FakeObj(code="2330", exchange="TSE"),
+            order=FakeObj(id="TW-UND", action="Buy", quantity=1, order_lot="Common", account=tw_acct),
+            status=FakeObj(status="Submitted", order_datetime=None),
+        )
+        self.api.trades = [tr_undated]
+        self.assertIsNone(self.broker._find_trade(
+            sess, "TW-UND", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_acct,
+            expected={"symbol": "2330", "action": "Buy", "quantity": 1000, "order_date": "2026-12-15"},
+            final_check=False, is_us=False,
+        ))
+        tr_dated = FakeObj(
+            contract=FakeObj(code="2330", exchange="TSE"),
+            order=FakeObj(id="TW-UND", action="Buy", quantity=1, order_lot="Common", trade_date="20261215", account=tw_acct),
+            status=FakeObj(status="Submitted", order_datetime="2026-12-15 09:30:00"),
+        )
+        self.api.trades = [tr_dated, tr_undated]
+        with self.assertRaises(sc_mod.RpcError) as ctx_amb:
+            self.broker._find_trade(
+                sess, "TW-UND", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_acct,
+                expected={"symbol": "2330", "action": "Buy", "quantity": 1000, "order_date": "2026-12-15"},
+                final_check=True, is_us=False,
+            )
+        self.assertTrue(ctx_amb.exception.data.get("ambiguous"))
+
+        # 4. R11-11 + NEW-R11-P3-3: explicit lagging deal_quantity=5 + mixed sec/ms deals [5@100, 5@100] -> quarantine!
+        wire_lag = {
+            "order_id": "Z-LAG",
+            "status": "Cancelled",
+            "deal_quantity": 5,
+            "cancel_quantity": 5,
+            "trade": {
+                "order": {"id": "Z-LAG", "quantity": 10},
+                "status": {
+                    "status": "Cancelled",
+                    "deal_quantity": 5,
+                    "cancel_quantity": 5,
+                    "deals": [
+                        {"seq": "", "quantity": 5, "price": 100, "ts": 1700000000},
+                        {"seq": "", "quantity": 5, "price": 100, "ts": 1700000000000},
+                    ],
+                },
+            },
+        }
+        out_lag = sc_mod.ShioajiBroker._enforce_cancel_evidence_on_wire(wire_lag, True)
+        self.assertTrue(out_lag.get("unverified_cancel"))
+        self.assertEqual(out_lag.get("status"), "Unknown")
+        # 5. R11-11: null deal_quantity + zero-price backfill [5@0, 5@100] with sec vs ms ts -> quarantine!
+        #    AND explicit lagging deal_quantity=5 + distinct sequenced deals [5@100 seq="1", 5@101 seq="2"] + cancel_qty=5 -> quarantine!
+        wire_zp = {
+            "order_id": "Z-ZP",
+            "status": "Cancelled",
+            "deal_quantity": None,
+            "cancel_quantity": 0,
+            "trade": {
+                "order": {"id": "Z-ZP", "quantity": 10},
+                "status": {
+                    "status": "Cancelled",
+                    "deal_quantity": None,
+                    "cancel_quantity": 0,
+                    "deals": [
+                        {"seq": "", "quantity": 5, "price": 0, "ts": 1700000000},
+                        {"seq": "", "quantity": 5, "price": 100, "ts": 1700000000000},
+                    ],
+                },
+            },
+        }
+        out_zp = sc_mod.ShioajiBroker._enforce_cancel_evidence_on_wire(wire_zp, True)
+        self.assertTrue(out_zp.get("unverified_cancel"))
+        self.assertEqual(out_zp.get("status"), "Unknown")
+        wire_seq_lag = {
+            "order_id": "Z-SLAG",
+            "status": "Cancelled",
+            "deal_quantity": 5,
+            "cancel_quantity": 5,
+            "trade": {
+                "order": {"id": "Z-SLAG", "quantity": 10},
+                "status": {
+                    "status": "Cancelled",
+                    "deal_quantity": 5,
+                    "cancel_quantity": 5,
+                    "deals": [
+                        {"seq": "1", "quantity": 5, "price": 100, "ts": 1700000000},
+                        {"seq": "2", "quantity": 5, "price": 101, "ts": 1700000001},
+                    ],
+                },
+            },
+        }
+        out_slag = sc_mod.ShioajiBroker._enforce_cancel_evidence_on_wire(wire_seq_lag, True)
+        self.assertTrue(out_slag.get("unverified_cancel"))
+        self.assertEqual(out_slag.get("status"), "Unknown")
+
+    def test_r12_wave14_undated_singleton_date_conflict_us_alias_and_malformed_deals(self):
+        """R12-04 + R12-08 + R12-22: undated singleton fails closed even on final_check=True, order_datetime vs
+        order.trade_date disagreement fails closed, invalid civil dates rejected, find_us_account aliases, malformed deals preserved."""
+        class FakeObj:
+            def __init__(self, **kw):
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+        sess = self.broker._session({"session_id": self.sid})
+        tw_acct = FakeObj(account_type="STOCK", broker_id="9A95", account_id="S-1")
+
+        # 1. R12-04 + R12-22: undated singleton MUST raise ambiguous RpcError even on final_check=True when exp_dates supplied!
+        tr_und = FakeObj(
+            contract=FakeObj(code="2330", exchange="TSE"),
+            order=FakeObj(id="TW-UND-F", action="Buy", quantity=1, order_lot="Common", account=tw_acct),
+            status=FakeObj(status="Submitted", order_datetime=None),
+        )
+        self.api.trades = [tr_und]
+        with self.assertRaises(sc_mod.RpcError) as ctx_und:
+            self.broker._find_trade(
+                sess, "TW-UND-F", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_acct,
+                expected={"symbol": "2330", "action": "Buy", "quantity": 1000, "order_date": "2026-12-15"},
+                final_check=True, is_us=False,
+            )
+        self.assertTrue(ctx_und.exception.data.get("ambiguous"))
+
+        # 2. R12-04 + R12-22: populated order_datetime (2026-12-14) vs order.trade_date (20261215) disagreement -> ambiguous!
+        tr_disc = FakeObj(
+            contract=FakeObj(code="2330", exchange="TSE"),
+            order=FakeObj(id="TW-DISC", action="Buy", quantity=1, order_lot="Common", trade_date="20261215", account=tw_acct),
+            status=FakeObj(status="Submitted", order_datetime="2026-12-14 09:30:00"),
+        )
+        self.api.trades = [tr_disc]
+        with self.assertRaises(sc_mod.RpcError) as ctx_disc:
+            self.broker._find_trade(
+                sess, "TW-DISC", lambda fn, *a, **kw: fn(*a, **kw), want_acct=tw_acct,
+                expected={"symbol": "2330", "action": "Buy", "quantity": 1000, "order_date": "2026-12-15"},
+                final_check=True, is_us=False,
+            )
+        self.assertTrue(ctx_disc.exception.data.get("ambiguous"))
+
+        # 3. R12-04: invalid civil date (2026-02-30) rejected by both date normalizers!
+        self.assertEqual(sc_mod.ShioajiBroker._exchange_date_str("2026-02-30 09:30:00", False), "")
+        self.assertEqual(sc_mod.ShioajiBroker._norm_trade_date_fallback("20260230"), "")
+        self.assertEqual(sc_mod.ShioajiBroker._norm_trade_date_fallback("2026-02-28"), "2026-02-28")
+
+        # 4. R12-08: find_us_account recognizes INTL / SUBBROKERAGE / US canonical aliases!
+        for raw_at in ("INTL", "SUBBROKERAGE", "US", "AccountType.H"):
+            accts = [FakeObj(account_type=raw_at, broker_id="9A95", account_id="H-ALIAS")]
+            got_us = sc_mod.find_us_account(FakeObj(), accts)
+            self.assertIsNotNone(got_us)
+            self.assertEqual(got_us.account_id, "H-ALIAS")
+
+        # 5. R12-22: malformed non-iterable deals=123 & dict deals={"bad":1} preserved in wire & quarantined!
+        for bad_deals in (123, {"bad": 1}):
+            tr_bad = FakeObj(
+                contract=FakeObj(code="NVDA", exchange="NASDAQ"),
+                order=FakeObj(id="US-BD", action="Buy", quantity=10, price=100,
+                              account=FakeObj(account_type="H", broker_id="9A95", account_id="H1")),
+                status=FakeObj(status="Cancelled", order_datetime="2026-12-15 10:00:00",
+                               deal_quantity=0, cancel_quantity=10, deals=bad_deals),
+            )
+            slim = sc_mod.trade_to_slim_wire(tr_bad)
+            self.assertNotIsInstance(slim["status"]["deals"], list)
+            full = self.broker._trade_to_wire(tr_bad, is_us=True)
+            self.assertTrue(full.get("unverified_cancel"))
+            self.assertEqual(full.get("status"), "Unknown")
+
+    def test_r15_cancel_requires_proven_account_lot_and_consistent_dates_without_hints(self):
+        params = {"session_id": self.sid, "order_id": "ab12"}
+        epoch = int(datetime.datetime(2026, 12, 4, 1, 1, 2, tzinfo=datetime.timezone.utc).timestamp())
+
+        def candidate():
+            tr = fake_trade()
+            tr.order.account = FakeOrderObj(account_type="AccountType.S", broker_id="9A95", account_id="0000001")
+            tr.order.trade_date = "20261204"
+            tr.status.canonical_trade_date = "2026-12-04"
+            tr.status.order_ts = epoch
+            self.api.trades = [tr]
+            return tr
+
+        candidate()
+        self.assertTrue(self.broker.order_cancel(params)["cancel_dispatched"])
+        for obj, field, bad in (
+                ("order", "trade_date", "20261205"), ("order", "trade_date", "20260229"),
+                ("status", "order_datetime", "2026-12-04 09:01:02+08:00junk"),
+                ("status", "order_ts", epoch + 86400), ("status", "order_ts", "bad"),
+                ("status", "canonical_trade_date", "2026-02-30"),
+                ("status", "canonical_trade_date", "2026-12-05"),
+                ("order", "account", None), ("account", "broker_id", ""), ("account", "broker_id", "other"),
+                ("account", "account_id", None), ("account", "account_type", "US"),
+                ("order", "order_lot", "NotOdd"), ("order", "order_lot", "CommonExtra"),
+                ("order", "order_lot", "Unknown.Odd")):
+            with self.subTest(obj=obj, field=field, value=bad):
+                tr = candidate()
+                setattr(tr.order.account if obj == "account" else getattr(tr, obj), field, bad)
+                with self.assertRaises(sc_mod.RpcError) as error:
+                    self.broker.order_cancel(params)
+                self.assertTrue(error.exception.data["ambiguous"])
+                self.assertIs(error.exception.data["cancel_dispatched"], False)
+                self.assertIs(error.exception.data["outcome_unknown"], False)
+                self.assertEqual(len(self.api.cancel_calls), 1)
+        for lot, shares in (("Odd", 3), ("IntradayOdd", 3), ("StockOrderLot.Odd", 3),
+                            ("Common", 3000), ("Fixing", 3000), ("BlockTrade", 3000)):
+            candidate().order.order_lot = lot
+            self.assertTrue(self.broker.order_cancel(dict(params, quantity=shares))["cancel_dispatched"])
+
+    def test_r15_sync_isolates_broken_order_and_preserves_partial_iterator(self):
+        class BrokenStatus:
+            @property
+            def status(self):
+                raise ValueError("broken SDK field")
+
+        good = self.api.trades[0]
+        broken = fake_trade("bad")
+        broken.status = BrokenStatus()
+        self.api.trades = [broken, good]
+        p = {"session_id": self.sid}
+        wire = self.broker.order_sync(p)
+        self.assertFalse(wire.get("has_incomplete_batch", False))
+        self.assertEqual(wire["trades"][0], {"order_id": "bad", "identity_conflict": True})
+        self.assertEqual(wire["trades"][1]["order_id"], "ab12")
+        self.assertTrue(self.broker.order_cancel(dict(p, order_id="ab12"))["cancel_dispatched"])
+
+        def interrupted():
+            yield good
+            raise RuntimeError("truncated batch")
+
+        self.api.list_trades = interrupted
+        partial = self.broker.order_sync(p)
+        self.assertTrue(partial["has_incomplete_batch"])
+        self.assertEqual([w["order_id"] for w in partial["trades"]], ["ab12"])
+
+    def test_r15_cancel_distinguishes_preflight_timeout_and_post_dispatch_conversion(self):
+        p = {"session_id": self.sid, "order_id": "ab12"}
+        def timeout():
+            raise TimeoutError("list_trades timed out")
+
+        self.api.list_trades = timeout
+        with self.assertRaises(sc_mod.RpcError) as err:
+            self.broker.order_cancel(p)
+        self.assertIs(err.exception.data["cancel_dispatched"], False)
+        self.assertIs(err.exception.data["outcome_unknown"], False)
+        self.assertFalse(self.api.cancel_calls)
+        self.api.list_trades = lambda: self.api.trades
+        self.api.cancel_exc = TimeoutError("no reply")
+        with self.assertRaises(sc_mod.RpcError) as err:
+            self.broker.order_cancel(p)
+        self.assertTrue(err.exception.data["outcome_unknown"])
+        self.assertNotIn("cancel_dispatched", err.exception.data)
+        self.api.cancel_exc = None
+        def broken_response(*args, **kwargs):
+            raise ValueError("invalid response")
+
+        self.broker._trade_to_wire = broken_response
+        with self.assertRaises(sc_mod.RpcError) as err:
+            self.broker.order_cancel(p)
+        self.assertIs(err.exception.data["cancel_dispatched"], True)
+        self.assertTrue(err.exception.data["outcome_unknown"])
+        self.assertEqual(len(self.api.cancel_calls), 2)
+
+    def test_r15_alias_discovery_positions_balance_and_wrong_market(self):
+        for kind, want, aliases in (("stock", "S", ("STOCK", "TW", "S", "AccountType.S")),
+                                    ("us", "H", ("INTL", "SUBBROKERAGE", "US", "H", "AccountType.H"))):
+            for alias in aliases:
+                with self.subTest(alias=alias):
+                    acc = FakeOrderObj(account_type=alias, broker_id="9A95", account_id="A1")
+                    other = FakeOrderObj(account_type="H" if want == "S" else "S")
+                    self.api.stock_account = self.api.us_account = other
+                    sess = sc_mod._Session(self.sid, self.api, True, [other, acc])
+                    self.broker.sessions[self.sid] = sess
+                    self.assertIs(self.broker._account(sess, kind), acc)
+                    self.api.list_positions = lambda account, **kw: [{"account_type": account.account_type}]
+                    self.api.account_balance = lambda account, **kw: {"account_type": account.account_type}
+                    p = {"session_id": self.sid, "account": kind}
+                    self.assertEqual(self.broker.account_positions(p)["positions"][0]["account_type"], want)
+                    self.assertEqual(self.broker.account_balance(p)["balance"]["account_type"], want)
+                    self.api.list_positions = lambda account, **kw: [other]
+                    self.api.account_balance = lambda account, **kw: other
+                    with self.assertRaises(sc_mod.RpcError):
+                        self.broker.account_positions(p)
+                    with self.assertRaises(sc_mod.RpcError):
+                        self.broker.account_balance(p)
+
+    def test_r15_place_malformed_deals_never_close_or_release(self):
+        for status in ("Cancelled", "Failed", "Rejected", "Expired", "Filled"):
+            trade = fake_trade()
+            trade.status.status = status
+            trade.status.deal_quantity = 0
+            trade.status.cancel_quantity = 3
+            self.api.place_order = lambda *a, **kw: trade
+            for malformed in (123, {"quantity": 3}, "bad", set(), [None], [{"quantity": -1}]):
+                with self.subTest(status=status, deals=malformed):
+                    trade.status.deals = malformed
+                    wire = self.place(quantity=3)
+                    self.assertEqual(wire["status"], "Unknown")
+                    self.assertEqual(wire["trade"]["status"]["status"], "Unknown")
+                    self.assertTrue(wire["unverified_cancel"])
+            if status in ("Failed", "Rejected"):
+                trade.status.deals = [{"quantity": 3, "seq": "A"}]
+                self.assertEqual(self.place(quantity=3)["status"], "Unknown")
+                for clean in ([], None):
+                    trade.status.deals = clean
+                    self.assertEqual(self.place(quantity=3)["status"], status)
+
+
+    def test_wave16_deals_view_is_validated_like_a_list(self):
+        for state, filled, cancelled in (("Filled", 3, 0), ("Cancelled", 0, 3)):
+            for seq in (list, tuple, DealsView):
+                with self.subTest(state=state, seq=seq):
+                    t = fake_trade()
+                    t.status.status = state
+                    t.status.deal_quantity = filled
+                    t.status.cancel_quantity = cancelled
+                    t.status.deals = seq([FakeDeal("one", D("2255.50"), 3, 17)] if filled else [])
+                    wire = self.broker._trade_to_wire(t, is_us=False)
+                    self.assertEqual(wire["status"], state)
+                    self.assertNotIn("unverified_cancel", wire)
+                    items = wire["trade"]["status"]["deals"]
+                    self.assertIsInstance(items, list)
+                    self.assertEqual(len(items), int(bool(filled)))
+                    if filled:
+                        self.assertEqual(items[0]["price"], "2255.5")
+        for bad in (None, 123, {}, {"quantity": 0}, {"quantity": 1, "price": D("NaN")},
+                    {"seq": "one", "quantity": 1, "price": None, "invalid_numeric_fields": True}):
+            t = fake_trade(deals=[bad])
+            w = self.broker._trade_to_wire(t, is_us=False)
+            self.assertEqual(w["status"], "Unknown")
+            self.assertTrue(w["trade"]["status"]["malformed_deals"])
+
+    def test_wave16_malformed_shape_and_nonfinite_order_fields_cannot_prove_rejection(self):
+        for field in ("order", "contract", "status"):
+            t = fake_trade()
+            t.status.status = "Failed"
+            t.status.deal_quantity = 0
+            setattr(t, field, 123)
+            self.api.place_order = lambda *a, **kw: t
+            self.assertEqual(self.place()["status"], "Unknown")
+        for raw in (float("nan"), float("inf"), float("-inf"), D("NaN"), D("Infinity"), D("-Infinity")):
+            for field in ("deal_quantity", "cancel_quantity", "order_quantity", "price", "quantity", "avg_price"):
+                with self.subTest(raw=raw, field=field):
+                    t = fake_trade()
+                    t.status.status = "Rejected"
+                    t.status.deal_quantity = 0
+                    setattr(t.order if field in ("quantity", "price") else t.status, field, raw)
+                    self.api.place_order = lambda *a, **kw: t
+                    w = self.place()
+                    self.assertEqual(w["status"], "Unknown")
+                    self.assertTrue(w["trade"]["status"]["invalid_numeric_fields"])
+                    self.assertTrue(w["deal_conflict"])
+                    json.dumps(w, allow_nan=False)
+
+    def test_wave16_all_states_conserve_quantities(self):
+        for state in ("Submitted", "PartiallyFilled", "Cancelled", "Filled", "Rejected"):
+            for d, c in ((0, 4), (2, 2), (4, 0), (0, -1)):
+                with self.subTest(state=state, d=d, c=c):
+                    t = fake_trade()
+                    t.status.status, t.status.deal_quantity, t.status.cancel_quantity = state, d, c
+                    w = self.broker._trade_to_wire(t, is_us=False)
+                    self.assertTrue(w["deal_conflict"])
+                    self.assertEqual(w["trade"]["status"]["raw_status"], state)
+                    self.assertEqual(w["status"], "Unknown")
+        t = fake_trade()
+        t.status.status, t.status.deals = "Submitted", 123
+        w = self.broker._trade_to_wire(t, is_us=False)
+        self.assertTrue(w["trade"]["status"]["malformed_deals"])
+        self.assertEqual(w["status"], "Unknown")
+
+    def test_wave16_first_contract_expiry_stops_tw_fallback_and_snapshot_skipping(self):
+        sess = self.broker.sessions[self.sid]
+        for exc in (RuntimeError("Token is expired"), RuntimeError("HTTP 401"), HttpError("expired", 401),
+                    RuntimeError("401 Unauthorized"), RuntimeError("401 Client Error: Unauthorized"),
+                    RuntimeError("SessionNotEstablished"), type("AuthError", (Exception,), {})("down"),
+                    type("TokenError", (Exception,), {})("expired")):
+            calls = []
+            def dead(*a, **kwargs):
+                calls.append(1)
+                raise exc
+
+            class Stocks:
+                __getitem__ = dead
+
+            self.api.contracts = types.SimpleNamespace(get=dead)
+            for region, stocks in (("US", None), ("TW", Stocks()), ("TW", None)):
+                calls.clear()
+                self.api.Contracts.Stocks = stocks
+                with self.assertRaises(sc_mod.RpcError) as err:
+                    self.broker._contract(sess, "TEST", region)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(err.exception.data["session_invalid"])
+                self.assertEqual(err.exception.data["status_code"], 401)
+                self.assertFalse(err.exception.data["outcome_unknown"])
+                with self.assertRaises(sc_mod.RpcError) as error:
+                    self.broker.quote_snapshots(dict(session_id=self.sid, region=region, skip_missing=True, codes=["TEST"]))
+                self.assertTrue(error.exception.data["session_invalid"])
+
+    def test_wave16_dead_session_iterator_and_missing_inventory_are_not_empty_successes(self):
+        p = {"session_id": self.sid}
+        def expired(*args, **kwargs):
+            yield self.api.trades[0]
+            raise ConnectionError("SessionNotEstablished")
+
+        self.api.list_trades = self.api.settlements = self.api.list_positions = expired
+        for query in (self.broker.order_sync, self.broker.account_settlements, self.broker.account_positions):
+            with self.assertRaises(sc_mod.RpcError) as error:
+                query(p)
+            self.assertTrue(error.exception.data["session_invalid"])
+        self.api.list_positions = lambda *a, **kw: None
+        with self.assertRaises(sc_mod.RpcError):
+            self.broker.account_positions(p)
+        self.api.list_positions = lambda *a, **kw: []
+        self.assertEqual(self.broker.account_positions(p), {"positions": []})
+
+    def test_wave16_session_signal_survives_sdk_queries_and_mutations(self):
+        token_error = type("TokenError", (Exception,), {"__module__": "shioaji.error"})
+        def expired(*a, **kw):
+            raise token_error("expired")
+
+        for method, sdk, args, mutation in (
+                ("account_positions", "list_positions", {}, False),
+                ("account_balance", "account_balance", {}, False),
+                ("account_settlements", "settlements", {}, False),
+                ("quote_snapshots", "snapshots", {"codes": ["2330"]}, False),
+                ("quote_subscribe", "subscribe", {"code": "2330"}, False),
+                ("stock_reserve", "reserve_stock", {"code": "2330", "share": 1}, True),
+                ("order_cancel", "cancel_order", {"order_id": "ab12"}, True)):
+            with self.subTest(method=method):
+                setattr(self.api, sdk, expired)
+                with self.assertRaises(sc_mod.RpcError) as err:
+                    getattr(self.broker, method)(dict(args, session_id=self.sid))
+                self.assertTrue(err.exception.data["session_invalid"])
+                self.assertEqual(err.exception.data["status_code"], 401)
+                self.assertFalse(err.exception.data["retryable"])
+                self.assertEqual(err.exception.data["outcome_unknown"], mutation)
 
 
 class LineCapTest(unittest.TestCase):

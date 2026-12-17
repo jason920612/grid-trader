@@ -1,4 +1,6 @@
 // GridTrader route C - M4-A manual spot fill settlement (strategy_engine.py _apply_spot_fill), see fills.hpp.
+#include "engine/owner_replay.hpp"
+#include "engine/us_fee_timeline.hpp"
 #include "engine/fills.hpp"
 
 namespace gt::engine {
@@ -12,12 +14,7 @@ FillResult apply_spot_fill(EngineContext& ctx, storage::OrderRecord& order, cons
     if (d.fee) {
         fee = r2(*d.fee);
     } else {
-        FeeArgs a;
-        a.exclude_order_id = order.id;
-        a.order_type = to_core_order_type(order.order_type, order.tif);
-        a.tif = to_core_tif(order.tif);
-        if (prof.tw()) a.actual_lot = tw_lot_for(order.quantity);
-        fee = ctx.calc_fees(order.action, d.qty, d.price, order.symbol, a, &s).total_fees;
+        fee = next_fill_fee(ctx, order, d.qty, d.price, gross, s);
     }
     const bool buy = order.action == core::Action::Buy;
     const Money net = buy ? r2(gross + fee) : r2(gross - fee);  // V-02: never zero-clamp negative marginal sell proceeds
@@ -27,17 +24,20 @@ FillResult apply_spot_fill(EngineContext& ctx, storage::OrderRecord& order, cons
     const std::string now = ctx.now_iso();
     if (buy) {
         pools.broker_cash_usd = r2(pools.broker_cash_usd - net);  // P1-4: overdrafts are visible, never masked
-        const Shares prev_shares = pos ? pos->shares : Shares{};
-        const Money prev_cost = pos ? pos->total_cost_basis : Money{};
-        const Shares new_shares = prev_shares + d.qty;
-        storage::ManualPosition np;
-        np.symbol = order.symbol;
-        np.shares = new_shares;
-        np.avg_cost = per_share_2dp(core::notional(pos ? pos->avg_cost : Px{}, prev_shares) + gross,
-                                    std::max<std::int64_t>(new_shares.count(), 1));
-        np.total_cost_basis = r2(prev_cost + net);
-        np.realized_pnl_usd = pos ? pos->realized_pnl_usd : Money{};
-        ctx.db().save_manual_position(np, now);
+        if (!d.check_chronology || !replay_spot(ctx, order, d.fill_id)) {
+            const Shares prev_shares = pos ? pos->shares : Shares{};
+            const Money prev_cost = pos ? pos->total_cost_basis : Money{};
+            const Shares new_shares = prev_shares + d.qty;
+            storage::ManualPosition np;
+            np.symbol = order.symbol;
+            np.shares = new_shares;
+            np.pure_cost = r2((pos ? held_gross(*pos) : Money{}) + gross);
+            np.avg_cost = per_share_2dp(*np.pure_cost,
+                                        std::max<std::int64_t>(new_shares.count(), 1));
+            np.total_cost_basis = r2(prev_cost + net);
+            np.realized_pnl_usd = pos ? pos->realized_pnl_usd : Money{};
+            ctx.db().save_manual_position(np, now);
+        }
         if (pools.broker_cash_usd.is_negative()) {
             Json a = Json::object();
             a["broker_cash_usd"] = money_json(pools.broker_cash_usd);
@@ -94,7 +94,7 @@ FillResult apply_spot_fill(EngineContext& ctx, storage::OrderRecord& order, cons
             const Money pos_net = r2(pos_gross - pos_fee);
             const Money realized = r2(pos_net - sold_cost);
             storage::ManualRealizedPnl row;  // P2-19: persisted even when selling down to 0 shares
-            row.id = new_id("mpnl-", 8);
+            row.id = d.fill_id.empty() ? new_id("mpnl-", 8) : "mpnl-" + d.fill_id;
             row.order_id = order.id;
             row.symbol = order.symbol;
             row.shares_sold = sold;
@@ -105,15 +105,19 @@ FillResult apply_spot_fill(EngineContext& ctx, storage::OrderRecord& order, cons
             row.realized_pnl_usd = realized;
             row.created_at = now;
             ctx.db().save_manual_realized_pnl(row);
+            order.booked_realized_profit_usd += realized;
+            if (!d.fill_id.empty()) ctx.db().save_order(order);
             if (!remaining_sh.is_positive()) {
                 ctx.db().delete_manual_position(order.symbol);
             } else {
+                pos->pure_cost = gross_after_sale(held_gross(*pos), pos->shares, sold);
                 pos->shares = remaining_sh;
                 pos->total_cost_basis = r2(max_money(pos->total_cost_basis - sold_cost, Money{}));
                 pos->realized_pnl_usd = r2(pos->realized_pnl_usd + realized);
                 ctx.db().save_manual_position(*pos, now);
             }
         }
+        if (d.check_chronology) (void)replay_spot(ctx, order, d.fill_id);
     }
     pools = ctx.save_pools(pools);
     r.broker_cash = pools.broker_cash_usd;

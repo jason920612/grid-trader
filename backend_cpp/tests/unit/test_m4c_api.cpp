@@ -14,12 +14,13 @@
 using namespace m4capi;
 
 TEST_SUITE("m4c.api") {
-    TEST_CASE("route table: the 54 baseline REST routes + 3 position protection + 2 watchlist + 3 screener + 2 wallet/deficit + 10 workspace/classic-grid + 1 orderbook route") {
+    TEST_CASE("route table includes the latest reconciliation report and disposition reserve reconciliation") {
         Rig rig;
-        CHECK(rig.srv->routes().size() == 75);
+        CHECK(rig.srv->routes().size() == 78);
         const auto all = rig.srv->routes().describe();
         for (const char* r : {"GET /api/health", "POST /api/accounts/kill-all", "GET /api/market/kbars/{symbol}", "GET /api/market/orderbook/{symbol}", "DELETE /api/bots/{bot_id}",
                               "POST /api/orders/{order_id}/reverse-manual-fill", "POST /api/custom-etfs/{etf_id}/compensations/cancel",
+                              "POST /api/disposition/reconcile-reserve", "GET /api/reconciliation",
                               "PUT /api/settings", "POST /api/telegram/test", "GET /api/internal/tunnel-status",
                               "GET /api/position-protections", "PUT /api/position-protections/{symbol}",
                               "DELETE /api/position-protections/{symbol}", "POST /api/watchlist", "DELETE /api/watchlist/{symbol}",
@@ -221,7 +222,8 @@ TEST_SUITE("m4c.api") {
 
     TEST_CASE("spot preview / order / replay / 409, orders, cancel, review, reverse, compensation") {
         Rig rig;
-        const Json spot = {{"symbol", "SMH"}, {"action", "BUY"}, {"order_type", "LMT"}, {"tif", "DAY"}, {"quantity", 2}, {"limit_price", 999}};
+        REQUIRE(rig.post("/api/market/simulate", Json{{"symbol", "SMH"}, {"price", 350.0}}).status == 200);
+        const Json spot = {{"symbol", "SMH"}, {"action", "BUY"}, {"order_type", "LMT"}, {"tif", "DAY"}, {"quantity", 2}, {"limit_price", 400}};
         auto pv = rig.post("/api/spot/preview", spot);
         REQUIRE(pv.status == 200);
         auto bad = rig.post("/api/spot/preview", Json{{"symbol", "SMH"}, {"action", "BUY"}});
@@ -250,7 +252,7 @@ TEST_SUITE("m4c.api") {
         CHECK(rig.post("/api/orders/" + oid + "/resolve-review", Json{{"action", "mark_cancelled"}}).status == 400);
         CHECK(rig.post("/api/orders/" + oid + "/resolve-review", Json{{"action", "mark_filled"}, {"fill_price", 1}, {"filled_quantity", 1}})
                   .status == 428);  // mark_filled needs a key
-        CHECK(rig.post("/api/orders/" + oid + "/reverse-manual-fill", Json{{"note", "x"}}).status == 400);
+        CHECK(rig.post("/api/orders/" + oid + "/reverse-manual-fill", Json{{"note", "x"}}).status == 409);
         CHECK(rig.post("/api/orders/nope/cancel", Json::object()).status == 400);
 
         auto comp = rig.call("GET", "/api/compensation");

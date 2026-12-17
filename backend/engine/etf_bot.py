@@ -13,6 +13,7 @@ How it differs from a single-symbol bot, and why this is a separate module:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import time
@@ -22,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal, Optional, Union
 
 from ..brokers.base import BrokerOrderRequest
-from ..database import CorruptRowError, utc_now_iso
+from ..database import LIVE_ACCOUNT_IDS, CorruptRowError, utc_now_iso
 from ..models import (
     AppSettings,
     BotConfig,
@@ -32,7 +33,6 @@ from ..models import (
     CustomETF,
     CustomETFConstituent,
     ETFBasketLeg,
-    ManualPosition,
     OrderRecord,
     PreviewBotRequest,
     QueuedCompensationOrder,
@@ -42,12 +42,17 @@ from ..models import (
     UpdateBotRequest,
 )
 from .calculator import (
+    allocate, cents, decimal_amount, gross_after_sale, held_gross, ledger_number,
     TW_MAX_COMMON_SHARES_PER_ORDER,
+    compute_tw_order_fees,
     compute_tp_tiers,
     compute_tranche_plan,
 )
-from .reject_classifier import classify_rejection
+from .reject_classifier import classify_rejection, reject_label_zh
+from .fill_accounting import InconsistentFill
+from . import order_evidence as evidence
 from .market_hours import MarketSessionInfo, target_trading_date_for_session
+from .spot_receipt import dispatched_quantity, schedule_tw_comp
 from .order_guards import (
     MutationCancelledError,
     _InsufficientFundsBlockedOrder,
@@ -61,12 +66,17 @@ BasketState = Union[TrancheState, TakeProfitTierState]
 LegType = Literal["tranche", "tp_tier", "manual_bot"]
 
 _UNCLEAR = ("pending_submit", "unknown", "needs_review")
+MAX_GAP_RETRIES = 6
+_RETRYABLE_REJECTS = {"system_maintenance", "rate_limited", "market_closed", "out_of_price_band"}
+_HALT_REJECT = "券商拒單，停止補買"
+_HALT_CAP = "補買已達重試上限"
 _MIN_BUDGET_MARGIN = 1.02  # absorbs normal price drift between the preview and the actual trigger
 
 _HALT_KILL = "帳號急停"
 _HALT_PAUSED = "機器人暫停"
 _HALT_BUY_PAUSED = "已停止加碼"
 _HALT_SELLING = "停利賣出中，不反向買進"
+_RESUMABLE_HALTS = {_HALT_KILL, _HALT_PAUSED, _HALT_BUY_PAUSED, _HALT_SELLING}
 
 
 # ---------- Pure math ----------
@@ -98,20 +108,47 @@ def affordable_shares(budget: float, unit_price: float, fee_rate: float, min_fee
     return qty
 
 
+def _leg_reserve(spec, qty, fee_rate, min_fee, tw_settings):
+    if tw_settings is None:
+        return _buy_cost(qty, spec.limit_price, fee_rate, min_fee)
+    return compute_tw_order_fees(
+        "BUY", qty, spec.limit_price, spec.symbol, tw_fee_discount=tw_settings.tw_fee_discount,
+        tw_odd_lot_min_fee_twd=tw_settings.tw_odd_lot_min_fee_twd,
+        tw_common_lot_min_fee_twd=tw_settings.tw_common_lot_min_fee_twd,
+    ).buy_cash_reserve_net
+
+
 def plan_basket_buy(
-    budget: float, specs: list[LegSpec], fee_rate: float, min_fee: float, *, keep_every_leg: bool = False
+    budget: float, specs: list[LegSpec], fee_rate: float, min_fee: float, *, keep_every_leg: bool = False,
+    tw_settings: Optional[AppSettings] = None,
 ) -> list[ETFBasketLeg]:
     """Split one batch budget into whole shares by target weight.
 
     `keep_every_leg` is used at trigger time: prices moved since the bot was validated, so a constituent may have
     slipped just under one share. It then still gets 1 share, paid for by the legs most above their own budget.
     """
-    qtys = {s.symbol: affordable_shares(budget * s.weight, s.limit_price, fee_rate, min_fee) for s in specs}
+    def reserve(spec, qty):
+        return _leg_reserve(spec, qty, fee_rate, min_fee, tw_settings)
+
+    qtys = {}
+    for spec in specs:
+        cap = budget * spec.weight
+        if tw_settings is None:
+            qtys[spec.symbol] = affordable_shares(cap, spec.limit_price, fee_rate, min_fee)
+            continue
+        low, high = 0, int(cap // spec.limit_price) if spec.limit_price > 0 else 0
+        while low < high:
+            mid = (low + high + 1) // 2
+            if reserve(spec, mid) <= cap + 1e-6:
+                low = mid
+            else:
+                high = mid - 1
+        qtys[spec.symbol] = low
     if keep_every_leg:
         by_sym = {s.symbol: s for s in specs}
 
         def cost(sym: str) -> float:
-            return _buy_cost(qtys[sym], by_sym[sym].limit_price, fee_rate, min_fee)
+            return reserve(by_sym[sym], qtys[sym])
 
         for s in sorted(specs, key=lambda x: x.limit_price):
             if qtys[s.symbol] > 0 or s.limit_price <= 0:
@@ -132,7 +169,7 @@ def plan_basket_buy(
             name_zh=s.name_zh,
             target_weight_pct=round(s.weight * 100.0, 2),
             est_price=round(s.price, 4),
-            est_cost_usd=_buy_cost(qtys[s.symbol], s.limit_price, fee_rate, min_fee),
+            est_cost_usd=reserve(s, qtys[s.symbol]),
             planned_shares=qtys[s.symbol],
         )
         for s in specs
@@ -310,12 +347,12 @@ class CustomETFBotMixin:
             if ok:
                 continue
             if q.is_halted:
-                return f"成分股 {c.symbol} 暫停交易 (halted/suspended)"
+                return f"成分股 {c.symbol} 暫停交易"
             if mkt.session.is_rth and not q.rth_session_ready:
                 return f"成分股 {c.symbol} 尚未收到今日{'盤中' if self.market == 'TW' else '正規盤'}有效開盤報價"
             if q.is_stale:
-                return f"成分股 {c.symbol} 即時報價逾時過期 (stale)"
-            return f"成分股 {c.symbol} 無有效行情 (source={q.source})"
+                return f"成分股 {c.symbol} 即時報價已逾時"
+            return f"成分股 {c.symbol} 尚無有效即時報價"
         return "" if mkt.nav_ok else (mkt.nav_reason or "合成淨值尚未通過驗證")
 
     def _cached_etf_market(self, bot: BotConfig) -> Optional[tuple[CustomETF, dict[str, float], float]]:
@@ -424,10 +461,12 @@ class CustomETFBotMixin:
                 continue
             # A batch whose line is already above the market is bought at today's prices
             specs = self._etf_leg_specs(constituents, prices, slippage_pct, min(tr.trigger_price / nav, 1.0) if nav > 0 else 1.0)
-            tr.etf_legs = plan_basket_buy(tr.allocated_usd, specs, fee_rate, min_fee)
+            tr.etf_legs = plan_basket_buy(
+                tr.allocated_usd, specs, fee_rate, min_fee, tw_settings=settings if self.market == "TW" else None,
+            )
             tr.planned_shares = sum(l.planned_shares for l in tr.etf_legs)
             for s, l in zip(specs, tr.etf_legs):
-                one = _buy_cost(1, s.limit_price, fee_rate, min_fee)
+                one = _leg_reserve(s, 1, fee_rate, min_fee, settings if self.market == "TW" else None)
                 min_budget = max(min_budget, one / (s.weight * tr.weight_pct / 100.0))
                 if l.planned_shares < 1:
                     shortfalls.append(
@@ -650,7 +689,7 @@ class CustomETFBotMixin:
     @staticmethod
     def _apply_etf_replan(bot: BotConfig, planned: list[TrancheState], *, allocations: bool) -> None:
         for old, new in zip(bot.tranches, planned):
-            if old.status != "waiting" or old.etf_fired_date:
+            if old.status != "waiting" or old.etf_fired_date or any(l.halt_reason for l in old.etf_legs):
                 continue
             old.trigger_price = new.trigger_price
             old.drop_pct = new.drop_pct
@@ -679,17 +718,7 @@ class CustomETFBotMixin:
         for c in bot.etf_constituents:
             if c.shares <= 0:
                 continue
-            pos = self.db.get_manual_position(c.symbol)
-            prev_sh, prev_avg = (pos.shares, pos.avg_cost) if pos else (0, 0.0)
-            self.db.save_manual_position(
-                ManualPosition(
-                    symbol=c.symbol,
-                    shares=prev_sh + c.shares,
-                    avg_cost=round((prev_sh * prev_avg + c.shares * c.avg_cost) / (prev_sh + c.shares), 2),
-                    total_cost_basis=round((pos.total_cost_basis if pos else 0.0) + c.total_cost_basis, 2),
-                    realized_pnl_usd=pos.realized_pnl_usd if pos else 0.0,
-                )
-            )
+            self._merge_into_manual(c, c.shares, bot_id=bot.id)
 
     # ---------- Protecting / syncing the ETF definition ----------
 
@@ -840,7 +869,17 @@ class CustomETFBotMixin:
         for _kind, _idx, b in self._etf_baskets(bot):
             if not b.etf_basket_id or not b.etf_fired_date:
                 continue
+            b.filled_shares = max(b.filled_shares, sum(l.filled_shares for l in b.etf_legs))
+            if b.status == "skipped" and not b.filled_shares:
+                continue
             mine = [o for o in orders if o.etf_basket_id == b.etf_basket_id]
+            if isinstance(b, TrancheState):
+                for leg in b.etf_legs:
+                    cap = self.db.get_kv(f"etf_gap_cap:{bot.id}:{b.etf_basket_id}:{leg.symbol}")
+                    if cap is not None:
+                        # Keep uncertain orders reserved until their actual fills are known.
+                        pending = sum(max(o.quantity - o.filled_quantity, 0) for o in mine if o.symbol == leg.symbol)
+                        leg.planned_shares = max(leg.filled_shares + pending, int(cap))
             b.planned_shares = max(sum(l.planned_shares for l in b.etf_legs), b.filled_shares)
             is_t3 = isinstance(b, TakeProfitTierState) and b.tier == 3
             idle = "armed" if (is_t3 and bot.trailing_armed) else "waiting"
@@ -849,11 +888,18 @@ class CustomETFBotMixin:
             elif mine:
                 b.status = "cancel_pending" if all(o.status == "cancel_pending" for o in mine) else "submitted"
             elif all(l.filled_shares >= l.planned_shares for l in b.etf_legs):
-                if is_t3 and bot.total_shares > 0:
+                if not b.filled_shares:
+                    if isinstance(b, TrancheState):
+                        b.status = "skipped"
+                    else:
+                        self._unfire_etf_basket(b)
+                        b.status = idle
+                elif is_t3 and bot.total_shares > 0:
                     self._unfire_etf_basket(b)  # shares that were locked or arrived late still need a working stop
                     b.status = idle
                     continue
-                b.status = "filled"
+                else:
+                    b.status = "filled"
             elif any(c.etf_basket_id == b.etf_basket_id for c in comps):
                 b.status = "submitted"
             else:
@@ -901,7 +947,9 @@ class CustomETFBotMixin:
         b.staged_order_id = b.staged_at = None
         for l in b.etf_legs:
             l.filled_shares, l.filled_value_usd, l.attempts = 0, 0.0, 0
-            l.last_error, l.halt_reason, l.user_hold_date = "", "", None
+            l.user_hold_date = None
+            if not l.halt_reason or l.halt_reason in _RESUMABLE_HALTS:
+                l.last_error, l.halt_reason = "", ""
 
     def _halt_etf_baskets(self, bot_id: str, reason: str, action: Optional[str] = None) -> None:
         """Stop automatic refills after a non-transient interruption. They resume only if the NAV line is hit again."""
@@ -913,10 +961,32 @@ class CustomETFBotMixin:
             if not b.etf_fired_date or (action and action != ("BUY" if kind == "tranche" else "SELL")):
                 continue
             for l in b.etf_legs:
-                if l.filled_shares < l.planned_shares and l.halt_reason != reason:
+                if (l.filled_shares < l.planned_shares and l.halt_reason != reason
+                        and (not l.halt_reason or l.halt_reason in _RESUMABLE_HALTS)):
                     l.halt_reason = reason
                     changed = True
         if changed:
+            self._refresh_etf_basket_status(bot)
+            self.db.save_bot(bot)
+
+    def _cancel_etf_gap(self, item):
+        """Retire only this outstanding gap. Already filled and working shares keep their target."""
+        bot = self.db.get_bot_checked(item.bot_id)
+        basket = self._find_etf_basket(bot, item.leg_type, item.leg_index) if bot else None
+        if not basket or not item.etf_basket_id or basket.etf_basket_id != item.etf_basket_id:
+            return
+        leg = next((l for l in basket.etf_legs if l.symbol == item.symbol), None)
+        if not leg:
+            return
+        orders, comps = self._etf_inflight(bot.id)
+        # An unknown leg consumes today's reservation but may ultimately fill zero.
+        # Persist the target after cancellation independently of that reservation.
+        confirmed = [o for o in orders if o.status not in _UNCLEAR]
+        retired = min(item.quantity, self._etf_missing(basket, leg, confirmed, comps, exclude_comp_id=item.id))
+        if retired:
+            key = f"etf_gap_cancelled:{bot.id}:{item.etf_basket_id}:{item.symbol}"
+            self.db.set_kv(key, str(int(self.db.get_kv(key) or 0) + retired))
+            self.db.set_kv(f"etf_gap_cap:{bot.id}:{item.etf_basket_id}:{item.symbol}", str(leg.planned_shares - retired))
             self._refresh_etf_basket_status(bot)
             self.db.save_bot(bot)
 
@@ -932,19 +1002,28 @@ class CustomETFBotMixin:
         self.db.save_bot(bot)
         return hold_date
 
-    def _note_etf_leg_failure(self, order: OrderRecord, message: str) -> None:
-        """An asynchronous rejection only delays that constituent; it never pauses the bot (its stops must live on)."""
+    def _record_etf_rejection(self, leg, action, message, category=None):
+        category = category or classify_rejection(message)
+        leg.attempts += 1
+        leg.last_error = f"{reject_label_zh(category, self.market)}（{message or '券商拒單'}）"[:160]
+        if action == "BUY":
+            if category not in _RETRYABLE_REJECTS:
+                leg.halt_reason = f"{_HALT_REJECT}，{leg.last_error}"
+            elif leg.attempts >= MAX_GAP_RETRIES:
+                leg.halt_reason = f"{_HALT_CAP}（{MAX_GAP_RETRIES} 次），{leg.last_error}"
+
+    def _note_etf_leg_failure(self, order: OrderRecord, message: str) -> str:
+        """Stop only the failed buy leg. Protective exits remain active."""
         bot = self.db.get_bot_checked(order.bot_id or "")
         b = self._find_etf_basket(bot, order.leg_type, order.leg_index) if bot else None
         if bot is None or b is None or b.etf_basket_id != order.etf_basket_id:
-            return
-        cat = classify_rejection(message or "")
-        for l in b.etf_legs:
-            if l.symbol == order.symbol:
-                l.attempts += 1
-                lbl = "" if cat == "other" else f"[{cat}] "
-                l.last_error = (lbl + (message or "券商拒單"))[:160]
-        self.db.save_bot(bot)
+            return ""
+        for leg in b.etf_legs:
+            if leg.symbol == order.symbol:
+                self._record_etf_rejection(leg, order.action, message, order.reject_category)
+                self.db.save_bot(bot)
+                return leg.halt_reason
+        return ""
 
     # ---------- Settling fills ----------
 
@@ -977,7 +1056,7 @@ class CustomETFBotMixin:
         delta_gross_usd: Optional[float],
         delta_fee_usd: Optional[float],
     ) -> dict[str, Any]:
-        gross = round(delta_gross_usd if delta_gross_usd is not None else delta_qty * fill_p, 2)
+        gross = cents(delta_gross_usd) if delta_gross_usd is not None else cents(allocate(fill_p, delta_qty))
         fee = round(
             float(delta_fee_usd)
             if delta_fee_usd is not None
@@ -991,7 +1070,8 @@ class CustomETFBotMixin:
         nav = known[2] if known else ((own.etf_fired_nav if own else None) or bot.avg_cost or bot.reference_high)
 
         row = self._etf_bot_row(bot, order.symbol)
-        row.avg_cost = round((row.shares * row.avg_cost + gross) / (row.shares + delta_qty), 4)
+        row.pure_cost = cents(held_gross(row, row.shares), gross)
+        row.avg_cost = ledger_number(row.pure_cost, 1, row.shares + delta_qty, 4)
         row.total_cost_basis = round(row.total_cost_basis + net, 2)
         row.fees_paid_usd = round(row.fees_paid_usd + fee, 2)
         row.shares += delta_qty
@@ -1063,9 +1143,9 @@ class CustomETFBotMixin:
         would move principal out of the trading account. A later loser therefore gives back what was over-skimmed.
         """
         sibs = [o for o in self.db.list_orders_by_etf_basket(order.etf_basket_id or "") if o.id != order.id] + [order]
-        realized = sum(o.booked_realized_profit_usd for o in sibs) + delta_realized
-        skimmed = sum(o.booked_skimmed_profit_usd for o in sibs)
-        delta = round(max(realized, 0.0) * bot.skim_ratio_pct / 100.0 - skimmed, 2)
+        realized = sum(decimal_amount(o.booked_realized_profit_usd) for o in sibs) + decimal_amount(delta_realized)
+        skimmed = sum(decimal_amount(o.booked_skimmed_profit_usd) for o in sibs)
+        delta = cents(allocate(max(realized, 0), bot.skim_ratio_pct, 100), -skimmed)
         if delta < 0:
             delta = -round(min(-delta, max(bot.skimmed_profit_usd, 0.0), max(skimmed_pool, 0.0)), 2)
         return delta
@@ -1080,8 +1160,9 @@ class CustomETFBotMixin:
         is_complete: bool,
         delta_gross_usd: Optional[float],
         delta_fee_usd: Optional[float],
+        sale_replay=None,
     ) -> dict[str, Any]:
-        gross = round(delta_gross_usd if delta_gross_usd is not None else delta_qty * fill_p, 2)
+        gross = cents(delta_gross_usd) if delta_gross_usd is not None else cents(allocate(fill_p, delta_qty))
         fee = round(
             float(delta_fee_usd)
             if delta_fee_usd is not None
@@ -1095,6 +1176,7 @@ class CustomETFBotMixin:
         nav = known[2] if known else ((own.etf_fired_nav if own else None) or bot.trailing_high_price or bot.avg_cost)
         row = self._etf_bot_row(bot, order.symbol)
         qty = min(delta_qty, row.shares)
+        o_gross, o_fee = self.db.attribute_sale(order, delta_qty, qty, gross, fee)
 
         def ledger(label: str, shares: int, **kw: float) -> CashflowEntry:
             entry = CashflowEntry(
@@ -1105,7 +1187,7 @@ class CustomETFBotMixin:
                 cycle_count=bot.cycle_count,
                 tier_label=label,
                 shares_sold=shares,
-                avg_cost=row.avg_cost,
+                avg_cost=sale_replay.sale_average if sale_replay else row.avg_cost,
                 sell_price=fill_p,
                 created_at=now,
                 **kw,
@@ -1115,10 +1197,9 @@ class CustomETFBotMixin:
 
         if qty < delta_qty:
             over = delta_qty - qty
-            o_gross, o_fee = round(gross * over / delta_qty, 2), round(fee * over / delta_qty, 2)
-            o_net = round(max(o_gross - o_fee, 0.0), 2)
+            o_net = cents(o_gross, -o_fee)
             pools = self.db.get_pools()
-            pools.broker_cash_usd = round(pools.broker_cash_usd + o_net, 2)
+            pools.broker_cash_usd = cents(pools.broker_cash_usd, o_net)
             self.db.save_pools(pools)
             entry = ledger(
                 f"⚠️ 超額賣出補帳 ({over}股)", over, gross_proceeds_usd=o_gross, fee_usd=o_fee, realized_profit_usd=0.0,
@@ -1138,7 +1219,7 @@ class CustomETFBotMixin:
             logger.critical(alert["message"])
             self._emit("sell_overfill_alert", alert)
             self._push_notifications([alert])
-            gross, fee = round(gross - o_gross, 2), round(fee - o_fee, 2)
+            gross, fee = cents(gross, -o_gross), cents(fee, -o_fee)
             if qty <= 0:
                 kind = "order_filled" if is_complete else "order_partial_filled"
                 return {
@@ -1146,7 +1227,8 @@ class CustomETFBotMixin:
                     "ledger": entry.model_dump(), "delta_qty": delta_qty, "overfill_qty": over,
                 }
 
-        basis = round(row.total_cost_basis * qty / row.shares, 2) if row.total_cost_basis > 0 else round(qty * row.avg_cost, 2)
+        basis = (cents(sale_replay.sale_basis) if sale_replay else
+                 cents(allocate(row.total_cost_basis, qty, row.shares) if row.total_cost_basis > 0 else allocate(row.avg_cost, qty)))
         net = round(gross - fee, 2)
         realized = round(net - basis, 2)
         pools = self.db.get_pools()
@@ -1170,8 +1252,12 @@ class CustomETFBotMixin:
         order.booked_skimmed_profit_usd = round(order.booked_skimmed_profit_usd + skim, 2)
         self.db.save_order(order)
 
+        if sale_replay:
+            sale_replay.apply_remaining(row)
+        else:
+            row.pure_cost = gross_after_sale(row, row.shares, qty)
+            row.total_cost_basis = round(max(row.total_cost_basis - basis, 0.0), 2) if row.shares > qty else 0.0
         row.shares -= qty
-        row.total_cost_basis = round(max(row.total_cost_basis - basis, 0.0), 2) if row.shares else 0.0
         row.avg_cost = row.avg_cost if row.shares else 0.0
         row.realized_pnl_usd = round(row.realized_pnl_usd + realized, 2)
         row.fees_paid_usd = round(row.fees_paid_usd + fee, 2)
@@ -1192,9 +1278,35 @@ class CustomETFBotMixin:
             own.filled_at = now
 
         prev_cycle = bot.cycle_count
-        reset = bot.total_shares == 0 and bot.auto_reset_cycle and bot.strategy_type == "wide_grid"
+        reassigned = sale_replay.next_cycle_orders if sale_replay else ()
+        if reassigned and any(self.db.get_kv("unverified_fill_time:" + oid) for oid in (order.id, *reassigned)):
+            raise InconsistentFill("整籃清倉或後續買進缺少券商成交時間，無法確認換輪順序。")
+        reset = bool(reassigned) or (bot.total_shares == 0 and bot.auto_reset_cycle and bot.strategy_type == "wide_grid")
         if reset:
+            # The later executions have already moved cash. Reassign whole orders within the
+            # fill transaction and keep their per-symbol replayed basis, including buy fees.
+            pending = set()
+            for oid in reassigned:
+                later = self.db.get_order_by_id(oid)
+                if (not later or later.bot_id != bot.id or later.cycle_count not in (None, prev_cycle)
+                        or later.tentative_fill_price or not self.db.booked_fills_match(later)):
+                    raise InconsistentFill("新輪成交紀錄不完整，無法確認清倉換輪。")
+                if (later.status not in ("filled", "cancelled", "expired", "rejected")
+                        and later.filled_quantity < later.quantity):
+                    pending.add(oid)
+                later.cycle_count = prev_cycle + 1
+                self.db.save_order(later)
+            if pending:
+                self._remember_cycle_cancels(bot.id, pending)
             self._start_next_etf_cycle(bot, known, nav)
+            if reassigned:
+                self._sum_etf_rows(bot)
+                bot.avg_cost = nav
+                bot.trailing_high_price = round(nav, 2)
+                if known:
+                    self._align_etf_avg_cost(bot, nav, self._etf_bot_value(bot, known[1]))
+                self._rebuild_etf_tiers(bot, reset=True)
+                bot.status = "paused" if bot.is_paused else self._derive_active_bot_status(bot)
             self.db.cancel_compensation_orders_for_bot(bot.id, f"第 {prev_cycle} 輪已清倉換輪，自動取消舊輪排隊補償單")
         else:
             self._refresh_etf_basket_status(bot)
@@ -1256,55 +1368,13 @@ class CustomETFBotMixin:
         self._rebuild_etf_tiers(bot, reset=True)
         bot.status = "paused" if bot.is_paused else "monitoring"
 
-    def _apply_etf_bot_price_correction(
-        self, bot: BotConfig, order: OrderRecord, pools: Any, *, cash_delta: float, gross_diff: float, fee_diff: float, label: str
-    ) -> None:
-        """Broker finalized a tentative fill price: move cash, cost and profit by exactly the difference."""
-        row = self._etf_bot_row(bot, order.symbol)
-        row.fees_paid_usd = round(row.fees_paid_usd + fee_diff, 2)
-        bot.fees_paid_usd = round(bot.fees_paid_usd + fee_diff, 2)
-        if order.action == "BUY" and row.shares > 0:
-            old_basis = bot.total_cost_basis
-            row.total_cost_basis = round(max(row.total_cost_basis - cash_delta, 0.0), 2)
-            row.avg_cost = round(max((row.avg_cost * row.shares + gross_diff) / row.shares, 0.01), 4)
-            self._sum_etf_rows(bot)
-            if old_basis > 0:
-                bot.avg_cost = round(bot.avg_cost * bot.total_cost_basis / old_basis, 4)
-            pools.broker_cash_usd = round(pools.broker_cash_usd + cash_delta, 2)
-            self._rebuild_etf_tiers(bot)
-            self._refresh_etf_basket_status(bot)
-        else:
-            # A sell, or a buy whose shares are already gone: the difference is realized profit
-            skim = self._etf_skim_delta(bot, order, cash_delta, pools.skimmed_cash_pool_usd) if order.action == "SELL" else 0.0
-            order.booked_realized_profit_usd = round(order.booked_realized_profit_usd + cash_delta, 2)
-            order.booked_skimmed_profit_usd = round(order.booked_skimmed_profit_usd + skim, 2)
-            self.db.save_order(order)
-            pools.broker_cash_usd = round(pools.broker_cash_usd + cash_delta - skim, 2)
-            pools.skimmed_cash_pool_usd = round(pools.skimmed_cash_pool_usd + skim, 2)
-            row.realized_pnl_usd = round(row.realized_pnl_usd + cash_delta, 2)
-            bot.realized_profit_usd = round(bot.realized_profit_usd + cash_delta, 2)
-            bot.skimmed_profit_usd = round(bot.skimmed_profit_usd + skim, 2)
-            self.db.save_ledger_entry(
-                CashflowEntry(
-                    id=f"cf-{uuid.uuid4().hex[:8]}",
-                    bot_id=bot.id,
-                    bot_name=bot.name,
-                    symbol=order.symbol,
-                    cycle_count=order.cycle_count or bot.cycle_count,
-                    tier_label=label,
-                    shares_sold=0,
-                    avg_cost=0.0,
-                    sell_price=float(order.fill_price or order.limit_price),
-                    gross_proceeds_usd=gross_diff if order.action == "SELL" else -gross_diff,
-                    fee_usd=fee_diff,
-                    realized_profit_usd=cash_delta,
-                    principal_returned_usd=0.0,
-                    profit_skimmed_usd=skim,
-                    profit_compounded_usd=round(cash_delta - skim, 2),
-                    created_at=utc_now_iso(),
-                )
-            )
-        self.db.save_bot(bot)
+    def _refresh_corrected_etf_cost(self, bot: BotConfig, old_basis: float, fee_only: bool) -> None:
+        """Rebuild basket totals after the corrected constituent's remaining basis changes."""
+        self._sum_etf_rows(bot)
+        if not fee_only and old_basis > 0:
+            bot.avg_cost = ledger_number(bot.avg_cost, bot.total_cost_basis, old_basis, 4)
+        self._rebuild_etf_tiers(bot)
+        self._refresh_etf_basket_status(bot)
 
     # ---------- Sending orders ----------
 
@@ -1360,7 +1430,8 @@ class CustomETFBotMixin:
         limit = self._round_market_price(
             ref_price * (1.0 + sign * slip / 100.0), symbol, "up" if action == "BUY" else "down", clamp_action=action
         )
-        if price_bound and price_bound > 0:
+        bound = None
+        if price_bound and price_bound > 0 and not is_stop:
             bound = self._round_market_price(price_bound, symbol, "down" if action == "BUY" else "up", clamp_limits=False)
             limit = min(limit, bound) if action == "BUY" else max(limit, bound)
         res: dict[str, Any] = {
@@ -1385,6 +1456,26 @@ class CustomETFBotMixin:
         tif = self._default_tif()
         chunks = self._split_etf_order(action, quantity, limit, symbol, fast_exit=is_stop)
         base_limit = limit
+        sub_legs = []
+        res["sub_legs"] = sub_legs
+
+        def record_chunk(outcome, message="", row=None):
+            status = row.status if row else "skipped"
+            sent_qty = dispatched_quantity(row) if row else 0
+            filled = row.filled_quantity if row else 0
+            price = row.fill_price if row else None
+            sub_legs.append(dict(symbol=symbol, action=action, quantity=qty, limit_price=limit,
+                                 fill_price=price, sent=sent_qty, filled=filled, outcome=outcome,
+                                 status=status, message=message))
+            res["sent"] += sent_qty
+            res["filled"] += filled
+            res.update(outcome=outcome, message=message)
+            if price:
+                res["fill_price"] = price
+            if res["status"] != "submitted" or status in _UNCLEAR:
+                res["status"] = status
+            return res
+
         for i, qty in enumerate(chunks):
             lot: Any = ("IntradayOdd" if qty < 1000 else "Common") if self.market == "TW" else None
             # P0-6: odd-lot chunks priced from the separate odd-lot book (protected cap / floor)
@@ -1393,6 +1484,8 @@ class CustomETFBotMixin:
                 if (self.market == "TW" and qty < 1000)
                 else base_limit
             )
+            if bound is not None:
+                limit = min(limit, bound) if action == "BUY" else max(limit, bound)
             res["limit_price"] = limit
             est = self._calc_fees(action, qty, limit, symbol=symbol, tif=tif, actual_order_lot=lot)
             session = self.get_market_session()
@@ -1409,6 +1502,7 @@ class CustomETFBotMixin:
                 cycle_count=bot.cycle_count,
                 etf_basket_id=basket_id,
                 custom_etf_id=bot.custom_etf_id,
+                comp_id=comp_id,
                 idempotency_key=f"{idempotency_key}|{i}" if idempotency_key else None,
                 symbol=symbol,
                 action=action,
@@ -1424,7 +1518,12 @@ class CustomETFBotMixin:
                 created_at=now,
                 updated_at=now,
             )
-            self.db.save_order(order)
+            with self.db.atomic():
+                if comp_id:
+                    current = self.db.get_compensation_order(comp_id)
+                    if not current or current.status == "cancelled_user" or self.db.cancel_comp_if_marked(current):
+                        return record_chunk("cancelled_user", "使用者已取消補償單")
+                self.db.save_order(order)
             try:
                 sent = self._submit_order(
                     BrokerOrderRequest(
@@ -1434,12 +1533,13 @@ class CustomETFBotMixin:
                     exclude_comp_id=comp_id,
                     exclude_comp_ids=exclude_comp_ids,
                 )
+                evidence.record_placement(self.db, order, sent)
             except _KillSwitchBlockedOrder as exc:
                 self._rollback_unsent_order(order.id)
-                return {**res, "outcome": "kill", "message": str(exc)}
+                return record_chunk("kill", str(exc))
             except _InsufficientFundsBlockedOrder as exc:
                 self._rollback_unsent_order(order.id)
-                return {**res, "outcome": "cash", "message": str(exc)}
+                return record_chunk("cash", str(exc))
             except MutationCancelledError:
                 self._rollback_unsent_order(order.id)
                 raise
@@ -1457,22 +1557,35 @@ class CustomETFBotMixin:
                 }
                 self._emit("order_unknown", ev)
                 self._push_notifications([ev])
-                return {**res, "outcome": "unknown", "status": "needs_review", "message": ev["reason"]}
+                return record_chunk("unknown", ev["reason"], order)
             if sent.status == "rejected":
                 order.status, order.broker_order_id = "rejected", bid or f"REJ-{uuid.uuid4().hex[:6]}"
-                self.db.save_order(order)
+                order.reject_category = classify_rejection(sent.message, sent.error_code)
+                res["reject_category"] = order.reject_category
+                with self.db.atomic():
+                    self.db.save_order(order)
+                    self._note_etf_leg_failure(order, sent.message)
                 ev = {"event": "order_rejected", "order": order.model_dump(), "message": sent.message}
                 self._emit("order_rejected", ev)
                 if not quiet_reject:
                     self._push_notifications([ev])
-                return {**res, "outcome": "rejected", "status": "rejected", "message": sent.message or "券商拒單"}
-            res["sent"] += qty
+                return record_chunk("rejected", sent.message or "券商拒單", order)
             order.broker_order_id = bid
+            if sent.initial_update is not None and self._initial_bot_outcome(order, sent):
+                live = self.db.get_order_by_id(order.id) or order
+                if live.status in _UNCLEAR:
+                    return record_chunk("unknown", "委託尚待核對，請勿重複下單。", live)
+                if live.status == "rejected":
+                    return record_chunk("rejected", "券商已拒絕委託。", live)
+                if live.status in ("cancelled", "expired"):
+                    return record_chunk("cancelled", "券商已確認撤銷剩餘委託，請核對成交明細。", live)
+                record_chunk("ok", row=live)
+                continue
             if sent.status == "submitted":
                 order.status = "submitted"
                 self.db.save_order(order)
                 self._emit("order_submitted", {"order": order.model_dump()})
-                res["status"] = "submitted"
+                record_chunk("ok", row=order)
                 continue
             px = sent.fill_price or limit
             fees = self._calc_fees(
@@ -1481,22 +1594,22 @@ class CustomETFBotMixin:
             with self.db.atomic():
                 order.status = "filled"
                 order.filled_quantity = qty
-                order.cum_filled_value_usd = round(qty * px, 4)
+                order.cum_filled_value_usd = ledger_number(px, qty, 1, 4)
                 order.fill_price = px
                 order.notional_usd = fees.gross_order_value_usd
                 order.fee_usd = order.booked_fee_usd = fees.total_fees_usd
                 self.db.save_order(order)
-                self.db.record_order_fill(
+                self.db.require_new_order_fill(
                     order_id=order.id, broker_order_id=bid, symbol=symbol, action=action, delta_qty=qty,
                     cum_filled_qty=qty, fill_price=px, notional_usd=fees.gross_order_value_usd,
                     fee_usd=fees.total_fees_usd, created_at=order.updated_at,
+                    time_verified=False,
                 )
                 fresh = self.db.get_bot_checked(bot.id) or bot
                 basket = self._find_etf_basket(fresh, leg_type, leg_index)
                 apply = self._apply_etf_bot_buy_fill if action == "BUY" else self._apply_etf_bot_sell_fill
                 ev_fill = apply(fresh, basket, qty, px, order, True, fees.gross_order_value_usd, fees.total_fees_usd)
-            res["filled"] += qty
-            res["fill_price"], res["status"] = px, "filled"
+            record_chunk("ok", row=order)
             if ev_fill.get("_cycle_reset_bot_id"):
                 self._cancel_old_cycle_open_orders(bot.id, int(ev_fill["_prev_cycle_count"]))
         return res
@@ -1546,13 +1659,10 @@ class CustomETFBotMixin:
             r = by_sym.get(l.symbol)
             if r is None:
                 continue
-            if r["outcome"] == "rejected":
-                l.attempts += 1
-                l.last_error = str(r["message"])[:160]
-            elif r["outcome"] in ("cash", "disposition"):
+            # Rejections are already recorded with the individual order.
+            if r["outcome"] in ("cash", "disposition"):
                 # Wave 2 (A11/A4): a temporary cash shortfall / disposition hold only makes the leg WAIT; it keeps
                 # being retried (backoff) until funds arrive / the disposition clears — never dropped.
-                l.attempts += 1
                 l.last_error = str(r["message"])[:160]
             elif r["outcome"] == "kill":
                 l.halt_reason = _HALT_KILL
@@ -1563,12 +1673,19 @@ class CustomETFBotMixin:
         return self._queue_etf_gaps(bot_id)
 
     def _etf_basket_event(
-        self, bot: BotConfig, action: str, reason: str, rows: list[dict[str, Any]], *, title: str
+        self, bot: BotConfig, action: str, reason: str, rows: list[dict[str, Any]], *, title: str, refills=(), emit=True
     ) -> dict[str, Any]:
-        n = {k: sum(1 for r in rows if r["status"] == k) for k in ("filled", "submitted", "needs_review", "rejected")}
-        waiting = [r["symbol"] for r in rows if r["outcome"] in ("rejected", "deferred")]
+        # The scheduler operates per symbol. User receipts describe each exchange order.
+        rows = [leg for row in rows for leg in (row.get("sub_legs") or [row])]
+        retrying = {c.symbol for c in refills}
+        n = {k: sum(1 for r in rows if r["status"] == k) for k in ("filled", "submitted", "rejected", "cancelled")}
+        n["submitted"] += sum(r["status"] in ("partially_filled", "cancel_pending") for r in rows)
+        n["needs_review"] = sum(r["status"] in _UNCLEAR for r in rows)
+        waiting = [f"{r['symbol']} {r['quantity']:,} 股" for r in rows if r["outcome"] in ("rejected", "deferred")]
         cash = [r["symbol"] for r in rows if r["outcome"] == "cash"]
         parts = [reason]
+        if n["cancelled"]:
+            parts.append(f"券商已確認撤銷 {n['cancelled']} 筆委託，請核對成交明細")
         if waiting:
             parts.append(f"{'、'.join(waiting)} 暫時未能送出")
         if cash:
@@ -1584,18 +1701,35 @@ class CustomETFBotMixin:
             "symbol": bot.symbol,
             "action": action,
             "title": title,
+            "planned_count": len(rows),
             "filled_count": n["filled"],
             "submitted_count": n["submitted"],
             "unknown_count": n["needs_review"],
             "rejected_count": n["rejected"],
+            "cancelled_count": n["cancelled"],
+            "sent_quantity": sum(r["sent"] for r in rows),
+            "filled_quantity": sum(r["filled"] for r in rows),
             "unknown": n["needs_review"] > 0,
-            "partial_failure": any(r["outcome"] != "ok" for r in rows) and any(r["sent"] for r in rows),
+            "partial_failure": any(r["outcome"] != "ok" for r in rows) and any(r["outcome"] == "ok" and r["sent"] for r in rows),
             "legs": [
-                {k: r[k] for k in ("symbol", "action", "quantity", "limit_price", "fill_price", "status", "message")} for r in rows
+                {**{k: r[k] for k in ("symbol", "action", "quantity", "limit_price", "fill_price", "status", "message")},
+                 **({"retry_queued": True} if r["symbol"] in retrying and not r["sent"]
+                    and r["status"] not in _UNCLEAR else {})}
+                for r in rows
             ],
             "message": "；".join(p for p in parts if p),
         }
-        self._emit("etf_bot_basket_sent", ev)
+        if refills and action == "BUY":
+            count, shares = len(refills), sum(c.quantity for c in refills)
+            ev.update(queued=True, queued_comp_ids=[c.id for c in refills], queued_shares=shares)
+        if refills and not ev["sent_quantity"] and not ev["unknown"] and action == "BUY":
+            why = "".join(f"{r['symbol']}：{r['message']}。" for r in rows if r.get("message"))
+            ev["message"] = (f"整籃暫未送出，已自動排入 {count} 筆補償續買（共 {shares} 股），"
+                             f"券商恢復後將自動補單；如需中止可取消排隊補償單。{why}")
+        elif refills and action == "BUY":
+            ev["message"] += f"；剩餘 {shares:,} 股已排入自動補買"
+        if emit:
+            self._emit("etf_bot_basket_sent", ev)
         return ev
 
     # ---------- Firing baskets ----------
@@ -1605,17 +1739,39 @@ class CustomETFBotMixin:
         return bool(
             b.etf_fired_date
             and b.status in ("waiting", "armed")
-            and any(l.halt_reason and l.filled_shares < l.planned_shares and not self._etf_leg_held(l, session) for l in b.etf_legs)
+            and any(l.halt_reason in _RESUMABLE_HALTS
+                    and l.filled_shares < l.planned_shares and not self._etf_leg_held(l, session) for l in b.etf_legs)
         )
 
     @staticmethod
     def _etf_leg_held(l: ETFBasketLeg, session: MarketSessionInfo) -> bool:
         return bool(l.user_hold_date and session.et_date_str and session.et_date_str <= l.user_hold_date)
 
+    def _bind_etf_basket_account(self, basket_id, *, resuming):
+        """Bind a new live basket before its first order can reach the broker."""
+        mode = self.db.active_mode
+        if mode not in LIVE_ACCOUNT_IDS:
+            return
+        digest = evidence.account_digest(self._session_order_identity())
+        key = "basket_acct:" + basket_id
+        prior = self.db.get_kv(key)
+        if not self.db.verify_live_account(mode, digest, allow_pin=False) or (prior and prior != digest):
+            raise ValueError("無法確認此批次的下單帳戶，已停止送單。")
+        if resuming and not prior:
+            orders = self.db.list_orders_by_etf_basket(basket_id)
+            if not orders or any(self.db.get_kv("order_acct:" + o.id) != digest for o in orders):
+                raise ValueError("原批次缺少帳戶紀錄，請先核對原委託。")
+        self.db.set_kv(key, digest)
+
     def _fire_etf_tranche(
         self, bot: BotConfig, tr: TrancheState, mkt: ETFMarket, reason: str, *, planned_offhours: bool = False,
         idempotency_key: Optional[str] = None, raise_on_cash: bool = False,
     ) -> list[dict[str, Any]]:
+        if tr.status == "skipped" or (not tr.etf_fired_date and any(
+                l.halt_reason and l.halt_reason not in _RESUMABLE_HALTS for l in tr.etf_legs)):
+            return []
+        if bot.anchor_mode == "deep_dip" and tr.index > 1 and not self._etf_first_tranche_filled(bot):
+            return []
         settings = self.db.get_settings()
         if self.is_kill_switch_active(settings) or bot.is_paused or bot.status == "paused" or bot.buy_paused:
             return []
@@ -1625,11 +1781,14 @@ class CustomETFBotMixin:
         if not must_queue and self._check_broker_healthy_for_order() is not None:
             return []
         orders, comps = self._etf_inflight(bot.id)
-        if tr.etf_fired_date and tr.filled_shares > 0:
+        if tr.etf_fired_date and (tr.filled_shares > 0 or any(
+                self.db.get_kv(f"etf_gap_cancelled:{bot.id}:{tr.etf_basket_id}:{l.symbol}") for l in tr.etf_legs) or any(
+                l.halt_reason and l.halt_reason not in _RESUMABLE_HALTS for l in tr.etf_legs)):
             qtys = {
                 l.symbol: self._etf_missing(tr, l, orders, comps)
                 for l in tr.etf_legs
-                if l.halt_reason and not self._etf_leg_held(l, mkt.session)
+                if l.halt_reason in _RESUMABLE_HALTS
+                and not self._etf_leg_held(l, mkt.session)
             }
             new_legs = None
         else:
@@ -1640,7 +1799,7 @@ class CustomETFBotMixin:
                 self._etf_leg_specs(mkt.etf.constituents, mkt.prices, bot.slippage_limit_pct),
                 fee_rate,
                 min_fee,
-                keep_every_leg=True,
+                keep_every_leg=True, tw_settings=settings if self.market == "TW" else None,
             )
             for l in new_legs:
                 l.user_hold_date = held.get(l.symbol)
@@ -1652,7 +1811,7 @@ class CustomETFBotMixin:
             sum(
                 self._calc_fees(
                     "BUY", q, self._round_market_price(mkt.prices[s] * (1.0 + bot.slippage_limit_pct / 100.0), s, "up", clamp_action="BUY"), symbol=s
-                ).net_settlement_usd
+                ).buy_cash_reserve_net
                 for s, q in qtys.items()
             ),
             2,
@@ -1673,10 +1832,17 @@ class CustomETFBotMixin:
             if l.symbol in qtys:
                 l.halt_reason = ""
                 l.est_price = round(mkt.prices[l.symbol], 4)
-        self.db.save_bot(bot)
+        with self.db.atomic():
+            self._bind_etf_basket_account(tr.etf_basket_id, resuming=new_legs is None)
+            self.db.save_bot(bot)
+            if idempotency_key:
+                self.db.set_kv("etf_gap_intent:" + tr.etf_basket_id, idempotency_key)
+                self.db.set_kv("etf_manual_trigger:" + idempotency_key, json.dumps(
+                    dict(bot_id=bot.id, basket_id=tr.etf_basket_id, tranche_index=tr.index)))
         if must_queue:
             return [self._queue_etf_basket(bot, "tranche", tr.index, tr, "BUY", qtys, mkt, reason)]
-        return self._send_fired_basket(bot, "tranche", tr.index, tr, "BUY", qtys, mkt, reason, idempotency_key)
+        return self._send_fired_basket(bot, "tranche", tr.index, tr, "BUY", qtys, mkt, reason, idempotency_key,
+                                       manual_buy=raise_on_cash)
 
     def _fire_etf_tier(self, bot: BotConfig, tier: TakeProfitTierState, mkt: ETFMarket, reason: str) -> list[dict[str, Any]]:
         settings = self.db.get_settings()
@@ -1692,12 +1858,15 @@ class CustomETFBotMixin:
         bot = self.db.get_bot(bot.id) or bot
         tier = next(t for t in bot.tp_tiers if t.tier == tier.tier)
         orders, comps = self._etf_inflight(bot.id)
-        resuming = bool(tier.etf_fired_date and tier.filled_shares > 0 and tier.tier != 3)
+        resuming = bool(tier.etf_fired_date and (
+            (tier.filled_shares > 0 and tier.tier != 3)
+            or any(l.halt_reason and l.halt_reason not in _RESUMABLE_HALTS for l in tier.etf_legs)
+        ))
         if resuming:
             qtys = {
                 l.symbol: self._etf_missing(tier, l, orders, comps)
                 for l in tier.etf_legs
-                if l.halt_reason and not self._etf_leg_held(l, mkt.session)
+                if l.halt_reason in _RESUMABLE_HALTS and not self._etf_leg_held(l, mkt.session)
             }
         else:
             held = {l.symbol: l.user_hold_date for l in tier.etf_legs if self._etf_leg_held(l, mkt.session)}
@@ -1738,7 +1907,9 @@ class CustomETFBotMixin:
             if l.symbol in qtys:
                 l.halt_reason = ""
                 l.est_price = round(mkt.prices.get(l.symbol) or l.est_price, 4)
-        self.db.save_bot(bot)
+        with self.db.atomic():
+            self._bind_etf_basket_account(tier.etf_basket_id, resuming=resuming)
+            self.db.save_bot(bot)
         # A dropped constituent may have no live price; it is refilled once it trades again
         # Wave 1 (5): exits only need a live stream + today's contract (a locked limit-down leg still queues its sell)
         sendable = {s: q for s, q in qtys.items() if s in mkt.prices and self._is_quote_exit_tradable(mkt.quotes[s], mkt.session)}
@@ -1748,7 +1919,7 @@ class CustomETFBotMixin:
 
     def _send_fired_basket(
         self, bot: BotConfig, kind: LegType, index: int, b: BasketState, action: Literal["BUY", "SELL"], qtys: dict[str, int],
-        mkt: ETFMarket, reason: str, idempotency_key: Optional[str],
+        mkt: ETFMarket, reason: str, idempotency_key: Optional[str], *, manual_buy=False,
     ) -> list[dict[str, Any]]:
         basket_id = b.etf_basket_id or ""
         try:
@@ -1762,14 +1933,32 @@ class CustomETFBotMixin:
                 fresh = self.db.get_bot(bot.id)
                 fb = self._find_etf_basket(fresh, kind, index) if fresh else None
                 if fresh is not None and fb is not None:
-                    self._unfire_etf_basket(fb)
-                    self.db.save_bot(fresh)
+                    with self.db.atomic():
+                        self._unfire_etf_basket(fb)
+                        self.db.save_bot(fresh)
+                        if idempotency_key:
+                            self.db.delete_kv("etf_gap_intent:" + basket_id)
+                            self.db.delete_kv("etf_manual_trigger:" + idempotency_key)
             raise
-        self._record_etf_send(bot.id, kind, index, rows)
-        if not any(r["sent"] or r["outcome"] in ("rejected", "unknown") for r in rows):
+        with self.db.atomic():
+            self._record_etf_send(bot.id, kind, index, rows)
+            refills = [c for c in self.db.list_compensation_orders_by_basket(basket_id)
+                       if c.bot_id == bot.id and c.cycle_count == bot.cycle_count and c.action == action
+                       and c.source == "bot" and c.status in ("queued", "processing", "resting_limit")]
+            if manual_buy and not refills and not any(r["sent"] or r["status"] in _UNCLEAR for r in rows):
+                fresh = self.db.get_bot_checked(bot.id)
+                fb = self._find_etf_basket(fresh, kind, index) if fresh else None
+                if fb and fb.etf_basket_id == basket_id:
+                    self._unfire_etf_basket(fb)
+                    fb.status = "waiting"
+                    self.db.save_bot(fresh)
+                    self.db.delete_kv("etf_gap_intent:" + basket_id)
+                    if idempotency_key:
+                        self.db.delete_kv("etf_manual_trigger:" + idempotency_key)
+        if not refills and not any(r["sent"] or r["outcome"] in ("rejected", "unknown") for r in rows):
             return []
         title = f"第 {index} 批買進" if kind == "tranche" else (b.label if isinstance(b, TakeProfitTierState) else "賣出")
-        return [self._etf_basket_event(self.db.get_bot(bot.id) or bot, action, reason, rows, title=title)]
+        return [self._etf_basket_event(self.db.get_bot(bot.id) or bot, action, reason, rows, title=title, refills=refills)]
 
     def _stop_etf_buys_for_exit(self, bot_id: str) -> list[dict[str, Any]]:
         orders, comps = self._etf_inflight(bot_id)
@@ -1786,12 +1975,24 @@ class CustomETFBotMixin:
 
     # ---------- Queue: next-open baskets and same-day refills ----------
 
+    def _size_etf_comp(self, item, qty, price=None):
+        item.quantity = qty
+        if self.market == "TW" and item.action == "BUY":
+            limit = self._round_market_price(
+                (price or item.original_trigger_price) * (1 + item.slippage_limit_pct / 100),
+                item.symbol, "up", clamp_limits=False,
+            )
+            item.budget_cap_usd = self._calc_fees(
+                "BUY", qty, limit, symbol=item.symbol, tif=item.tif,
+            ).buy_cash_reserve_net if qty else 0.0
+        return item
+
     def _new_etf_comp(
         self, bot: BotConfig, kind: LegType, index: int, b: BasketState, action: Literal["BUY", "SELL"], leg: ETFBasketLeg,
         qty: int, session: MarketSessionInfo, reason: str, *, gap: bool,
     ) -> QueuedCompensationOrder:
         settings = self.db.get_settings()
-        return QueuedCompensationOrder(
+        item = QueuedCompensationOrder(
             id=f"comp-{uuid.uuid4().hex[:10]}",
             source="bot",
             bot_id=bot.id,
@@ -1819,6 +2020,12 @@ class CustomETFBotMixin:
             target_et_date=b.etf_fired_date,
             created_at=utc_now_iso(),
         )
+        if gap and b.etf_basket_id:
+            if key := self.db.get_kv("etf_gap_intent:" + b.etf_basket_id):
+                item.intent_id = f"{key}|gap:{leg.symbol}"
+        if self.market == "TW":
+            schedule_tw_comp(item, session)
+        return self._size_etf_comp(item, qty, leg.est_price)
 
     @staticmethod
     def _etf_retry_at(leg: ETFBasketLeg, kind: str, index: int) -> Optional[str]:
@@ -1848,6 +2055,8 @@ class CustomETFBotMixin:
             self.db.save_bot(fresh)
         ev = {
             "event": "etf_bot_basket_queued",
+            "queued": True, "queued_comp_ids": [c.id for c in rows], "queued_shares": sum(c.quantity for c in rows),
+            "sent_quantity": 0, "unknown": False,
             "etf_basket": True,
             "bot_id": bot.id,
             "bot_name": bot.name,
@@ -1864,7 +2073,7 @@ class CustomETFBotMixin:
         self._emit("etf_bot_basket_queued", ev)
         return ev
 
-    def _queue_etf_gaps(self, bot_id: str) -> list[dict[str, Any]]:
+    def _queue_etf_gaps(self, bot_id: str, *, only_basket_id=None) -> list[dict[str, Any]]:
         """Queue a same-day refill for every fired constituent that is simply missing (rejected, expired, cancelled
         outside GridTrader, interrupted). Halted, user-held and unclear constituents are left alone."""
         bot = self.db.get_bot(bot_id)
@@ -1874,18 +2083,38 @@ class CustomETFBotMixin:
         if self._must_queue_for_rth(session):
             return []  # refills are sent while the market is open; anything missing carries over to the next day (A8)
         killed = self.is_kill_switch_active()
-        orders, comps = self._etf_inflight(bot.id)
         added: list[QueuedCompensationOrder] = []
         with self.db.atomic():
+            bot = self.db.get_bot_checked(bot_id)
+            if not bot:
+                return []
+            self._refresh_etf_basket_status(bot)
+            orders, comps = self._etf_inflight(bot.id)
             for kind, idx, b in self._etf_baskets(bot):
-                if not b.etf_fired_date:
+                if not b.etf_fired_date or b.status == "skipped":
+                    continue
+                if only_basket_id and only_basket_id != b.etf_basket_id:
+                    continue
+                if any(o.etf_basket_id == b.etf_basket_id and o.status in _UNCLEAR for o in orders):
                     continue
                 action: Literal["BUY", "SELL"] = "BUY" if kind == "tranche" else "SELL"
+                rejected = None
                 for l in b.etf_legs:
                     missing = self._etf_missing(b, l, orders, comps)
                     if missing <= 0 or l.halt_reason or self._etf_leg_held(l, session):
                         continue
-                    if any(o.etf_basket_id == b.etf_basket_id and o.symbol == l.symbol and o.status in _UNCLEAR for o in orders):
+                    if action == "BUY":
+                        # Older ledgers may have committed a rejection before
+                        # recording its halt. Read history once per missing basket.
+                        if rejected is None:
+                            rejected = {o.symbol: o for o in self.db.list_orders_by_etf_basket(b.etf_basket_id)
+                                        if o.action == "BUY" and o.status == "rejected" and o.reject_category
+                                        and o.reject_category not in _RETRYABLE_REJECTS}
+                        if failed := rejected.get(l.symbol):
+                            self._record_etf_rejection(l, action, failed.note, failed.reject_category)
+                            continue
+                    if action == "BUY" and l.attempts >= MAX_GAP_RETRIES:
+                        l.halt_reason = f"{_HALT_CAP}（{MAX_GAP_RETRIES} 次），{l.last_error}"
                         continue
                     if killed or (action == "BUY" and bot.buy_paused):
                         l.halt_reason = _HALT_KILL if killed else _HALT_BUY_PAUSED
@@ -1899,6 +2128,8 @@ class CustomETFBotMixin:
                         bot, kind, idx, b, action, l, missing, session,
                         f"自組ETF {bot.symbol} 缺口{'補買' if action == 'BUY' else '補賣'}（{why}）", gap=True,
                     )
+                    if self.db.comp_cancelled(comp):
+                        continue
                     self.db.save_compensation_order(comp)
                     added.append(comp)
             self._refresh_etf_basket_status(bot)
@@ -1927,6 +2158,8 @@ class CustomETFBotMixin:
             if live is None or live.status != "queued":
                 continue
             item = live
+            if self._quarantine_foreign_comp(item, events):
+                continue
             bot = self.db.get_bot(item.bot_id or "")
             b = self._find_etf_basket(bot, item.leg_type, item.leg_index) if bot else None
             if bot is None or b is None or item.cycle_count != bot.cycle_count or b.etf_basket_id != item.etf_basket_id:
@@ -2011,7 +2244,7 @@ class CustomETFBotMixin:
                 l.symbol: l.planned_shares
                 for l in plan_basket_buy(
                     tr.allocated_usd, self._etf_leg_specs(mkt.etf.constituents, mkt.prices, bot.slippage_limit_pct),
-                    fee_rate, min_fee, keep_every_leg=True,
+                    fee_rate, min_fee, keep_every_leg=True, tw_settings=settings if self.market == "TW" else None,
                 )
             }
             need = 0.0
@@ -2026,11 +2259,13 @@ class CustomETFBotMixin:
                 want = min(c.quantity, sized.get(l.symbol, 0))
                 l.planned_shares = l.filled_shares + live_l + want
                 l.est_price = round(mkt.prices[l.symbol], 4)
-                c.quantity = want  # original_trigger_price stays the FIRE-time price: it anchors the leg's cap
-                if want > 0:
+                self._size_etf_comp(c, want, l.est_price)  # keep the original trigger as the price cap anchor
+                if self.market == "TW":
+                    need += c.budget_cap_usd
+                elif want > 0:
                     need += self._calc_fees(
                         "BUY", want, round(l.est_price * (1.0 + bot.slippage_limit_pct / 100.0), 2), symbol=l.symbol
-                    ).net_settlement_usd
+                    ).buy_cash_reserve_net
             gate = self._evaluate_buy_cash_gate(
                 round(need, 2), exclude_comp_ids={c.id for c in mine} | later, symbol=bot.symbol,
                 notify_on_block=True, respect_fail_cache=True,
@@ -2068,30 +2303,58 @@ class CustomETFBotMixin:
         # Take-profit basket: never cancelled by a gap-down; each leg rests at its floor (A2-comp / A8)
         return mkt
 
+    def _etf_dispatch_state(self, item):
+        """Refresh after any quote RPC and before claiming or sending a queued leg."""
+        live = self.db.get_compensation_order(item.id)
+        if not live or live.status != item.status or self.db.cancel_comp_if_marked(live):
+            return None
+        bot = self.db.get_bot_checked(item.bot_id or "")
+        b = self._find_etf_basket(bot, item.leg_type, item.leg_index) if bot else None
+        leg = next((l for l in b.etf_legs if l.symbol == item.symbol), None) if b else None
+        if (not bot or not leg or b.status == "skipped" or b.etf_basket_id != item.etf_basket_id or bot.cycle_count != item.cycle_count
+                or bot.is_paused or bot.status == "paused" or (bot.buy_paused and item.action == "BUY")):
+            self._close_etf_comp(item, "cancelled_user", "對應機器人或批次已停止，取消排隊單")
+            return None
+        if self._etf_leg_held(leg, self.get_market_session()):
+            self._close_etf_comp(item, "cancelled_user", "使用者已手動撤單，今日不再補單")
+            return None
+        if item.action == "BUY" and max(item.retry_count, leg.attempts) >= MAX_GAP_RETRIES and not leg.halt_reason:
+            leg.halt_reason = f"{_HALT_CAP}（{MAX_GAP_RETRIES} 次），{leg.last_error}"
+            self.db.save_bot(bot)
+        if leg.halt_reason:
+            failed = leg.halt_reason.startswith((_HALT_REJECT, _HALT_CAP))
+            self._close_etf_comp(item, "failed" if failed else "cancelled_user", leg.halt_reason)
+            return None
+        orders, comps = self._etf_inflight(bot.id)
+        if any(o.etf_basket_id == b.etf_basket_id and o.status in _UNCLEAR for o in orders):
+            if item.status == "processing":
+                item.status = "queued"
+                self.db.save_compensation_order(item)
+            return None
+        qty = min(live.quantity, self._etf_missing(b, leg, orders, comps, exclude_comp_id=item.id))
+        if qty <= 0:
+            self._close_etf_comp(item, "executed", "缺口已補齊")
+            return None
+        return bot, qty
+
     def _run_etf_comp(
         self, item: QueuedCompensationOrder, later: set[str], settings: AppSettings
     ) -> Optional[dict[str, Any]]:
         """Send one queued constituent. The row is reused across attempts; real progress comes from the orders."""
-        bot = self.db.get_bot(item.bot_id or "")
-        b = self._find_etf_basket(bot, item.leg_type, item.leg_index) if bot else None
-        leg = next((l for l in b.etf_legs if l.symbol == item.symbol), None) if b else None
-        if bot is None or b is None or leg is None:
-            self._close_etf_comp(item, "cancelled_user", "對應的機器人批次已結束，取消排隊單")
+        state = self._etf_dispatch_state(item)
+        if not state:
             return None
-        orders, comps = self._etf_inflight(bot.id)
-        if any(o.etf_basket_id == b.etf_basket_id and o.symbol == item.symbol and o.status in _UNCLEAR for o in orders):
-            self._close_etf_comp(item, "failed", f"{item.symbol} 已有狀態不明委託，停止自動補單，請人工核對")
-            return None
-        qty = min(item.quantity, self._etf_missing(b, leg, orders, comps, exclude_comp_id=item.id))
-        if qty <= 0:
-            self._close_etf_comp(item, "executed", "缺口已補齊")
-            return None
+        bot, qty = state
 
         def defer(note: str, seconds: int = 60) -> None:
-            item.status = "queued"
-            item.resolution_note = note
-            item.next_retry_at = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
-            self.db.save_compensation_order(item)
+            with self.db.atomic():
+                if self.db.cancel_comp_if_marked(item):
+                    return
+                item.status = "queued"
+                item.planned_exec_qty = None
+                item.resolution_note = note
+                item.next_retry_at = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+                self.db.save_compensation_order(item)
 
         quote = self.broker.get_quote(item.symbol)
         session = self.get_market_session()
@@ -2136,9 +2399,14 @@ class CustomETFBotMixin:
             bound = ref * (1.0 + item.max_chase_pct / 100.0)
         elif ref > 0 and item.action == "SELL" and not item.is_trailing_stop:
             bound = ref * (1.0 - item.max_drop_pct / 100.0)
-        if not self.db.claim_compensation_order(item.id, "queued"):
-            return None
-        item.status = "processing"
+        with self.db.atomic():
+            if not self.db.claim_compensation_order(item.id, "queued"):
+                return None
+            item.status = "processing"
+            state = self._etf_dispatch_state(item)
+            if not state:
+                return None
+            bot, qty = state
         label = f"缺口補單第 {item.retry_count + 1} 次" if item.is_gap_fill else "開盤補償"
         try:
             row = self._execute_etf_bot_leg(
@@ -2163,36 +2431,41 @@ class CustomETFBotMixin:
                 if still <= 0:
                     self._close_etf_comp(item, "executed", "缺口已補齊")
                     return None
-                item.quantity = min(int(item.quantity), still)
+                self._size_etf_comp(item, min(int(item.quantity), still), px)
             item.is_gap_fill = True
             defer(f"執行異常，稍後重試：{exc}")
             return None
         outcome, rest = row["outcome"], qty - int(row["sent"])
-        if outcome == "ok" and rest <= 0:
+        if outcome == "cancelled_user" or self.db.cancel_comp_if_marked(item):
+            return None
+        if outcome == "cancelled":
+            self._close_etf_comp(item, "executed", row["message"])
+        elif outcome == "ok" and rest <= 0:
             self._close_etf_comp(item, "executed", f"{label}已送出 {qty:,} 股（限價 {cur}{row['limit_price']:.2f}）")
         elif outcome == "unknown":
-            self._close_etf_comp(item, "failed", "委託狀態不明，已鎖定待核對，不自動重送")
+            item.is_gap_fill = True
+            defer("同籃委託待券商核對，確認後僅續補未送出的股數", 5)
         elif outcome in ("cash", "disposition"):
             # Wave 2 (A11/A4): wait (retry every 5 minutes) until funds arrive / the disposition clears
             item.wait_code = "cash_wait" if outcome == "cash" else "disposition_buy_hold"
             if int(row["sent"]) > 0:
                 # Red-team P1-12: part of the whole+odd split already went out -> the row keeps ONLY the unsent
                 # remainder and becomes a refill, so the next round never re-sizes / re-buys what was sent
-                item.quantity = max(rest, 0)
+                self._size_etf_comp(item, max(rest, 0), px)
                 item.is_gap_fill = True
             defer(f"{row['message']}（保留意圖，自動續等）", 300)
         else:
-            item.quantity = rest
+            self._size_etf_comp(item, rest, px)
             if outcome == "rejected":
                 item.retry_count += 1
-                self._note_etf_leg_failure(
-                    OrderRecord(
-                        id="", broker_order_id="", broker_type=self.broker.broker_type, bot_id=bot.id, leg_type=item.leg_type,
-                        leg_index=item.leg_index, etf_basket_id=item.etf_basket_id, symbol=item.symbol, action=item.action,
-                        quantity=rest, limit_price=px, notional_usd=0.0, fee_usd=0.0, status="rejected", created_at="",
-                    ),
-                    str(row["message"]),
-                )
+                fresh = self.db.get_bot_checked(bot.id)
+                basket = self._find_etf_basket(fresh, item.leg_type, item.leg_index) if fresh else None
+                halt = next((l.halt_reason for l in basket.etf_legs if l.symbol == item.symbol), "") if (
+                    basket and basket.etf_basket_id == item.etf_basket_id) else ""
+                if halt:
+                    self._close_etf_comp(item, "failed", halt)
+                    self._refresh_etf_bot(bot.id)
+                    return {"event": "compensation_failed", "item": item.model_dump(), "reason": halt}
             base, cap = (30, 120) if item.is_trailing_stop else (60, 600)
             item.is_gap_fill = True
             defer(
@@ -2202,7 +2475,10 @@ class CustomETFBotMixin:
         self._refresh_etf_bot(bot.id)
         if row["sent"] <= 0:
             return None
-        return self._etf_basket_event(self.db.get_bot(bot.id) or bot, item.action, label, [row], title=label)
+        retained = self.db.get_compensation_order(item.id)
+        refills = [retained] if retained and retained.status == "queued" and outcome != "unknown" else []
+        return self._etf_basket_event(self.db.get_bot(bot.id) or bot, item.action, label, [row],
+                                      title=label, refills=refills)
 
     def _alert_etf_stop_unfilled(self, bot: BotConfig, symbol: str, reason: str) -> None:
         key = f"etf-stop:{bot.id}:{symbol}"
@@ -2288,9 +2564,14 @@ class CustomETFBotMixin:
             return events
         return events + self._evaluate_etf_exits(bot, mkt, nav)
 
-    def _evaluate_etf_buys(self, bot: BotConfig, mkt: ETFMarket, nav: float) -> list[dict[str, Any]]:
+    @staticmethod
+    def _etf_first_tranche_filled(bot):
         t1 = bot.tranches[0] if bot.tranches else None
-        t1_locked = bool(t1 and (t1.status == "filled" or (t1.filled_shares > 0 and bot.t1_anchor_price)))
+        return bool(t1 and t1.status == "filled" and t1.filled_shares > 0
+                    and bot.t1_anchor_price is not None and float(bot.t1_anchor_price) > 0)
+
+    def _evaluate_etf_buys(self, bot: BotConfig, mkt: ETFMarket, nav: float) -> list[dict[str, Any]]:
+        t1_locked = self._etf_first_tranche_filled(bot)
         for tr in bot.tranches:
             if bot.anchor_mode == "deep_dip" and tr.index > 1 and not t1_locked:
                 break
@@ -2474,13 +2755,69 @@ class CustomETFBotMixin:
             "symbol": bot.symbol,
             "held_shares": bot.total_shares,
             "untradable_minutes": mins,
-            "reason": f"自組 ETF 機器人 {bot.name} 於{'盤中交易時段' if self.market == 'TW' else '美股正規盤'}已連續 {mins} 分鐘無法取得有效合成淨值（{why}），期間自動買賣與移動停利暫停，請留意盤況！",
+            "reason": (f"自組 ETF 機器人 {bot.name} 已連續 {mins} 分鐘無法取得有效合成淨值（{why}），"
+                       "自動買賣與移動停利暫停。行情恢復後系統會自動繼續監控，如需立即出場請先核對券商持股及掛單。"),
         }
         self._emit("quote_untradable_alert", ev)
         self._push_notifications([ev])
         return [ev]
 
     # ---------- Manual one-tap orders ----------
+
+    def _replay_etf_trigger(self, key, saved):
+        raw = self.db.get_kv("etf_manual_trigger:" + key)
+        if not raw:
+            if not saved or not saved.get("etf_basket") or "queued_comp_ids" not in saved:
+                return None
+            # Pre-R30 cached receipts did not have a reverse lookup.
+            comps = [self.db.get_compensation_order(cid) for cid in saved["queued_comp_ids"]]
+            active = [c for c in comps if c and c.status in ("queued", "processing", "resting_limit")]
+            return dict(saved, idempotent_replay=True, queued=bool(active),
+                        queued_comp_ids=[c.id for c in active], queued_shares=sum(c.quantity for c in active))
+        trigger = json.loads(raw)
+        bot = self.db.get_bot_checked(trigger["bot_id"])
+        basket_id, index = trigger["basket_id"], trigger["tranche_index"]
+        if not bot:
+            if saved:
+                return dict(saved, idempotent_replay=True, queued=False, queued_comp_ids=[], queued_shares=0)
+            raise ValueError("原機器人已移除，未重複下單")
+        if not saved and not bot.is_paused and not bot.buy_paused:
+            # The firing transaction may have committed before any leg was saved.
+            # Recover only that basket, without dispatching or selecting another tranche.
+            self._queue_etf_gaps(bot.id, only_basket_id=basket_id)
+            bot = self.db.get_bot_checked(bot.id)
+        orders = [o for o in self.db.list_orders_by_etf_basket(basket_id)
+                  if o.bot_id == bot.id and o.leg_index == index and o.action == "BUY"]
+        active = [c for c in self.db.list_compensation_orders_by_basket(basket_id)
+                  if c.bot_id == bot.id and c.leg_index == index and c.action == "BUY"
+                  and c.status in ("queued", "processing", "resting_limit") and not self.db.comp_cancelled(c)]
+        rows = [dict(symbol=o.symbol, action=o.action, quantity=o.quantity, limit_price=o.limit_price,
+                     fill_price=o.fill_price, sent=dispatched_quantity(o), filled=o.filled_quantity,
+                     outcome="unknown" if o.status in _UNCLEAR else o.status if o.status in ("rejected", "cancelled") else "ok",
+                     status=o.status, message="") for o in orders]
+        # A crash can happen after the trigger commits and before the first order is saved.
+        tranche = self._find_etf_basket(bot, "tranche", index)
+        if tranche and tranche.etf_basket_id == basket_id:
+            recorded = {o.symbol for o in orders}
+            rows.extend(dict(symbol=l.symbol, action="BUY", quantity=l.planned_shares,
+                             limit_price=l.est_price, fill_price=None, sent=0, filled=l.filled_shares,
+                             outcome="deferred", status="deferred", message=l.last_error)
+                        for l in tranche.etf_legs if l.symbol not in recorded and l.planned_shares)
+        result = self._etf_basket_event(bot, "BUY", "此批次已記錄，未重複下單", rows,
+                                        title=f"第 {index} 批買進", refills=active, emit=False)
+        result.update(idempotent_replay=True, basket_id=basket_id, tranche_index=index)
+        if not active:
+            result.update(queued=False, queued_comp_ids=[], queued_shares=0)
+        if (tranche and tranche.etf_basket_id == basket_id and tranche.etf_fired_date
+                and tranche.status != "skipped" and not bot.is_paused and not bot.buy_paused
+                and not self.is_kill_switch_active() and self._must_queue_for_rth()
+                and any(l.symbol not in recorded and not l.halt_reason
+                        and self._etf_missing(tranche, l, [], active)
+                        and not self.db.get_kv(f"comp_rem_cancelled:{key}|gap:{l.symbol}")
+                        for l in tranche.etf_legs)):
+            result["has_pending_gap_intent"] = True
+            result["message"] += "。此批次已觸發，系統將在下一個可交易時段自動補買尚未送出的股數。"
+        return result
 
     def _place_manual_etf_bot_order(
         self, bot: BotConfig, action: str, quantity: Optional[int], sell_ratio_pct: Optional[float], budget_usd: Optional[float],
@@ -2492,15 +2829,35 @@ class CustomETFBotMixin:
             if sent:
                 rows = [
                     {"symbol": o.symbol, "action": o.action, "quantity": o.quantity, "limit_price": o.limit_price,
-                     "fill_price": o.fill_price, "sent": o.quantity, "filled": o.filled_quantity, "outcome": "ok",
+                     "fill_price": o.fill_price, "sent": dispatched_quantity(o), "filled": o.filled_quantity,
+                     "outcome": "unknown" if o.status in _UNCLEAR else o.status if o.status in ("rejected", "cancelled") else "ok",
                      "status": o.status, "message": ""}
                     for o in sent
                 ]
                 return {**self._etf_basket_event(bot, action, "此請求先前已送出，未重複下單", rows, title="手動下單"), "idempotent_replay": True}
-        mkt = self._snapshot_etf_market(self._load_bot_etf(bot.custom_etf_id or ""), bot)
-        blocker = self._etf_market_blocker(mkt)
-        if blocker:
-            raise ValueError(f"自組 ETF {bot.symbol} 目前無法送單：{blocker}")
+        etf = self._load_bot_etf(bot.custom_etf_id or "")
+        if action == "SELL":
+            # An exit uses actual inventory and each exchange quote, independent of the synthetic NAV.
+            session = self.get_market_session()
+            quotes = {}
+            for c in bot.etf_constituents:
+                if c.shares <= 0:
+                    continue
+                try:
+                    quotes[c.symbol] = self.broker.get_quote(c.symbol)
+                except MutationCancelledError:
+                    raise
+                except Exception:
+                    logger.warning("ETF exit quote unavailable for %s", c.symbol, exc_info=True)
+            prices = {s: q.price for s, q in quotes.items() if self._is_quote_exit_tradable(q, session)}
+            if bot.total_shares and not prices:
+                raise ValueError("持有的成分股目前均無有效賣出報價，請待行情恢復後再試。")
+            mkt = ETFMarket(etf=etf, session=session, quotes=quotes, prices=prices)
+        else:
+            mkt = self._snapshot_etf_market(etf, bot)
+            blocker = self._etf_market_blocker(mkt)
+            if blocker:
+                raise ValueError(f"自組 ETF {bot.symbol} 目前無法送單：{blocker}")
         offline = self._check_broker_healthy_for_order()
         if offline is not None:
             return offline
@@ -2511,7 +2868,7 @@ class CustomETFBotMixin:
         res = next((e for e in reversed(evs) if e.get("etf_basket")), None)
         if res is None:
             raise ValueError("目前沒有可送出的成分股委託（可能資金不足、券商離線或已有在途委託），請確認後再試")
-        if not any(l["status"] in ("filled", "submitted", "needs_review") for l in res["legs"]):
+        if not (res["sent_quantity"] or res["unknown"] or res.get("queued_comp_ids")):
             why = "；".join(f"{l['symbol']}：{l['message']}" for l in res["legs"] if l.get("message"))
             raise ValueError(f"整籃委託均未送出。{why}")
         if eff_idem:
@@ -2535,9 +2892,13 @@ class CustomETFBotMixin:
         settings = self.db.get_settings()
         fee_rate, min_fee = self._effective_buy_fee_rate(settings), self._etf_min_fee(settings)
         specs = self._etf_leg_specs(mkt.etf.constituents, mkt.prices, bot.slippage_limit_pct)
-        legs = plan_basket_buy(budget_usd, specs, fee_rate, min_fee)
+        legs = plan_basket_buy(
+            budget_usd, specs, fee_rate, min_fee, tw_settings=settings if self.market == "TW" else None,
+        )
         if any(l.planned_shares < 1 for l in legs):
-            need = round_up_budget(max(_buy_cost(1, s.limit_price, fee_rate, min_fee) / s.weight for s in specs), self.currency)
+            tw_settings = settings if self.market == "TW" else None
+            need = round_up_budget(max(
+                _leg_reserve(s, 1, fee_rate, min_fee, tw_settings) / s.weight for s in specs), self.currency)
             raise ValueError(f"加碼金額不足，每檔成分股至少須買得到 1 股；建議最低 {self._cur()}{need:,.0f}")
         gate = self._evaluate_buy_cash_gate(
             round(sum(l.est_cost_usd for l in legs), 2), force_refresh_broker=True, respect_fail_cache=False,
@@ -2569,11 +2930,11 @@ class CustomETFBotMixin:
                     self._request_cancel_order(o, "手動全部賣出，先撤銷既有在途委託")
             bot = self.db.get_bot(bot.id) or bot
         rows_in = [
-            (c.symbol, c.shares, self._free_etf_bot_shares(bot, c.symbol), mkt.prices.get(c.symbol) or c.avg_cost, c.target_weight_pct)
+            (c.symbol, c.shares, self._free_etf_bot_shares(bot, c.symbol), mkt.prices[c.symbol], c.target_weight_pct)
             for c in bot.etf_constituents
-            if c.shares > 0
+            if c.shares > 0 and c.symbol in mkt.prices
         ]
-        qtys = {s: q for s, q in allocate_rebalancing_sell(rows_in, ratio).items() if s in mkt.prices}
+        qtys = allocate_rebalancing_sell(rows_in, ratio)
         if not qtys:
             raise ValueError("目前沒有可賣股數（可能皆有在途賣單，或部位太小無法按比例切分），請稍後再試")
         label = "手動全部賣出" if ratio >= 100.0 else f"手動賣出 {ratio:g}%"
@@ -2581,6 +2942,9 @@ class CustomETFBotMixin:
             bot, leg_type="manual_bot", leg_index=0, basket_id=f"ebm-{uuid.uuid4().hex[:10]}", action="SELL", qtys=qtys,
             prices=mkt.prices, note=f"自組ETF {bot.symbol}｜{label}", idempotency_key=eff_idem,
         )
+        skipped = sorted(c.symbol for c in bot.etf_constituents if c.shares and c.symbol not in mkt.prices)
+        if skipped:
+            label += f"。{'、'.join(skipped)} 報價無法確認，未送出賣單，請核對持股並於行情恢復後另行處理"
         return [self._etf_basket_event(self.db.get_bot(bot.id) or bot, "SELL", label, rows, title=label)]
 
     # ---------- Paper stress test ----------

@@ -1,5 +1,6 @@
 // GridTrader route C - M4-A shared engine types (see engine_types.hpp).
 #include "engine/engine_types.hpp"
+#include "engine/review_resolution.hpp"
 
 #include "core/crypto.hpp"
 #include "market/feeds/market_data_provider_synth.hpp"
@@ -230,6 +231,7 @@ void set_status(storage::OrderRecord& o, core::OrderStatus to) {
         throw IllegalTransition("order " + o.id + ": illegal status transition " + std::string(core::to_string(o.status)) +
                                 " -> " + std::string(core::to_string(to)));
     }
+    if (to != core::OrderStatus::NeedsReview) o.review_kind.clear();
     o.status = to;
 }
 
@@ -245,7 +247,44 @@ bool set_tier_status(storage::TakeProfitTierState& t, core::TierStatus to) noexc
     return true;
 }
 
-Json order_json(const storage::OrderRecord& o) { return storage::codec::encode_order(o); }
+namespace {
+// Only legacy rows lack a running principal. Lifetime fees include past sells, so use them only
+// when consistent with the recorded average. Subsequent mutations carry the gross independently.
+Money opening_gross(std::optional<Money> pure, Shares shares, Money basis, Px avg, std::optional<Money> fees) {
+    if (!shares.is_positive()) return {};
+    if (pure) return *pure;
+    if (fees && basis > *fees && per_share_2dp(basis - *fees, shares.count()) == avg) return r2(basis - *fees);
+    const auto legacy = notional_2dp(avg, shares);
+    return basis.is_positive() && legacy > basis && legacy - basis <= Money::from_raw(core::checked_mul(shares.count(), 50))
+               ? basis : legacy;
+}
+}  // namespace
+
+Money held_gross(const storage::BotConfig& b) {
+    return opening_gross(b.pure_cost, b.total_shares, b.total_cost_basis, b.avg_cost, b.fees_paid_usd);
+}
+Money held_gross(const storage::ManualPosition& p) {
+    return opening_gross(p.pure_cost, p.shares, p.total_cost_basis, p.avg_cost, std::nullopt);
+}
+Money held_gross(const storage::EtfConstituent& c) {
+    return opening_gross(c.pure_cost, c.shares, c.total_cost_basis, c.avg_cost, c.fees_paid_usd);
+}
+Money gross_after_sale(Money gross, Shares before, Shares sold) {
+    if (sold >= before) return {};
+    return r2(gross - mul_frac_2dp(gross, sold.count(), before.count()));
+}
+
+Json order_json(const storage::OrderRecord& o) {
+    Json row = storage::codec::encode_order(o);
+    if ((o.tentative_fill_price || o.pricing_requires_deals) && !row.contains("review_kind")) row["review_kind"] = "tentative_price";
+    if (o.manually_filled || o.manual_fill_reversed || o.fee_manually_verified ||
+        o.status == core::OrderStatus::NeedsReview || o.status == core::OrderStatus::Unknown ||
+        o.status == core::OrderStatus::CancelPending || o.status == core::OrderStatus::PendingSubmit || o.tentative_fill_price) {
+        row["review_revision"] = review_revision(o);
+        row["fee_manually_verified"] = o.fee_manually_verified;
+    }
+    return row;
+}
 Json bot_json(const storage::BotConfig& b) { return storage::codec::encode_bot(b); }
 Json pools_json(const storage::AccountPools& p) { return storage::codec::encode_pools(p); }
 Json money_json(Money m) { return storage::codec::raw_to_json(m.raw(), Money::kDecimals); }

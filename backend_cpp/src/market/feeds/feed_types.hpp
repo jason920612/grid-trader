@@ -53,10 +53,13 @@ struct Quote {
     bool extended_hours_supported{false};
     bool rth_session_ready{false};  // M4-Fix-2 P1-14: fail safe - only a producer that VERIFIED today's RTH open sets it
     bool is_halted{false};
+    bool halt_status_verified{false};  // M06: explicit tradable_status==1 verified on live US snapshot
     std::string split_adjusted_through_date;
     bool display_only{false};  // TWSE MIS: never tradable
     QuoteOrigin origin{QuoteOrigin::Unknown};
     bool is_simtrade{false};  // a trial-match (試撮) print: never a trigger
+    bool tw_limit_down_locked{false};  // R30: explicit TW locked-limit-down book evidence (excluded from JSON)
+    bool tw_limit_up_locked{false};    // R30: explicit TW locked-limit-up book evidence (excluded from JSON)
 };
 
 // Python: the only sources an order / off-hours planning may use (strategy_engine SE:999).

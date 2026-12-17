@@ -261,7 +261,7 @@ TEST_SUITE("wave0.p6.fixes") {
         broker::BrokerTradeStatus tr;
         tr.broker_order_id = "BRK-LATE-P103";
         tr.symbol = "NVDA";
-        tr.action = core::Action::Buy;
+        tr.action = core::Action::Buy; tr.has_action = true;
         tr.status = broker::TradeStatus::Submitted;
         tr.order_qty = sh(5);
         tr.filled_qty = Shares{};
@@ -303,7 +303,7 @@ TEST_SUITE("wave0.p6.fixes") {
             broker::BrokerTradeStatus t1;
             t1.broker_order_id = ord.broker_order_id;
             t1.symbol = "NVDA";
-            t1.action = core::Action::Buy;
+            t1.action = core::Action::Buy; t1.has_action = true; t1.order_datetime_ms = e.clock.now_utc_ms();
             t1.status = broker::TradeStatus::PartiallyFilled;
             t1.order_qty = sh(10);
             t1.filled_qty = sh(5);
@@ -330,7 +330,7 @@ TEST_SUITE("wave0.p6.fixes") {
             CHECK(cash_after_mark < cash_before_mark);
 
             // Step 3: reverse_manual_fill MUST restore pre-correction cash AND tentative_fill_price AND prior order_fills!
-            (void)engine::reverse_manual_fill(*e.ctx, ord.id, "沖銷校正測試");
+            (void)engine::reverse_manual_fill(*e.ctx, ord.id, "沖銷校正測試", engine::review_revision(*e.ctx->db().get_order_by_id(ord.id)));
             CHECK(e.ctx->pools().broker_cash_usd == cash_before_mark);
             const auto restored = *e.ctx->db().get_order_by_id(ord.id);
             CHECK(restored.tentative_fill_price);
@@ -374,7 +374,7 @@ TEST_SUITE("wave0.p6.fixes") {
             broker::BrokerTradeStatus upd;
             upd.broker_order_id = ord.broker_order_id;
             upd.symbol = "2330";
-            upd.action = core::Action::Buy;
+            upd.action = core::Action::Buy; upd.has_action = true; upd.order_datetime_ms = e.clock.now_utc_ms();
             upd.status = broker::TradeStatus::Cancelled;
             upd.order_qty = sh(1000);
             upd.filled_qty = sh(200);
@@ -759,7 +759,7 @@ TEST_SUITE("wave0.p6.fixes") {
     }
 
     TEST_CASE("V-P1-20 & bonus: bounded kill global bucket, no 428 Oracle without X-Account-Id, duplicate Sec-Fetch-Site 400") {
-        m4capi::Rig rig;
+        m4capi::Rig rig(false, /*trust_reverse_proxy=*/true);
         const auto set_pin = rig.call("PUT", "/api/settings", R"({"access_pin":"SuperSafe1234"})", "paper");
         REQUIRE(set_pin.status == 200);
 

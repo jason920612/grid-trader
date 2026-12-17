@@ -54,7 +54,7 @@ TEST_SUITE("m4b.protections") {
         e.mock->limits = {px("900"), px("1100")};
         set_quote(e, "2330", "1000");
         manual(e, "2330", 2000, "900");
-        e.mock->results.push_back(result(broker::OrderOutcome::Filled, "TW-F1", "成交", broker::BrokerErrorCode::None, px("1000")));
+        e.mock->results.push_back(m4a::filled_result("TW-F1", "2330", core::Action::Buy, core::Shares::of(1000), px("1000"), e.clock.now_utc_ms()));
         REQUIRE(submit(e, draft("2330", Action::Buy, 1000, "1000", storage::OrderKind::Lmt, storage::TifType::Rod)).kind ==
                 engine::SubmitKind::Filled);
         auto lock = engine::manual_sell_lock(*e.ctx, "2330");

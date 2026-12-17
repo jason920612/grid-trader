@@ -19,10 +19,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { api, createIdempotencyKey, formatReconciledAlertSummary, isDefiniteRejectionError, reconcileUnknownOrderAlertsWithOrders } from '../api'
+import { api, createIdempotencyKey } from '../api'
 import type {
   BotItem,
-  CashflowEntry,
   ColorScheme,
   DashboardSnapshot,
   KBar,
@@ -52,7 +51,15 @@ import {
   isTwAccount,
 } from '../utils/format'
 import { getTogglePauseConfirm } from '../utils/botControls'
-import { compStatusLabel, intentDaysLabel, waitCodeLabel } from '../utils/compStatus'
+import { cancelReplyNotice, orderRowState, visibleOrders } from '../utils/orderDisplay'
+import { orderErrorNotice, orderNotice } from '../utils/orderNotice'
+import {
+  blankReviewFeeText, confirmManualReversal, pendingFillReview, reportReviewError, withReviewIdempotency, type ReviewPayload,
+} from '../utils/orderReview'
+import { reconcileStatus, type DashboardRefresh } from '../utils/reconcileStatus'
+import { isProcessingConflict, isReviewConflict } from '../utils/requestErrors'
+import type { TradingFeeds } from '../utils/tradingFeeds'
+import { compStatusLabel, intentDaysLabel, twSpotQueueNote, twSpotSchedule, waitCodeLabel } from '../utils/compStatus'
 import { brokerWord, nextExecutionFallback, orderCheckPlace, queuedExecution, waitingBuyLabel } from '../utils/marketCopy'
 import {
   DEFAULT_KBAR_RANGE,
@@ -73,7 +80,7 @@ import {
   type Instrument,
 } from '../utils/botInstrument'
 import { useAppDialog } from './AppDialogProvider'
-import { isTwT0UnconfirmedError, shouldShowTwT0ConfirmAction } from '../utils/cashDisplay'
+import { brokerCashForReview, isTwT0UnconfirmedError, shouldShowTwT0ConfirmAction } from '../utils/cashDisplay'
 import { mergeQuoteWithLive, type TimedLiveQuote } from '../utils/liveQuotePatch'
 import { CashDeficitAckModal } from './CashDeficitAckModal'
 import { CustomETFChart } from './CustomETFChart'
@@ -90,6 +97,9 @@ import { TerminalWorkspaceLayout, useTerminalWorkspace } from './TerminalWorkspa
 
 interface TradingTerminalViewProps {
   dashboard: DashboardSnapshot
+  hideBalance: boolean
+  feeds: TradingFeeds
+  reviewKeys: Map<string, string>
   watchlist: WatchlistItem[]
   positionProtections?: Record<string, PositionProtectionPlan>
   symbol: string
@@ -114,7 +124,7 @@ interface TradingTerminalViewProps {
   onRightModeChange: (m: RightPanelMode) => void
   colorScheme: ColorScheme
   onSelectBotDetail: (bot: BotItem) => void
-  onRefresh: () => Promise<void>
+  onRefresh: DashboardRefresh
   onOpenWallet: () => void
   onOpenCustomETF?: () => void
   onManageCustomETF?: (etfId: string) => void
@@ -128,6 +138,9 @@ type DockTab = 'bots' | 'compensation' | 'positions' | 'orders' | 'ledger'
 
 export function TradingTerminalView({
   dashboard,
+  hideBalance,
+  feeds,
+  reviewKeys,
   watchlist,
   positionProtections = {},
   symbol,
@@ -152,10 +165,11 @@ export function TradingTerminalView({
   onManageCustomETF,
   onDeleteCustomETF,
   deletingCustomEtfId = null,
-  onNotify,
+  onNotify: notify,
   refreshKey,
 }: TradingTerminalViewProps) {
   const dialog = useAppDialog()
+  const onNotify = useCallback((message: string) => notify(orderNotice(message)), [notify])
   const colors = getMarketColors(colorScheme)
   const acctId = dashboard.account?.account_id || dashboard.broker.broker_type
   const isPaperAccount = checkPaperAccount(acctId)
@@ -242,8 +256,8 @@ export function TradingTerminalView({
   // Bottom dock state
   const [dockTab, setDockTab] = useState<DockTab>('bots')
   const [onlyCurrentSymbol, setOnlyCurrentSymbol] = useState(false)
-  const [orders, setOrders] = useState<OrderRecord[]>([])
-  const [ledger, setLedger] = useState<CashflowEntry[]>([])
+  const { orders, ledger } = feeds
+  const [reviewConflict, setReviewConflict] = useState('')
   const [syncingBroker, setSyncingBroker] = useState(false)
   const [applyingCashSync, setApplyingCashSync] = useState(false)
   const [deficitAckOpen, setDeficitAckOpen] = useState(false)
@@ -262,21 +276,168 @@ export function TradingTerminalView({
       return next
     })
   }
-  const resolveFillIdemRef = useRef<{ sig: string; key: string } | null>(null)
+  const resolveReview = (o: OrderRecord, input: ReviewPayload) =>
+    withReviewIdempotency(reviewKeys, acctId, o, input, createIdempotencyKey, (key, request) =>
+      api.resolveReviewOrder(o.id, request, acctId, key)
+    )
+
+  const handleReviewError = (action: string, error: unknown, order: OrderRecord) =>
+    reportReviewError(action, error, order, message => {
+      if (isProcessingConflict(error)) void dialog.alert({ title: `${order.symbol} 核對處理中`, message })
+      else if (isReviewConflict(error)) setReviewConflict(order.symbol + ' ' + message)
+      else onNotify(message)
+    }, onRefresh)
+
+  const handleManualReversal = async (o: OrderRecord) => {
+    if (rowActionInFlightRef.current.has(o.id)) return
+    rowActionInFlightRef.current.add(o.id)
+    try {
+      const res = await confirmManualReversal(reviewKeys, acctId, o, createIdempotencyKey,
+        () => dialog.confirm({
+          title: '確認沖銷人工補登',
+          message: `確定要還原 ${o.symbol} ${o.action === 'BUY' ? '買進' : '賣出'}上次人工補登前的帳本與餘額嗎？沖銷只影響本機帳本，不會撤銷券商成交。`,
+          confirmText: '確認沖銷',
+          tone: 'danger',
+        }),
+        (key, request) => {
+          setRowBusy(o.id, true)
+          return api.reverseManualFill(o.id, request, acctId, key)
+        })
+      if (!res) return
+      if (!res.ok) throw new Error('沖銷結果待確認，請核對帳本和資金餘額。')
+      onNotify(`已沖銷 ${o.symbol} 人工補登並還原帳本。` +
+        (res.order.tentative_fill_price ? '成交價仍為暫估，請核對正式成交明細。' : ''))
+      await onRefresh().catch(() => onNotify('沖銷已完成，請重新整理後核對帳本。'))
+    } catch (error) {
+      await handleReviewError('沖銷', error, o)
+    } finally {
+      rowActionInFlightRef.current.delete(o.id)
+      setRowBusy(o.id, false)
+    }
+  }
+
+  const handleReviewFill = async (o: OrderRecord, feeOnly: boolean) => {
+    if (rowActionInFlightRef.current.has(o.id)) return
+    rowActionInFlightRef.current.add(o.id)
+    const { filled: previous, full } = orderRowState(o)
+    const action = feeOnly ? '補登手續費' : full ? '確認成交價與手續費' : '補登成交'
+    try {
+      if (feeOnly && !full) return
+      const pending = pendingFillReview(reviewKeys, acctId, o, feeOnly)
+      const retryHint = pending ? '已帶入前次尚待確認的內容，請先核對委託與帳款。' : ''
+      let fillPrice: number | undefined
+      let fee: number | undefined
+      let quantity = o.quantity
+      let brokerId: string | undefined
+      if (!feeOnly) {
+        const input = await dialog.prompt({
+          title: full ? '確認成交價與手續費（步驟 1/2）' : '補登已成交',
+          message: retryHint + (o.tentative_fill_price ? '目前入帳價格為暫估值，請先核對正式成交明細。' : '') +
+            `請輸入${orderCheckPlace(acctId)}顯示的 ${o.symbol} 實際成交均價（${ccy}，最多四位小數）。`,
+          defaultValue: String(pending?.fill_price ?? o.fill_price ?? (full ? '' : o.limit_price)),
+          inputMode: 'decimal',
+          confirmText: '下一步',
+        })
+        if (input === null) return
+        fillPrice = Number(input)
+        if (!/^\d+(?:\.\d{1,4})?$/.test(input.trim()) || !Number.isFinite(fillPrice) || fillPrice <= 0) {
+          onNotify('未更新帳本，帳款與圈存未變更。請輸入大於 0 的成交均價，最多四位小數。')
+          return
+        }
+      }
+      if (full) {
+        const input = await dialog.prompt({
+          title: feeOnly ? '僅補登手續費（保留待確認成交價）' : '確認成交價與手續費（步驟 2/2）',
+          message: feeOnly
+            ? retryHint + `請輸入 ${o.symbol} 實際累計手續費（${ccy}）。保留原成交價，暫估價格仍待券商確認。`
+            : `請輸入實際累計手續費（${ccy}）。留空${blankReviewFeeText(o, ccy)}。`,
+          defaultValue: String(pending?.fee_usd ?? ''),
+          placeholder: feeOnly ? undefined : `目前已入帳 ${ccy} ${o.booked_fee_usd}`,
+          inputMode: 'decimal',
+          confirmText: '下一步',
+        })
+        if (input === null) return
+        if (feeOnly || input.trim()) {
+          fee = Number(input)
+          if (!/^\d+(?:\.\d+)?$/.test(input.trim()) || !Number.isFinite(fee) || fee < 0) {
+            onNotify('未更新帳本，帳款與圈存未變更。請填寫實際累計手續費，免手續費請輸入 0。')
+            return
+          }
+        }
+      } else {
+        const input = await dialog.prompt({
+          title: '補登累計成交股數',
+          message: `已入帳 ${previous} 股，請輸入累計成交總股數（上限 ${o.quantity} 股）。`,
+          defaultValue: String(pending?.filled_quantity ?? o.quantity),
+          inputMode: 'numeric',
+          confirmText: '下一步',
+        })
+        if (input === null) return
+        quantity = Number(input)
+        if (!Number.isSafeInteger(quantity) || quantity <= previous || quantity > o.quantity) {
+          onNotify(`未更新帳本，帳款與圈存未變更。請輸入 ${previous + 1} 至 ${o.quantity} 之間的整數股數。`)
+          return
+        }
+        if (!o.broker_order_id) {
+          const id = await dialog.prompt({
+            title: '補登券商委託單號',
+            message: `請輸入${orderCheckPlace(acctId)}顯示的委託單號，方便後續核對（可留空）。`,
+            defaultValue: pending?.broker_order_id ?? '',
+            confirmText: '下一步',
+          })
+          if (id === null) return
+          brokerId = id.trim() || undefined
+        }
+      }
+      const summary = `${o.symbol} ${o.action === 'BUY' ? '買進' : '賣出'} ${quantity} 股`
+      const feeSummary = fee !== undefined ? `，累計手續費 ${ccy} ${fee}`
+        : full ? `，${blankReviewFeeText(o, ccy)}` : ''
+      const confirmed = await dialog.confirm({
+        title: action,
+        message: feeOnly
+          ? `${summary}，僅補登累計手續費 ${ccy} ${fee}，保留原成交價，待確認價格將繼續自動對帳。確定更新帳本？`
+          : `${summary}，成交均價 ${ccy} ${fillPrice}${feeSummary}。確定更新帳本？`,
+        confirmText: action,
+        tone: 'warning',
+      })
+      if (!confirmed) return
+      setRowBusy(o.id, true)
+      const res = await resolveReview(o, {
+        action: 'mark_filled',
+        filled_quantity: quantity,
+        ...(feeOnly ? { fee_only: true } : { fill_price: fillPrice }),
+        fee_usd: fee,
+        broker_order_id: brokerId,
+        note: `人工核對${action}`,
+      })
+      if (!res.ok) throw new Error(res.warning || '補登結果待核對。')
+      const notice = feeOnly
+        ? `已補登 ${o.symbol} 手續費。原成交價已保留。${res.order.tentative_fill_price ? '系統將繼續核對券商正式成交價。' : ''}`
+        : `已${action}，${summary}，成交均價 ${ccy} ${fillPrice}。`
+      onNotify(notice + (res.warning ? orderNotice(res.warning, o) : ''))
+      await onRefresh().catch(() => onNotify('帳本已更新，畫面尚未同步，請重新整理後核對。'))
+    } catch (error) {
+      await handleReviewError(action, error, o)
+    } finally {
+      rowActionInFlightRef.current.delete(o.id)
+      setRowBusy(o.id, false)
+    }
+  }
 
   const handleManualBrokerSync = async () => {
     setSyncingBroker(true)
     try {
       const res = await api.syncBroker(acctId)
-      await onRefresh()
-      const msg = (res.reconciliation?.message as string) || '已完成券商委託、庫存與資金對帳'
+      const { message } = reconcileStatus(res.reconciliation, isPaperAccount)
       onNotify(
         res.synced_events.length > 0
-          ? `同步完成（更新 ${res.synced_events.length} 筆委託）：${msg}`
-          : msg
+          ? `已更新 ${res.synced_events.length} 筆委託。${message}`
+          : message
       )
+      await onRefresh(res.reconciliation ?? null).catch(() => onNotify('同步後畫面尚未更新，請重新整理並核對庫存與餘額。'))
     } catch (e) {
-      onNotify(`券商同步失敗：${(e as Error).message}`)
+      onNotify(orderErrorNotice('券商同步結果', e))
+      await onRefresh(null).catch(() => {})
     } finally {
       setSyncingBroker(false)
     }
@@ -301,17 +462,17 @@ export function TradingTerminalView({
     let triggerT0Prompt = false
     try {
       const res = await api.applyBrokerCashSync(acctId, confirmTwT0Settled)
-      await onRefresh()
       onNotify(
         `已套用券商交割戶餘額：${fmtMoney(res.previous_broker_cash_usd, ccy)} → ${fmtMoney(res.new_broker_cash_usd, ccy)}（差額 ${fmtSignedMoney(res.delta_usd, ccy)}）`
       )
+      await onRefresh(res.reconciliation ?? null).catch(() => onNotify('已套用餘額，畫面尚未更新。請重新整理並核對帳款。'))
     } catch (e) {
-      const msg = (e as Error).message
-      await onRefresh().catch(() => {})
+      const msg = orderNotice(e)
+      await onRefresh(null).catch(() => {})
       if (!confirmTwT0Settled && isTw && isTwT0UnconfirmedError(msg)) {
         triggerT0Prompt = true
       } else {
-        onNotify(`套用資金失敗：${msg}`)
+        onNotify(orderErrorNotice('套用資金結果', e))
       }
     } finally {
       setApplyingCashSync(false)
@@ -385,26 +546,6 @@ export function TradingTerminalView({
   const handleEtfActionPrefillApplied = useCallback(() => {
     setEtfActionPrefill(null)
   }, [])
-
-  // Fetch orders & ledger for bottom dock
-  useEffect(() => {
-    let alive = true
-    Promise.all([api.getOrders(acctId), api.getLedger(acctId)])
-      .then(([o, l]) => {
-        if (alive) {
-          setOrders(o)
-          setLedger(l)
-          const cleared = reconcileUnknownOrderAlertsWithOrders(acctId, o)
-          if (cleared.length > 0) {
-            onNotify(`已與券商 API 對帳確認，自動解除狀態不明警示：${formatReconciledAlertSummary(cleared)}`)
-          }
-        }
-      })
-      .catch(() => {})
-    return () => {
-      alive = false
-    }
-  }, [refreshKey, acctId])
 
   const handlePreviewUpdate = useCallback(
     (preview: PreviewResult | null, strategy: StrategyType) => {
@@ -892,37 +1033,27 @@ export function TradingTerminalView({
   }
 
   const recon = dashboard.reconciliation
-  const reconCashDiff =
-    recon?.cash?.supported && recon.cash.status === 'mismatch'
-      ? (recon.cash.adjusted_diff_usd ?? recon.cash.diff_usd ?? 0)
-      : 0
-  // Only show scary reconciliation mismatch warnings when there is an actual risk
-  // (position mismatch, needs_review/corrupt records, or broker cash DEFICIT < 0).
-  // A pure positive cash surplus (broker has MORE cash than local ledger) carries zero default risk.
-  const hasCashSurplusOnly =
-    recon?.status === 'mismatch' &&
-    recon.mismatches.length === 0 &&
-    (recon.needs_review_count ?? 0) === 0 &&
-    (recon.corrupt_bots_count ?? 0) === 0 &&
-    (recon.corrupt_manual_positions_count ?? 0) === 0 &&
-    (recon.corrupt_custom_etfs_count ?? 0) === 0 &&
-    Boolean(recon.cash?.supported) &&
-    recon.cash?.status === 'mismatch' &&
-    reconCashDiff > 0
-  const showReconMismatchBanner = recon?.status === 'mismatch' && !hasCashSurplusOnly
-  const showCashDeficitDetails =
-    Boolean(recon?.cash?.supported) && recon?.cash?.status === 'mismatch' && reconCashDiff < 0
-  const isCashUnverified = recon?.status !== 'mismatch' && recon?.cash?.supported && recon.cash.status === 'unverified'
-  const isFallbackActive = recon?.status !== 'mismatch' && Boolean(recon?.cash?.settlement_fallback)
+  const {
+    reconCashDiff, hasCashSurplusOnly, showCashDeficitDetails, showReconMismatchBanner,
+    showPendingBanner, isFallbackActive, indicator, message: reconMessage,
+  } = reconcileStatus(recon, isPaperAccount)
 
   return (
     <div className="flex min-w-0 max-w-full flex-col gap-1 bg-[#08090B]">
+      {reviewConflict && (
+        <div role="alert" className="flex items-center justify-between gap-2 border-b border-amber-500/45 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-100">
+          <span>{reviewConflict}</span>
+          <button type="button" onClick={() => setReviewConflict('')} aria-label="關閉人工核對提醒" className="shrink-0 p-1">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
       {/* ---------- 0a. Paper Demo Bots Warning when switched to Live/Sim Broker ---------- */}
       {dashboard.reconciliation?.paper_demo_warning && (
         <div className="flex flex-wrap items-center gap-2 border-b border-amber-500/45 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
           <span className="font-bold text-amber-300">{isLiveAccount(acctId) ? '實盤切換防呆提醒：' : '券商帳號防呆提醒：'}</span>
-          <span>{dashboard.reconciliation.paper_demo_warning}</span>
+          <span>{orderNotice(dashboard.reconciliation.paper_demo_warning)}</span>
         </div>
       )}
 
@@ -932,8 +1063,8 @@ export function TradingTerminalView({
           <div className="flex flex-wrap items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-[#F23645]" />
             <span className="font-bold text-[#F23645]">券商 API 對帳差異警示</span>
-            <span className="text-[#EAECEF]">{recon.message}</span>
-            {recon.mismatches.length > 0 && (
+            <span className="text-[#EAECEF]">{reconMessage}</span>
+            {recon.mismatches?.length > 0 && (
               <span className="font-mono-num text-[11px] text-amber-200">
                 {recon.mismatches
                   .map(
@@ -1001,12 +1132,11 @@ export function TradingTerminalView({
       )}
 
       {/* ---------- 0b. Unverified Settlement Advisory Banner ---------- */}
-      {isCashUnverified && recon && (
+      {showPendingBanner && (
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-amber-500/45 bg-amber-500/15 px-3.5 py-2 text-xs text-amber-100">
           <div className="flex flex-wrap items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-            <span className="font-bold text-amber-300">未交割明細待驗證（已暫停新買進）</span>
-            <span>{recon.cash?.message || recon.message}</span>
+            <span>{reconMessage}</span>
           </div>
           <button
             type="button"
@@ -1414,7 +1544,7 @@ export function TradingTerminalView({
                   </span>
                   {activeCustomEtf && !etfNavVerified && (
                     <span
-                      title={activeCustomEtf.nav_unverified_reason || '淨值尚未完成報價或拆合股驗證'}
+                      title={orderNotice(activeCustomEtf.nav_unverified_reason, undefined, '淨值尚未完成報價或拆合股驗證，請稍後重查。')}
                       className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300"
                     >
                       未驗證
@@ -1994,7 +2124,7 @@ export function TradingTerminalView({
             manualPositions={dashboard.manual_positions || []}
             killSwitch={dashboard.settings.kill_switch}
             colorScheme={colorScheme}
-            brokerType={dashboard.broker.broker_type}
+            brokerType={acctId}
             marketSession={dashboard.market_session}
             maxBuyGapChasePct={dashboard.settings.max_buy_gap_chase_pct ?? 2.0}
             maxSellGapDropPct={dashboard.settings.max_sell_gap_drop_pct ?? 2.0}
@@ -2222,17 +2352,17 @@ export function TradingTerminalView({
                               const targetPaused = bot.status !== 'paused'
                               try {
                                 const opts = getTogglePauseConfirm(bot, targetPaused, ccy, isPaperAccount)
-                                if (opts && !(await dialog.confirm(opts))) return
+                                if (opts && !(await dialog.confirm({ ...opts, message: orderNotice(opts.message) }))) return
                                 setRowBusy(bot.id, true)
                                 await api.toggleBot(bot.id, acctId, targetPaused)
-                                await onRefresh()
                                 onNotify(
                                   targetPaused
                                     ? `已暫停 ${bot.symbol} 機器人`
                                     : `已恢復 ${bot.symbol} 機器人運行`
                                 )
+                                await onRefresh().catch(() => onNotify('機器人狀態已切換，畫面尚未更新。請重新整理並核對掛單與圈存。'))
                               } catch (e) {
-                                onNotify(`狀態切換失敗：${(e as Error).message}`)
+                                onNotify(orderErrorNotice(`${targetPaused ? '暫停' : '恢復'} ${bot.symbol} 機器人的結果`, e))
                               } finally {
                                 setRowBusy(bot.id, false)
                                 rowActionInFlightRef.current.delete(bot.id)
@@ -2292,10 +2422,10 @@ export function TradingTerminalView({
                           setRowBusy('flush-comp', true)
                           try {
                             const res = await api.flushCompensation(true, acctId)
-                            await onRefresh()
                             onNotify(`模擬開盤結算完成，共處理 ${res.processed} 筆補償單`)
+                            await onRefresh().catch(() => onNotify('結算完成，畫面尚未更新。請重新整理並核對補償單和餘額。'))
                           } catch (e) {
-                            onNotify(`結算失敗：${(e as Error).message}`)
+                            onNotify(orderErrorNotice('補償單結算結果', e))
                           } finally {
                             setRowBusy('flush-comp', false)
                           }
@@ -2329,11 +2459,16 @@ export function TradingTerminalView({
                       cancelled_user: 'bg-[#22252C] text-[#848E9C]',
                       failed: 'bg-[#F23645]/20 text-[#F23645]',
                     }
+                    const twSpot = isTw && c.source === 'spot'
+                    const scheduled = twSpot ? twSpotSchedule(c) : c.scheduled_open_tw
+                    const reason = c.resolution_note || c.reason
                     const st = {
                       lbl:
                         c.status === 'failed' && c.wait_code === 'unknown_reconcile'
                           ? 'API 自動對帳中'
-                          : compStatusLabel(c.status, c.scheduled_open_tw, { isPaper: isPaperAccount }),
+                          : orderNotice(compStatusLabel(c.status, scheduled, {
+                            isPaper: isPaperAccount, holiday: twSpot && c.queued_session === 'holiday',
+                          }), undefined, '狀態待確認'),
                       cls:
                         c.status === 'failed' && c.wait_code === 'unknown_reconcile'
                           ? 'bg-amber-500/20 text-amber-300'
@@ -2345,7 +2480,7 @@ export function TradingTerminalView({
                     }
                     const waitLabel =
                       c.status === 'queued' || (c.status === 'failed' && c.wait_code === 'unknown_reconcile')
-                        ? waitCodeLabel(c.wait_code, isTw ? 'TW' : 'US', c.cap_mode)
+                        ? waitCodeLabel(c.wait_code, isTw ? 'TW' : 'US', c.order_type === 'MKT' ? 'best_open' : c.cap_mode, scheduled)
                         : ''
                     const daysLabel = c.status === 'queued' ? intentDaysLabel(c) : ''
                     return (
@@ -2403,7 +2538,8 @@ export function TradingTerminalView({
                             )}
                           </div>
                           <div className="text-[11px] text-[#848E9C]">
-                            {c.resolution_note || c.reason}
+                            {orderNotice(twSpot && c.status === 'queued' ? twSpotQueueNote(reason, scheduled) : reason, undefined,
+                              c.status === 'failed' ? '補償單未確認完成，請核對委託、圈存與餘額後再操作。' : '')}
                           </div>
                         </div>
                         {c.status === 'queued' && (
@@ -2414,14 +2550,14 @@ export function TradingTerminalView({
                               setRowBusy(c.id, true)
                               try {
                                 await api.cancelCompensation(c.id, acctId)
-                                await onRefresh()
                                 onNotify(
                                   c.source === 'bot'
                                     ? `已取消 ${c.symbol} 排隊單，該交易日結束前機器人不會自動重排此批`
                                     : `已取消 ${c.symbol} 開盤補償排隊單`
                                 )
+                                await onRefresh().catch(() => onNotify('已取消排隊，畫面尚未更新。請重新整理並核對補償單與圈存。'))
                               } catch (e) {
-                                onNotify(`取消失敗：${(e as Error).message}`)
+                                onNotify(orderErrorNotice(`取消 ${c.symbol} 補償單的結果`, e))
                               } finally {
                                 setRowBusy(c.id, false)
                               }
@@ -2651,23 +2787,11 @@ export function TradingTerminalView({
               {/* Broker Sync & Account Reconciliation Control Bar */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#22252C] bg-[#0E1013] px-3 py-2 text-[11px]">
                 <div className="flex flex-wrap items-center gap-2 text-[#B7BDC6]">
-                  <span
-                    className={`inline-flex h-2 w-2 rounded-full ${
-                      showReconMismatchBanner
-                        ? 'animate-pulse bg-[#F23645]'
-                        : isCashUnverified
-                        ? 'animate-pulse bg-amber-400'
-                        : isFallbackActive
-                        ? 'bg-sky-400'
-                        : recon?.status === 'matched' || hasCashSurplusOnly
-                        ? 'bg-[#00B578]'
-                        : 'bg-[#5E6673]'
-                    }`}
-                  />
+                  <span className={`inline-flex h-2 w-2 rounded-full ${indicator}`} />
                   <span className="font-semibold text-white">
                     {hasCashSurplusOnly
                       ? `庫存與防違約正常（券商資金較本機多出 ${fmtSignedMoney(reconCashDiff, ccy)}）`
-                      : recon?.message || (isPaperAccount ? '模擬盤本機撮合，免外部券商對帳' : '券商委託／庫存／資金對帳待命中')}
+                      : reconMessage}
                   </span>
                   {isFallbackActive && (
                     <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
@@ -2720,7 +2844,7 @@ export function TradingTerminalView({
               </div>
 
               {filteredOrders.length === 0 ? (
-                <div className="py-10 text-center text-xs text-[#5E6673]">尚無委託紀錄</div>
+                <div className="py-10 text-center text-xs text-[#5E6673]">{feeds.ordersFailed ? '委託紀錄待更新' : '尚無委託紀錄'}</div>
               ) : (
                 <table className="w-full min-w-[760px] text-left text-xs">
                   <thead>
@@ -2735,54 +2859,9 @@ export function TradingTerminalView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1B1D22]">
-                    {(() => {
-                      // P3-3: Always pin unresolved/open/needs_review orders at the top so 12-leg baskets NEVER push them off-screen!
-                      const unresolvedStatuses = new Set([
-                        'pending_submit',
-                        'unknown',
-                        'needs_review',
-                        'cancel_pending',
-                        'submitted',
-                        'partially_filled',
-                      ])
-                      const pinned = filteredOrders.filter((o) => unresolvedStatuses.has(o.status))
-                      const terminal = filteredOrders
-                        .filter((o) => !unresolvedStatuses.has(o.status))
-                        .slice(0, Math.max(25 - pinned.length, 15))
-                      return [...pinned, ...terminal]
-                    })().map((o) => {
-                      const stBadge: Record<string, { lbl: string; cls: string }> = {
-                        pending_submit: { lbl: '送單中', cls: 'bg-amber-500/20 text-amber-300' },
-                        submitted: { lbl: '委託中', cls: 'bg-amber-500/20 text-amber-300' },
-                        partially_filled: {
-                          lbl: `部分成交 (${o.filled_quantity ?? 0}/${o.quantity})`,
-                          cls: 'bg-sky-500/20 text-sky-300',
-                        },
-                        cancel_pending: { lbl: '撤單確認中', cls: 'bg-purple-500/20 text-purple-300' },
-                        unknown: { lbl: '狀態不明(待查)', cls: 'bg-[#F23645]/25 text-[#F23645]' },
-                        needs_review: { lbl: '跨日待核對', cls: 'bg-[#F23645]/25 text-[#F23645]' },
-                        filled: { lbl: '已成交', cls: 'bg-[#00B578]/20 text-[#00B578]' },
-                        cancelled: { lbl: '已撤單', cls: 'bg-[#22252C] text-[#848E9C]' },
-                        rejected: { lbl: '拒單', cls: 'bg-[#F23645]/20 text-[#F23645]' },
-                        expired: {
-                          lbl: `收盤失效 (已成交 ${o.filled_quantity ?? 0}/${o.quantity})`,
-                          cls: 'bg-[#22252C] text-[#848E9C]',
-                        },
-                      }
-                      const sb = stBadge[o.status] || stBadge.filled
-                      const canCancel =
-                        o.status === 'submitted' ||
-                        o.status === 'partially_filled' ||
-                        o.status === 'cancel_pending'
-                      const createdMs = Date.parse(o.created_at || '')
-                      const isStalePendingSubmit =
-                        o.status === 'pending_submit' &&
-                        (!Number.isFinite(createdMs) || Date.now() - createdMs >= 60_000)
-                      const canResolve =
-                        o.status === 'needs_review' ||
-                        o.status === 'unknown' ||
-                        o.status === 'cancel_pending' ||
-                        isStalePendingSubmit
+                    {visibleOrders(filteredOrders).map((o) => {
+                      const { badge: sb, note, filled, full, canResolve, retryReview, canCancel } = orderRowState(o)
+                      const brokerId = o.broker_order_id?.trim()
                       return (
                         <tr key={o.id} className="hover:bg-[#17191E]">
                           <td className="py-2 font-mono-num text-[11px] text-[#848E9C]">
@@ -2816,7 +2895,9 @@ export function TradingTerminalView({
                             </span>
                           </td>
                           <td className="py-2 text-right font-mono-num text-[#EAECEF]">
-                            {o.quantity} 股 @ {fmtPrice(o.fill_price ?? o.limit_price, ccy)}
+                            {o.quantity} 股 @ {o.fill_price != null && (canResolve || o.tentative_fill_price)
+                              ? fmtMoney(o.fill_price, ccy, 4)
+                              : fmtPrice(o.fill_price ?? o.limit_price, ccy)}
                           </td>
                           <td className="py-2 text-right font-mono-num">
                             <span className="text-white">{fmtMoney(o.notional_usd, ccy)}</span>
@@ -2824,8 +2905,9 @@ export function TradingTerminalView({
                               (費 {fmtMoney(o.fee_usd, ccy)})
                             </span>
                           </td>
-                          <td className="max-w-xs truncate py-2 pl-4 text-[11px] text-[#848E9C]">
-                            {o.note}
+                          <td className="max-w-xs py-2 pl-4 text-[11px] text-[#848E9C]">
+                            {sb.note && <div className="min-w-44 whitespace-normal text-amber-300">{sb.note}</div>}
+                            {note && <div className="whitespace-normal break-words">{note}</div>}
                           </td>
                           <td className="py-2 text-right">
                             <div className="inline-flex flex-wrap justify-end gap-1">
@@ -2838,14 +2920,16 @@ export function TradingTerminalView({
                                     rowActionInFlightRef.current.add(o.id)
                                     try {
                                       const okCancel = await dialog.confirm({
-                                        title: '確認撤銷委託',
-                                        message: isPaperAccount
+                                        title: retryReview ? '重新查詢並撤單' : '確認撤銷委託',
+                                        message: retryReview
+                                          ? `將向券商核對 ${o.symbol} 的掛單並嘗試撤銷剩餘 ${o.quantity - filled} 股。已成交部分仍會入帳，請核對撤單結果。`
+                                          : isPaperAccount
                                           ? `確定${
                                               o.status === 'cancel_pending' ? '重新撤銷' : '撤銷'
-                                            }模擬 ${o.symbol} ${o.action} ${o.quantity} 股委託嗎？`
+                                            }模擬 ${o.symbol} ${o.action === 'BUY' ? '買進' : '賣出'} ${o.quantity} 股委託嗎？`
                                           : `確定向${brokerWord(acctId)}${
                                               o.status === 'cancel_pending' ? '重新發送撤銷' : '撤銷'
-                                            } ${o.symbol} ${o.action} ${o.quantity} 股委託嗎？`,
+                                            } ${o.symbol} ${o.action === 'BUY' ? '買進' : '賣出'} ${o.quantity} 股委託嗎？`,
                                         confirmText: '確認撤單',
                                         tone: 'danger',
                                       })
@@ -2853,13 +2937,14 @@ export function TradingTerminalView({
                                       setRowBusy(o.id, true)
                                       try {
                                         const res = await api.cancelOrder(o.id, acctId)
-                                        await onRefresh()
-                                        onNotify(
-                                          res.message ||
-                                            `已送出 ${o.symbol} 撤單請求（狀態：${res.status}）`
-                                        )
+                                        const reply = cancelReplyNotice(res.message, res.order ?? o)
+                                        onNotify(res.ok
+                                          ? reply || '已送出撤單要求。請核對成交與剩餘圈存，確認撤單前請勿重複操作。'
+                                          : orderErrorNotice('撤單', reply, o))
+                                        await onRefresh().catch(() => onNotify('畫面尚未更新。請重新整理並核對撤單結果與剩餘圈存。'))
                                       } catch (e) {
-                                        onNotify(`撤單失敗：${(e as Error).message}`)
+                                        await onRefresh().catch(() => {})
+                                        onNotify(orderErrorNotice('撤單', cancelReplyNotice(e, o), o))
                                       } finally {
                                         setRowBusy(o.id, false)
                                       }
@@ -2869,12 +2954,12 @@ export function TradingTerminalView({
                                   }}
                                   className="rounded bg-[#F23645]/20 px-2 py-1 text-[10px] font-semibold text-[#F23645] hover:bg-[#F23645] hover:text-white disabled:opacity-40"
                                 >
-                                  {o.status === 'cancel_pending' ? '重試撤單' : '撤單'}
+                                  {retryReview ? '重新查詢並撤單' : o.status === 'cancel_pending' ? '重試撤單' : '撤單'}
                                 </button>
                               )}
                               {canResolve && (
                                 <>
-                                  <button
+                                  {!full && <button
                                     type="button"
                                     disabled={isBusyAction(o.id)}
                                     onClick={async () => {
@@ -2882,26 +2967,30 @@ export function TradingTerminalView({
                                       rowActionInFlightRef.current.add(o.id)
                                       try {
                                         const okMarkCancelled = await dialog.confirm({
-                                          title: '人工結案確認（未成交）',
-                                          message: `請先打開${orderCheckPlace(acctId)}確認此筆 ${o.symbol} 委託（${o.broker_order_id || o.id}）確實「未成交」後再按確認結案解鎖批次！`,
-                                          confirmText: '確認未成交結案',
+                                          title: '人工結案確認',
+                                          message: `請先至${orderCheckPlace(acctId)}確認 ${o.symbol} ${brokerId && !/^(MANUAL|REJ)-/i.test(brokerId) ? `（券商單號 ${brokerId}）` : ''}已無掛單且${filled ? `僅成交 ${filled} 股` : '未成交'}。若無法即時查證，將依人工核對解除剩餘圈存，這項操作不會向券商撤單。`,
+                                          confirmText: '確認結案',
                                           tone: 'warning',
                                         })
                                         if (!okMarkCancelled) return
                                         setRowBusy(o.id, true)
                                         try {
-                                          await api.resolveReviewOrder(
-                                            o.id,
-                                            {
-                                              action: 'mark_cancelled',
-                                              note: `${acctId === 'ibkr' ? 'IBKR' : isLiveAccount(acctId) ? '大戶投' : '帳本'}人工核對確認未成交`,
-                                            },
-                                            acctId
-                                          )
-                                          await onRefresh()
-                                          onNotify(`已人工結案（未成交）並解鎖 ${o.symbol} 批次`)
+                                          const res = await resolveReview(o, {
+                                            action: 'mark_cancelled',
+                                            note: filled ? '人工核對剩餘未成交股數並結案' : '人工核對未成交並結案',
+                                          })
+                                          if (!res.ok) throw new Error(res.warning || '結案結果待核對。')
+                                          const notice = res.broker_verified_unfilled === true
+                                            ? '已向券商確認未成交並結案'
+                                            : isPaperAccount
+                                              ? '模擬委託已依人工核對結案'
+                                              : res.broker_verified !== false && (res.order.filled_quantity ?? 0) > 0
+                                                ? '已保留成交紀錄並結束剩餘委託，請核對券商成交明細。'
+                                                : orderNotice(res.warning, o, '無法向券商即時查證，已依人工核對結案並解除剩餘圈存。請立即至券商核對掛單、成交和餘額。')
+                                          onNotify(notice)
+                                          await onRefresh().catch(() => onNotify('結案已完成，請重新整理後核對帳本。'))
                                         } catch (e) {
-                                          onNotify(`結案失敗：${(e as Error).message}`)
+                                          await handleReviewError('結案', e, o)
                                         } finally {
                                           setRowBusy(o.id, false)
                                         }
@@ -2911,147 +3000,33 @@ export function TradingTerminalView({
                                     }}
                                     className="rounded bg-amber-500/20 px-2 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500 hover:text-slate-950 disabled:opacity-40"
                                   >
-                                    未成交結案
-                                  </button>
+                                    {filled > 0 ? '結案剩餘未成交股數' : '未成交結案'}
+                                  </button>}
                                   <button
                                     type="button"
                                     disabled={isBusyAction(o.id)}
-                                    onClick={async () => {
-                                      if (rowActionInFlightRef.current.has(o.id)) return
-                                      rowActionInFlightRef.current.add(o.id)
-                                      try {
-                                        const prevFilled = o.filled_quantity ?? 0
-                                        const rawPrice = await dialog.prompt({
-                                          title: '補登已成交（步驟 1/3）',
-                                          message: `請輸入${orderCheckPlace(acctId)}顯示的 ${o.symbol} ${o.action} 實際成交均價 (${ccy})：`,
-                                          defaultValue: (o.fill_price ?? o.limit_price).toFixed(2),
-                                          inputMode: 'decimal',
-                                          confirmText: '下一步',
-                                        })
-                                        if (rawPrice === null) return
-                                        const fillPrice = Number(rawPrice)
-                                        if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
-                                          onNotify('成交均價必須大於 0')
-                                          return
-                                        }
-                                        const rawQty = await dialog.prompt({
-                                          title: '補登已成交（步驟 2/3）',
-                                          message: `請輸入累計成交總股數（須大於已登錄 ${prevFilled} 股，上限 ${o.quantity} 股）：`,
-                                          defaultValue: String(o.quantity),
-                                          inputMode: 'numeric',
-                                          confirmText: '下一步',
-                                        })
-                                        if (rawQty === null) return
-                                        const filledQty = Math.floor(Number(rawQty))
-                                        if (
-                                          !Number.isFinite(filledQty) ||
-                                          filledQty <= prevFilled ||
-                                          filledQty > o.quantity
-                                        ) {
-                                          onNotify(
-                                            `成交股數無效（須介於 ${prevFilled + 1} ~ ${o.quantity} 股）`
-                                          )
-                                          return
-                                        }
-                                        let brokerOid: string | undefined
-                                        if (!o.broker_order_id) {
-                                          const rawOid = await dialog.prompt({
-                                            title: '補登已成交（步驟 3/3）',
-                                            message:
-                                              `請輸入${orderCheckPlace(acctId)}顯示的委託單號（可留空，但填入單號可防止重複自動配對）：`,
-                                            defaultValue: '',
-                                            confirmText: '下一步',
-                                          })
-                                          if (rawOid === null) return
-                                          if (rawOid.trim()) brokerOid = rawOid.trim()
-                                        }
-                                        const okMarkFilled = await dialog.confirm({
-                                          title: '確認補登成交入帳',
-                                          message: `確認補登 ${o.symbol} ${o.action} 已成交 ${filledQty} 股 @ ${fmtPrice(fillPrice, ccy)} 並入帳更新倉位與現金？`,
-                                          confirmText: '確認補登入帳',
-                                          tone: 'danger',
-                                        })
-                                        if (!okMarkFilled) return
-                                        const fillSig = JSON.stringify([
-                                          acctId,
-                                          o.id,
-                                          fillPrice,
-                                          filledQty,
-                                          brokerOid || '',
-                                        ])
-                                        if (!resolveFillIdemRef.current || resolveFillIdemRef.current.sig !== fillSig) {
-                                          resolveFillIdemRef.current = {
-                                            sig: fillSig,
-                                            key: createIdempotencyKey('res'),
-                                          }
-                                        }
-                                        const fillIdemKey = resolveFillIdemRef.current.key
-                                        setRowBusy(o.id, true)
-                                        try {
-                                          await api.resolveReviewOrder(
-                                            o.id,
-                                            {
-                                              action: 'mark_filled',
-                                              fill_price: fillPrice,
-                                              filled_quantity: filledQty,
-                                              broker_order_id: brokerOid,
-                                              note: `${acctId === 'ibkr' ? 'IBKR' : isLiveAccount(acctId) ? '大戶投' : '帳本'}人工核對補登成交`,
-                                            },
-                                            acctId,
-                                            fillIdemKey
-                                          )
-                                          resolveFillIdemRef.current = null
-                                          await onRefresh()
-                                          onNotify(
-                                            `已補登 ${o.symbol} 成交 ${filledQty} 股 @ ${fmtPrice(fillPrice, ccy)} 並完成入帳`
-                                          )
-                                        } catch (e) {
-                                          if (isDefiniteRejectionError(e)) {
-                                            resolveFillIdemRef.current = null
-                                          }
-                                          onNotify(`補登成交失敗：${(e as Error).message}`)
-                                        } finally {
-                                          setRowBusy(o.id, false)
-                                        }
-                                      } finally {
-                                        rowActionInFlightRef.current.delete(o.id)
-                                      }
-                                    }}
+                                    onClick={() => handleReviewFill(o, false)}
                                     className="rounded bg-[#00B578]/20 px-2 py-1 text-[10px] font-semibold text-[#00B578] hover:bg-[#00B578] hover:text-slate-950 disabled:opacity-40"
                                   >
-                                    補登已成交
+                                    {full ? '確認成交價與手續費' : '補登已成交'}
                                   </button>
+                                  {full && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusyAction(o.id)}
+                                      onClick={() => handleReviewFill(o, true)}
+                                      className="rounded bg-sky-500/20 px-2 py-1 text-[10px] font-semibold text-sky-300 hover:bg-sky-400 hover:text-slate-950 disabled:opacity-40"
+                                    >
+                                      僅補登手續費（保留待確認成交價）
+                                    </button>
+                                  )}
                                 </>
                               )}
                               {o.manually_filled && !o.manual_fill_reversed && (
                                 <button
                                   type="button"
                                   disabled={isBusyAction(o.id)}
-                                  onClick={async () => {
-                                    if (rowActionInFlightRef.current.has(o.id)) return
-                                    rowActionInFlightRef.current.add(o.id)
-                                    try {
-                                      const okReverse = await dialog.confirm({
-                                        title: '確認沖銷人工補登',
-                                        message: `確定要沖銷這筆人工補登的 ${o.symbol} ${o.action} 成交並恢復帳本與現金嗎？`,
-                                        confirmText: '確認沖銷',
-                                        tone: 'danger',
-                                      })
-                                      if (!okReverse) return
-                                      setRowBusy(o.id, true)
-                                      try {
-                                        await api.reverseManualFill(o.id, '人工輸入更正沖銷', acctId)
-                                        await onRefresh()
-                                        onNotify(`已沖銷 ${o.symbol} 人工補登成交並還原帳本`)
-                                      } catch (e) {
-                                        onNotify(`沖銷失敗：${(e as Error).message}`)
-                                      } finally {
-                                        setRowBusy(o.id, false)
-                                      }
-                                    } finally {
-                                      rowActionInFlightRef.current.delete(o.id)
-                                    }
-                                  }}
+                                  onClick={() => handleManualReversal(o)}
                                   className="rounded bg-rose-500/20 px-2 py-1 text-[10px] font-semibold text-rose-300 hover:bg-rose-500 hover:text-white disabled:opacity-40"
                                 >
                                   沖銷補登
@@ -3071,7 +3046,7 @@ export function TradingTerminalView({
           {dockTab === 'ledger' &&
             (filteredLedger.length === 0 ? (
               <div className="py-10 text-center text-xs text-[#5E6673]">
-                {isPaperAccount ? '尚無停利抽水紀錄（可在機器人詳情使用模擬沙盒拉升反彈體驗自動抽水）' : '尚無停利抽水紀錄'}
+                {feeds.ledgerFailed ? '資金流水帳待更新' : isPaperAccount ? '尚無停利抽水紀錄（可在機器人詳情使用模擬沙盒拉升反彈體驗自動抽水）' : '尚無停利抽水紀錄'}
               </div>
             ) : (
               <table className="w-full min-w-[680px] text-left text-xs">
@@ -3140,12 +3115,13 @@ export function TradingTerminalView({
 
       <CashDeficitAckModal
         open={deficitAckOpen}
+        hideBalance={hideBalance}
         onClose={() => setDeficitAckOpen(false)}
         accountId={acctId}
         accountLabel={dashboard.account?.label || (isTw ? '永豐台股實盤' : '永豐美股實盤')}
         currency={ccy}
         skimmedPool={dashboard.pools.skimmed_cash_pool_usd}
-        brokerCash={recon?.cash?.effective_broker_cash_usd ?? recon?.cash?.broker_total_cash_usd ?? null}
+        brokerCash={brokerCashForReview(recon)}
         localExpected={recon?.cash?.local_expected_broker_usd ?? null}
         diffAmount={showCashDeficitDetails ? reconCashDiff : null}
         twT0Unconfirmed={Boolean(isTw && recon?.cash?.tw_t0_debit_unconfirmed)}
@@ -3153,8 +3129,8 @@ export function TradingTerminalView({
         twT0PendingSide={recon?.cash?.tw_t0_pending_side ?? ''}
         onRefresh={onRefresh}
         onAcknowledged={async (res) => {
-          await onRefresh()
-          onNotify(res.message)
+          await onRefresh(res.reconciliation)
+          onNotify(hideBalance ? '已登記資金短少原因並完成帳本核對' : res.message)
         }}
       />
     </div>

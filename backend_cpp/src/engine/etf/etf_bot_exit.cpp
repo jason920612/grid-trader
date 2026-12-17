@@ -7,11 +7,15 @@
 #include "engine/calculator.hpp"
 #include "engine/cash_gate.hpp"
 #include "engine/etf/etf_bot_triggers.hpp"
+#include "engine/etf/etf_bot_queue.hpp"
 #include "engine/order_cancel.hpp"
+#include "engine/tentative_price.hpp"
 #include "market/session_tw.hpp"
 #include "storage/idempotency.hpp"
+#include "storage/ledger_db_engine.hpp"
 
 #include <algorithm>
+#include <set>
 #include <stdexcept>
 
 namespace gt::engine::etf {
@@ -191,44 +195,182 @@ std::vector<EngineEvent> manual_buy(EngineContext& ctx, OrderGateway& gw, const 
     return evs;
 }
 
+std::vector<LegRow> replay_rows(const std::vector<storage::OrderRecord>& orders) {
+    std::vector<LegRow> rows;
+    for (const auto& o : orders) {
+        LegRow r;
+        r.symbol = o.symbol;
+        r.action = o.action;
+        r.quantity = o.quantity;
+        r.limit_price = o.limit_price;
+        r.fill_price = o.fill_price;
+        r.filled = o.filled_quantity;
+        const bool review = o.status == core::OrderStatus::PendingSubmit || o.status == core::OrderStatus::Unknown ||
+                            o.status == core::OrderStatus::NeedsReview;
+        r.sent = review || core::is_terminal(o.status) ? o.filled_quantity : o.quantity;
+        r.status = review ? std::string("needs_review") : std::string(core::to_string(o.status));
+        r.outcome = o.status == core::OrderStatus::Rejected ? "rejected" : (review ? "unknown" : "ok");
+        r.message = o.note;
+        rows.push_back(std::move(r));
+    }
+    return rows;
+}
+
 }  // namespace
+
+void refresh_manual_basket_queue(EngineContext& ctx, const std::string& key, Json& receipt) {
+    if (!receipt.value("etf_basket", false) || receipt.value("action", "") != "BUY") return;
+    const auto owner = receipt.value("bot_id", "");
+    std::string basket = receipt.value("basket_id", "");
+    std::optional<std::int64_t> index;
+    if (const auto raw = ctx.db().get_kv("etf_manual_trigger:" + key)) {
+        const auto trigger = Json::parse(*raw);
+        if (trigger.at("bot_id") != owner) throw ConflictError("此識別碼已用於其他機器人");
+        basket = trigger.at("basket_id").get<std::string>();
+        index = trigger.at("tranche_index").get<std::int64_t>();
+    } else if (receipt.contains("queued_comp_ids")) {
+        for (const auto& id : receipt.at("queued_comp_ids")) {
+            const auto row = ctx.db().get_compensation_order(id.get<std::string>());
+            if (row && row->bot_id == owner && row->etf_basket_id) { basket = *row->etf_basket_id; break; }
+        }
+    }
+    Json ids = Json::array();
+    Shares shares;
+    std::set<std::string> symbols;
+    if (!basket.empty()) {
+        for (const auto& c : ctx.db().list_compensation_orders_by_basket(basket)) {
+            if (c.bot_id != owner || (index && c.leg_index != *index) ||
+                c.source != storage::CompSource::Bot || c.action != core::Action::Buy ||
+                (c.status != core::CompStatus::Queued && c.status != core::CompStatus::Processing &&
+                 c.status != core::CompStatus::RestingLimit) || storage::comp_lineage_cancelled(ctx.db(), c)) continue;
+            ids.push_back(c.id);
+            symbols.insert(c.symbol);
+            shares = shares + c.quantity;
+        }
+    }
+    bool tracked = receipt.contains("queued_comp_ids");
+    if (receipt.contains("legs")) {
+        for (auto& leg : receipt.at("legs")) {
+            const bool retry = symbols.contains(leg.value("symbol", ""));
+            if (leg.contains("retry_queued") || (retry && leg.value("status", "") == "rejected")) {
+                tracked = true;
+                leg["retry_queued"] = retry;
+            }
+        }
+    }
+    if (ids.empty() && !tracked) return;
+    if (receipt.value("queued_shares", std::int64_t{}) != shares.count())
+        receipt["message"] = shares.is_positive() ? "目前仍有 " + fmt_qty(shares) + " 股排隊補買" : "此籃子目前已無排隊補單";
+    receipt["queued"] = !ids.empty();
+    receipt["queued_comp_ids"] = std::move(ids);
+    receipt["queued_shares"] = shares.count();
+}
+
+std::optional<Json> replay_manual_etf_trigger(EngineContext& ctx, const std::string& bot_id,
+                                              core::Action action, const std::string& key) {
+    const auto raw = ctx.db().get_kv("etf_manual_trigger:" + key);
+    if (!raw) return {};
+    const auto trigger = Json::parse(*raw);
+    const auto id = trigger.at("basket_id").get<std::string>();
+    const auto index = trigger.at("tranche_index").get<std::int64_t>();
+    if (trigger.at("bot_id") != bot_id || action != core::Action::Buy || id.empty())
+        throw ConflictError("此識別碼已用於其他操作，請核對原委託");
+    auto bot = ctx.db().get_bot(bot_id);
+    if (!bot || !bot->custom_etf_id) throw EngineError("找不到原自組 ETF 機器人");
+    std::vector<storage::OrderRecord> mine;
+    for (const auto& o : ctx.db().list_orders_by_etf_basket(id))
+        if (o.bot_id == bot_id && o.leg_index == index && o.action == action) mine.push_back(o);
+    // A crash may follow a refusal but precede recording the gaps. Never revive a resolved queue.
+    const auto b = find_basket(*bot, storage::LegType::Tranche, index);
+    bool pending_gap = false;
+    if (b && b->basket_id() == id && b->fired_date() && !b->skipped() &&
+        !bot_paused(*bot) && !bot->buy_paused && !ctx.kill().latched() && !ctx.kill().is_active() &&
+        ctx.db().list_compensation_orders_by_basket(id).empty()) {
+        const auto inflight = etf_inflight(ctx, bot_id);
+        const auto session = ctx.session();
+        for (const auto& leg : b->legs()) {
+            if (!leg.halt_reason.empty() || leg_held(leg, session) || !etf_missing(*b, leg, inflight).is_positive() ||
+                ctx.db().get_kv("comp_rem_cancelled:" + key + "|gap:" + leg.symbol)) continue;
+            if (std::any_of(mine.begin(), mine.end(), [&](const auto& o) {
+                    return o.symbol == leg.symbol && (o.status != core::OrderStatus::Rejected || permanent_leg_rejection(o));
+                })) continue;
+            pending_gap = true;
+            break;
+        }
+        if (pending_gap) (void)queue_etf_gaps(ctx, bot_id, id);
+    }
+    auto rows = replay_rows(mine);
+    if (b && b->basket_id() == id) {
+        for (const auto& leg : b->legs()) {
+            if (!leg.planned_shares.is_positive() || std::any_of(mine.begin(), mine.end(),
+                    [&](const auto& o) { return o.symbol == leg.symbol; })) continue;
+            auto& row = rows.emplace_back();
+            row.symbol = leg.symbol;
+            row.action = action;
+            row.quantity = leg.planned_shares;
+            row.filled = leg.filled_shares;
+            row.limit_price = leg.est_price;
+            row.status = row.outcome = "deferred";
+            row.message = leg.last_error;
+        }
+    }
+    auto res = etf_basket_event(ctx, *bot, action, "此請求先前已受理，未重複下單", rows,
+                                "第 " + std::to_string(index) + " 批買進", false, id).payload;
+    res["basket_id"] = id;
+    res["tranche_index"] = index;
+    refresh_manual_basket_queue(ctx, key, res);
+    if (pending_gap) {
+        res["has_pending_gap_intent"] = true;
+        if (!res.value("queued", false)) {
+            res["queued"] = false;
+            res["queued_comp_ids"] = Json::array();
+            res["queued_shares"] = 0;
+            res["message"] = "此批次已觸發，系統將在可交易時段核對並補買尚未送出的股數。";
+        }
+    } else if (!res.value("queued", false) && std::all_of(mine.begin(), mine.end(), [](const auto& o) {
+            return o.status == core::OrderStatus::Rejected;
+        })) throw EngineError("原自組 ETF 批次已受理，目前無可續送的成分股委託，請核對原批次");
+    res["idempotent_replay"] = true;
+    return res;
+}
 
 Json place_manual_etf_bot_order(EngineContext& ctx, OrderGateway& gw, const storage::BotConfig& bot, core::Action action,
                                 std::optional<std::int64_t> quantity, std::optional<Ratio> sell_ratio_pct,
                                 std::optional<Money> budget, const std::string& idempotency_key) {
     const std::string& key = idempotency_key;
     if (!key.empty()) {
-        // V-P1-15: scope replay strictly to this bot, never treat all-rejected baskets as success, map
+        if (const auto cached = storage::get_idempotency_result(ctx.db(), key);
+            cached && cached->value("kind", "") == "manual_bot" && cached->contains("result")) {
+            auto saved = cached->at("result");
+            if (saved.is_object() && saved.value("bot_id", "") == bot.id && saved.value("etf_basket", false) &&
+                saved.value("action", "") == core::to_string(action)) {
+                refresh_manual_basket_queue(ctx, key, saved);
+                saved["idempotent_replay"] = true;
+                return saved;
+            }
+        }
+        if (auto recovered = replay_manual_etf_trigger(ctx, bot.id, action, key)) return *recovered;
+        // Scope replay to this bot, map
         // PendingSubmit/Unknown/NeedsReview to needs_review, and suppress duplicate etf_bot_basket_sent emission.
         std::vector<storage::OrderRecord> mine;
         for (const auto& o : ctx.db().find_orders_by_idempotency_prefix(key + "|")) {
             if (o.bot_id == std::optional<std::string>(bot.id)) mine.push_back(o);
         }
         if (!mine.empty()) {
+            // Earlier ledgers have per-leg keys but no reverse lookup. Only a
+            // single, unambiguous original basket can supply a queued replay.
+            auto basket = mine.front().etf_basket_id.value_or("");
+            if (std::any_of(mine.begin(), mine.end(), [&](const auto& o) {
+                    return o.action != action || o.etf_basket_id != basket;
+                })) basket.clear();
             const bool any_non_rejected = std::any_of(mine.begin(), mine.end(), [](const storage::OrderRecord& o) {
                 return o.status != core::OrderStatus::Rejected;
             });
-            if (!any_non_rejected) {
+            const auto rows = replay_rows(mine);
+            Json res = etf_basket_event(ctx, bot, action, "此請求先前已送出，未重複下單", rows, "手動下單", false, basket).payload;
+            if (!any_non_rejected && !res.value("queued", false)) {
                 throw EngineError("先前此筆自組 ETF 手動委託所有成分股皆遭拒單，未有成功送出之委託，請更換參數或重新操作");
             }
-            std::vector<LegRow> rows;
-            for (const auto& o : mine) {
-                LegRow r;
-                r.symbol = o.symbol;
-                r.action = o.action;
-                r.quantity = o.quantity;
-                r.limit_price = o.limit_price;
-                r.fill_price = o.fill_price;
-                r.sent = o.status == core::OrderStatus::Rejected ? Shares{} : o.quantity;
-                r.filled = o.filled_quantity;
-                const bool review = o.status == core::OrderStatus::PendingSubmit || o.status == core::OrderStatus::Unknown ||
-                                    o.status == core::OrderStatus::NeedsReview;
-                r.status = review ? std::string("needs_review") : std::string(core::to_string(o.status));
-                r.outcome = o.status == core::OrderStatus::Rejected ? "rejected" : (review ? "unknown" : "ok");
-                r.message = o.note;
-                rows.push_back(std::move(r));
-            }
-            Json res = etf_basket_event(ctx, bot, action, "此請求先前已送出，未重複下單", rows, "手動下單", false).payload;
             res["idempotent_replay"] = true;
             return res;
         }
@@ -248,11 +390,8 @@ Json place_manual_etf_bot_order(EngineContext& ctx, OrderGateway& gw, const stor
     const EngineEvent* res = last_basket(evs);
     if (res == nullptr) throw EngineError("目前沒有可送出的成分股委託（可能資金不足、券商離線或已有在途委託），請確認後再試");
     const Json& legs = res->payload["legs"];
-    const bool any_live = std::any_of(legs.begin(), legs.end(), [](const Json& l) {
-        const std::string st = l.value("status", std::string());
-        return st == "filled" || st == "submitted" || st == "needs_review";
-    });
-    if (!any_live) {
+    const bool any_live = res->payload.value("sent_quantity", std::int64_t{}) > 0 || res->payload.value("unknown", false);
+    if (!any_live && !res->payload.value("queued", false)) {
         std::string why;
         for (const auto& l : legs) {
             const std::string msg = l.value("message", std::string());
@@ -328,18 +467,27 @@ std::string etf_held_text(const storage::BotConfig& bot) {
 
 void transfer_etf_bot_shares_to_manual(EngineContext& ctx, const storage::BotConfig& bot) {
     if (!ctx.db().db().in_transaction()) throw std::logic_error("transfer_etf_bot_shares_to_manual must run inside LedgerDb::atomic()");
+    assert_no_pending_price_finalization(ctx, bot.id, {}, false, "自組 ETF 機器人");
+    for (const auto& c : bot.etf_constituents) {
+        if (!c.shares.is_positive()) continue;
+        // R7-11: check destination manual position for each constituent BEFORE merging!
+        assert_no_pending_price_finalization(ctx, std::nullopt, c.symbol, false, "目標手動現股 " + c.symbol + " ");
+    }
     for (const auto& c : bot.etf_constituents) {
         if (!c.shares.is_positive()) continue;
         const auto pos = ctx.db().get_manual_position(c.symbol);
         const Shares prev_sh = pos ? pos->shares : Shares{};
-        const Px prev_avg = pos ? pos->avg_cost : Px{};
         storage::ManualPosition np;
         np.symbol = c.symbol;
         np.shares = prev_sh + c.shares;
-        np.avg_cost = per_share_2dp(core::notional(prev_avg, prev_sh) + core::notional(c.avg_cost, c.shares), np.shares.count());
+        const Money combined_gross = r2((pos ? held_gross(*pos) : Money{}) + held_gross(c));
+        np.pure_cost = combined_gross;
+        np.avg_cost = per_share_2dp(combined_gross, np.shares.count());
         np.total_cost_basis = r2((pos ? pos->total_cost_basis : Money{}) + c.total_cost_basis);
         np.realized_pnl_usd = pos ? pos->realized_pnl_usd : Money{};
         ctx.db().save_manual_position(np, ctx.now_iso());
+        // R12-11: persist reconstructible opening-share & cost-basis checkpoint for dual HalfEven buy replay!
+        record_manual_transfer_checkpoint(ctx, c.symbol, np.shares, np.total_cost_basis, combined_gross);
         if (ctx.market() == core::Market::TW) {
             // V-P1-01: carry today's TW T+0 buy lock on ETF-bot constituent shares transferred into manual_positions
             const Shares moved_t0 = min_shares(c.shares, t0_locked(ctx, T0Owner{bot.id, false, std::nullopt, c.symbol}));

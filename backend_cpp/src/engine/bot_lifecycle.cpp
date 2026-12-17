@@ -17,6 +17,7 @@
 #include "engine/pools.hpp"
 #include "engine/previews.hpp"
 #include "engine/reservations.hpp"
+#include "engine/tentative_price.hpp"
 #include "engine/us_proximity.hpp"
 #include "market/tick_size.hpp"
 #include "storage/idempotency.hpp"
@@ -643,14 +644,31 @@ bool delete_bot(EngineContext& ctx, const std::string& bot_id, bool transfer_sha
     auto bot = ctx.db().get_bot(bot_id);
     if (!bot) return false;
     sync_broker_orders(ctx);  // settle anything already filled first
+    auto check_delete_guards = [&](const storage::BotConfig& b) {
+        if (b.total_shares.is_positive() && !transfer_shares_to_manual) {
+            throw EngineError(b.custom_etf_id
+                                  ? ("自組 ETF 機器人仍持有成分股（" + etf::etf_held_text(b) +
+                                     "），禁止直接刪除以免庫存孤兒化；請先全數賣出，或選擇「將持股轉入手動現股」後再刪除。")
+                                  : ("機器人仍持有 " + fmt_qty(b.total_shares) + " 股 " + b.symbol + "（均價 " +
+                                     std::string(ctx.profile().cur()) + fmt2(b.avg_cost) +
+                                     "），禁止直接刪除以免庫存孤兒化；請先全數賣出，或選擇「將持股轉入手動現股」後再刪除。"));
+        }
+        assert_no_pending_price_finalization(ctx, bot_id, {}, false, "機器人");
+        if (!transfer_shares_to_manual || !b.total_shares.is_positive()) return;
+        if (b.custom_etf_id) {
+            for (const auto& c : b.etf_constituents)
+                if (c.shares.is_positive()) assert_no_pending_price_finalization(ctx, std::nullopt, c.symbol, false, "目標手動現股 " + c.symbol + " ");
+        } else {
+            assert_no_pending_price_finalization(ctx, std::nullopt, b.symbol, false, "目標手動現股 " + b.symbol + " ");
+        }
+    };
+    if (auto cur = ctx.db().get_bot(bot_id)) check_delete_guards(*cur);  // R7-32: fail BEFORE cancelling live orders!
     withdraw_bot_staged_orders(ctx, bot_id, "刪除機器人，自動撤銷預掛單");
-    for (const auto& o : ctx.db().list_open_orders_safe().valid) {
+    for (const auto& o : ctx.db().list_open_orders_safe().valid)
         if (o.bot_id.value_or("") == bot_id) request_cancel_order(ctx, o.id, "刪除機器人自動撤單");
-    }
     std::vector<storage::OrderRecord> remaining_rows;
-    for (auto& o : ctx.db().list_open_orders_safe().valid) {
+    for (auto& o : ctx.db().list_open_orders_safe().valid)
         if (o.bot_id.value_or("") == bot_id) remaining_rows.push_back(std::move(o));
-    }
     for (auto& o : ctx.db().list_needs_review_orders(bot_id)) remaining_rows.push_back(std::move(o));
     if (!remaining_rows.empty()) {
         std::string ids;
@@ -660,25 +678,15 @@ bool delete_bot(EngineContext& ctx, const std::string& bot_id, bool transfer_sha
     }
     bot = ctx.db().get_bot(bot_id);
     if (!bot) return false;
-    if (bot->total_shares.is_positive() && !transfer_shares_to_manual) {
-        if (bot->custom_etf_id) {
-            throw EngineError("自組 ETF 機器人仍持有成分股（" + etf::etf_held_text(*bot) +
-                              "），禁止直接刪除以免庫存孤兒化；請先全數賣出，或選擇「將持股轉入手動現股」後再刪除。");
-        }
-        throw EngineError("機器人仍持有 " + fmt_qty(bot->total_shares) + " 股 " + bot->symbol + "（均價 " + std::string(ctx.profile().cur()) +
-                          fmt2(bot->avg_cost) + "），禁止直接刪除以免庫存孤兒化；請先全數賣出，或選擇「將持股轉入手動現股」後再刪除。");
-    }
+    check_delete_guards(*bot);
     bool deleted = false;
     std::int64_t cancelled_comps = 0;
     ctx.db().atomic([&] {
-        // queued intents of the bot end first (same transaction): they never block the transfer of its shares
         cancelled_comps = ctx.db().cancel_compensation_orders_for_bot(bot_id, "機器人已刪除，自動取消排隊補償單", ctx.now_iso());
-        if (bot->custom_etf_id && transfer_shares_to_manual) {
-            etf::transfer_etf_bot_shares_to_manual(ctx, *bot);  // M4-Fix-2 P1-23: every constituent, same transaction
-        } else if (bot->total_shares.is_positive() && transfer_shares_to_manual) {
-            transfer_bot_shares_to_manual(ctx, bot_id);
-        }
+        if (bot->custom_etf_id && transfer_shares_to_manual) etf::transfer_etf_bot_shares_to_manual(ctx, *bot);
+        else if (bot->total_shares.is_positive() && transfer_shares_to_manual) transfer_bot_shares_to_manual(ctx, bot_id);
         deleted = ctx.db().delete_bot(bot_id);
+        if (deleted) { ctx.db().delete_kv("cg_lv_basis:" + bot_id); ctx.db().delete_kv("cg_edit_ckpt:" + bot_id); }
     });
     if (deleted || cancelled_comps > 0) notify_local_buy_reservation_released(ctx);
     ctx.touch();

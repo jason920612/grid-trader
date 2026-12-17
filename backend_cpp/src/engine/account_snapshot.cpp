@@ -40,14 +40,16 @@ std::shared_ptr<const AccountSnapshot> build_snapshot(EngineContext& ctx, std::u
     const auto review_safe = ctx.db().list_needs_review_orders_safe();
     const auto bots_safe = ctx.db().list_bots_safe();
     const auto manual_safe = ctx.db().list_manual_positions_safe();
+    const auto etfs_safe = ctx.db().list_custom_etfs_safe();
     s->open_orders = open_safe.valid;
     s->needs_review = review_safe.valid;
     s->bots = bots_safe.valid;
     s->manual_positions = manual_safe.valid;
+    s->custom_etfs = etfs_safe.valid;
     s->position_protections = list_position_protections(ctx);
     s->corrupt_protection_plans = list_corrupt_position_protections(ctx);
     std::size_t corrupt_total = open_safe.corrupt.size() + review_safe.corrupt.size() + bots_safe.corrupt.size() +
-                                manual_safe.corrupt.size() + s->corrupt_protection_plans.size();
+                                manual_safe.corrupt.size() + etfs_safe.corrupt.size() + s->corrupt_protection_plans.size();
     bool degraded = corrupt_total > 0;
     std::string reason = degraded ? ("detect corrupt ledger rows: " + std::to_string(corrupt_total)) : std::string();
     s->kill_latched = ctx.kill().latched();
@@ -57,6 +59,8 @@ std::shared_ptr<const AccountSnapshot> build_snapshot(EngineContext& ctx, std::u
         s->kill_flag_persisted = ctx.db().kill_switch_flag();
     } catch (const std::exception&) {
         s->kill_flag_persisted = false;  // fail closed: a latched account stays monitored
+        s->kill_flag_unknown = true;     // R8-28: preserve unknown state so UI never renders kill_switch=off!
+        s->kill_switch_active = true;
     }
     s->queued_compensations = 0;
     try {
@@ -117,6 +121,11 @@ std::shared_ptr<const AccountSnapshot> build_snapshot(EngineContext& ctx, std::u
         s->dashboard.free_cash = Money{};
         s->dashboard.reservation_degraded = true;
         s->dashboard.notices.push_back("⚠️ 儀表板快照組建異常，請檢查資料庫損毀紀錄");
+    }
+    try {
+        s->ledger_stamp = ctx.db().mutation_stamp();
+    } catch (const std::exception&) {
+        s->ledger_stamp = {};
     }
     s->snapshot_degraded = degraded;
     s->snapshot_degraded_reason = std::move(reason);

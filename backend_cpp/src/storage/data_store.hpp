@@ -40,6 +40,30 @@ public:
     [[nodiscard]] bool read_only() const noexcept { return opts_.mode == OpenMode::ReadOnly; }
     ConfigDb& config() { return *config_; }
     LedgerDb& ledger(core::BrokerType account);
+    // R9-15 + R10-14 + R11-22: single-shot lifetime-safe non-blocking handle acquisition in canonical lock order
+    // (DataStore -> LedgerDb -> ConfigDb -> SecretsStore) with bounded SQLite busy_timeout restored BEFORE unlock!
+    struct NonBlockingAccountHandles {
+        std::unique_lock<std::mutex> store_lock;
+        std::unique_lock<std::recursive_mutex> ledger_lock;
+        std::unique_lock<std::recursive_mutex> config_lock;
+        std::unique_lock<std::recursive_mutex> secrets_lock;
+        ScopedBusyTimeout ledger_busy_guard;
+        ScopedBusyTimeout config_busy_guard;
+        LedgerDb* ledger{nullptr};
+        ConfigDb* config{nullptr};
+        SecretsStore* secrets{nullptr};
+    };
+    [[nodiscard]] std::optional<NonBlockingAccountHandles> try_acquire_nonblocking(core::BrokerType account,
+                                                                                   int busy_timeout_ms = 50);
+    [[nodiscard]] AppSettings settings_for_acquired(core::BrokerType account, LedgerDb& ledger, ConfigDb& config,
+                                                    SecretsStore& secrets);
+    [[nodiscard]] std::optional<bool> try_legacy_credentials_need_assignment_nonblocking(int busy_timeout_ms = 50);
+    // R12-19: bounded non-blocking read of an already-open account's SQLite mutation stamp (never lazy-opens!).
+    [[nodiscard]] std::optional<LedgerStamp> try_ledger_stamp_nonblocking(core::BrokerType account,
+                                                                          int busy_timeout_ms = 25);
+    [[nodiscard]] std::unique_lock<std::mutex> try_lock_guard() noexcept {
+        return std::unique_lock<std::mutex>(mutex_, std::try_to_lock);
+    }
     SecretsStore& secrets() { return *secrets_; }
     [[nodiscard]] std::filesystem::path kbar_cache_path() const;
     [[nodiscard]] std::filesystem::path ledger_path(core::BrokerType account) const;

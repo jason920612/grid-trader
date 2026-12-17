@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
-from typing import Any, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from decimal import Decimal, ROUND_HALF_EVEN
+from typing import Annotated, Any, Literal, Optional
+from pydantic import BaseModel, PrivateAttr, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")
 
@@ -65,7 +67,19 @@ BrokerType = Literal[
 ]
 
 
-class CustomETFConstituent(StrictModel):
+class CostOwner(StrictModel):
+    # Ledger-only gross principal. Legacy rows reconstruct it once, before the next fill.
+    pure_cost: Optional[float] = Field(default=None, ge=0)
+
+    @model_serializer(mode="wrap")
+    def _principal_for_ledger(self, handler, info):
+        data = handler(self)
+        if not (info.context or {}).get("ledger") or self.pure_cost is None:
+            data.pop("pure_cost", None)
+        return data
+
+
+class CustomETFConstituent(CostOwner):
     model_config = ConfigDict(allow_inf_nan=False, validate_assignment=True)
 
     symbol: str
@@ -205,7 +219,7 @@ class TakeProfitTierState(StrictModel):
     ] = "waiting"
 
 
-class BotConfig(StrictModel):
+class BotConfig(CostOwner):
     id: str
     name: str
     symbol: str
@@ -441,6 +455,13 @@ class PendingSignal(StrictModel):
 
 
 class FeeBreakdown(StrictModel):
+    # A monthly rebate changes the fee quote, never the cash available before settlement.
+    _tw_buy_reserve: Optional[float] = PrivateAttr(default=None)
+
+    @property
+    def buy_cash_reserve_net(self) -> float:
+        return self.net_settlement_usd if self._tw_buy_reserve is None else self._tw_buy_reserve
+
     action: Literal["BUY", "SELL"]
     quantity: int
     unit_price: float
@@ -465,7 +486,7 @@ class FeeBreakdown(StrictModel):
     warning: Optional[str] = None
 
 
-class ManualPosition(StrictModel):
+class ManualPosition(CostOwner):
     symbol: str
     shares: int
     avg_cost: float
@@ -487,6 +508,10 @@ class ManualRealizedPnLEntry(StrictModel):
     created_at: str
 
 
+# Both sides accept the same JSON integer contract, including legacy aliases.
+SplitShares = Annotated[int, Field(strict=True, ge=0)]
+
+
 class SpotOrderRequest(StrictModel):
     symbol: str
     action: Literal["BUY", "SELL"]
@@ -496,7 +521,34 @@ class SpotOrderRequest(StrictModel):
     limit_price: Optional[float] = None
     note: str = ""
     queue_for_open: bool = False  # True -> queue for RTH open compensation instead of immediate fill
+    expected_immediate_shares: Optional[SplitShares] = None
+    expected_deferred_shares: Optional[SplitShares] = None
+    expected_deferred_trade_date: Optional[str] = None
+
+    expected_immediate_quantity: Optional[SplitShares] = None
+    expected_t1_deferred_quantity: Optional[SplitShares] = None
+    expected_target_et_date: Optional[str] = None
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_split_expectation(self):
+        pairs = (
+            ("expected_immediate_shares", "expected_immediate_quantity"),
+            ("expected_deferred_shares", "expected_t1_deferred_quantity"),
+            ("expected_deferred_trade_date", "expected_target_et_date"),
+        )
+        for canonical, alias in pairs:
+            value, legacy = getattr(self, canonical), getattr(self, alias)
+            if {canonical, alias} <= self.model_fields_set and value != legacy:
+                raise ValueError("拆單確認欄位與舊版欄位不一致")
+            if value is not None or legacy is not None:
+                setattr(self, canonical, value if value is not None else legacy)
+                setattr(self, alias, getattr(self, canonical))
+        now, later, day = (getattr(self, field) for field, _ in pairs)
+        if any(v is not None for v in (now, later, day)):
+            if now is None or later is None or (later and not (day or "").strip()):
+                raise ValueError("請完整提供本日與預約股數，預約股數大於零時須提供交易日")
+        return self
 
     @field_validator("symbol")
     @classmethod
@@ -542,6 +594,7 @@ class QueuedCompensationOrder(StrictModel):
     quantity: int
     planned_exec_qty: Optional[int] = None
     budget_cap_usd: float = 0.0
+    basket_budget_usd: Optional[float] = Field(default=None, exclude_if=lambda value: value is None)
     original_trigger_price: float
     max_chase_pct: float = 2.0
     max_drop_pct: float = 2.0
@@ -585,6 +638,11 @@ class QueuedCompensationOrder(StrictModel):
         return v
 
 
+def ledger_raw(value: float) -> int:
+    """Four-decimal fixed-point value used by the shared C++ ledger."""
+    return int((Decimal(str(value)) * 10000).to_integral_value(rounding=ROUND_HALF_EVEN))
+
+
 class OrderRecord(StrictModel):
     id: str
     broker_order_id: str
@@ -614,6 +672,11 @@ class OrderRecord(StrictModel):
     limit_price: float
     fill_price: Optional[float] = None
     tentative_fill_price: bool = False
+    pricing_requires_deals: bool = False
+    review_kind: Optional[Literal["cancel_unverified", "price_conflict", "deal_anomaly", "tentative_price"]] = None
+    reject_category: Optional[str] = None
+    fee_manually_verified: bool = False
+    legacy_without_fills: bool = False
     manually_filled: bool = False
     manual_fill_reversed: bool = False
     manual_fill_snapshot_json: Optional[str] = None
@@ -656,6 +719,39 @@ class OrderRecord(StrictModel):
     note: str = ""
     created_at: str
     updated_at: Optional[str] = None
+
+
+    def review_revision(self) -> dict[str, Any]:
+        revision = {
+            "order_id": self.id, "updated_at": self.updated_at or "", "status": self.status,
+            "filled_qty": self.filled_quantity, "gross": ledger_raw(self.notional_usd),
+            "fee": ledger_raw(self.booked_fee_usd), "cumulative": ledger_raw(self.cum_filled_value_usd),
+            "fee_verified": self.fee_manually_verified, "tentative": self.tentative_fill_price,
+            "reversed": self.manual_fill_reversed,
+        }
+        if self.manually_filled and self.manual_fill_snapshot_json is not None:
+            revision["snapshot"] = hashlib.sha256(self.manual_fill_snapshot_json.encode()).hexdigest()
+        return revision
+
+    @model_serializer(mode="wrap")
+    def _order_provenance(self, handler, info):
+        data = handler(self)
+        for field in ("fee_manually_verified", "legacy_without_fills", "pricing_requires_deals", "reject_category", "review_kind"):
+            if not data.get(field):
+                data.pop(field, None)
+        context = info.context or {}
+        if self.status != "needs_review":
+            data.pop("review_kind", None)
+        if not context.get("ledger") and (self.tentative_fill_price or self.pricing_requires_deals):
+            data.setdefault("review_kind", "tentative_price")
+        if not context.get("ledger") and (
+            self.manually_filled or self.manual_fill_reversed or self.fee_manually_verified
+            or self.tentative_fill_price or context.get("review_closed")
+            or self.status in ("needs_review", "unknown", "cancel_pending", "pending_submit")
+        ):
+            data["review_revision"] = self.review_revision()
+            data["fee_manually_verified"] = self.fee_manually_verified
+        return data
 
 
 class CashflowEntry(StrictModel):
@@ -704,7 +800,16 @@ class PoolPatchRequest(StrictModel):
     confirm_balance: Optional[bool] = None
 
 
+US_FEE_FIELDS = frozenset({
+    "monthly_fee_cap_usd", "fee_rate_pct", "overflow_fee_rate_pct", "overflow_min_fee_usd",
+    "taf_fee_per_share_usd", "taf_max_fee_usd", "sec_fee_rate_per_million",
+})
+
+
 class AppSettings(StrictModel):
+    def us_fee_settings(self) -> dict[str, float]:
+        return self.model_dump(include=US_FEE_FIELDS)
+
     broker_type: BrokerType = "paper"
     account_label: str = ""
     color_scheme: ColorScheme = "us"
@@ -807,6 +912,8 @@ class Quote(StrictModel):
     extended_hours_supported: bool = False
     rth_session_ready: bool = True
     is_halted: bool = False
+    tw_limit_down_locked: bool = Field(default=False, exclude=True)
+    tw_limit_up_locked: bool = Field(default=False, exclude=True)
     split_adjusted_through_date: str = ""
 
 

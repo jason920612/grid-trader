@@ -396,6 +396,7 @@ TEST_SUITE("wave0_p11_fixes") {
             fin.status = broker::TradeStatus::Cancelled;
             fin.filled_qty = sh(5);
             fin.avg_fill_price = px("99");
+            fin.exact_avg_fill_price = ratio("99");
             fin.price_is_tentative = false;
             REQUIRE(engine::process_single_order_update(*e.ctx, fin).has_value());
             const auto after = e.ctx->db().get_order_by_id(o.id);

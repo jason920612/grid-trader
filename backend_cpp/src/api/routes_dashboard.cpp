@@ -26,8 +26,10 @@
 #include "engine/watchlist.hpp"
 #include "market/feeds/market_data_provider.hpp"
 #include "storage/codec_common.hpp"
+#include "storage/kill_marker.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <set>
 
 namespace gt::api {
@@ -38,70 +40,107 @@ namespace codec = storage::codec;
 
 feeds::MarketDataProvider* md_of(AppContext& ctx, BrokerType a) { return ctx.market_data ? ctx.market_data(a) : nullptr; }
 
-Json render_dashboard(AppContext& ctx, BrokerType a, std::int64_t timeout_ms = kReadTimeoutMs) {
+struct RenderedDashboard { Json body; std::uint64_t version{0}; storage::LedgerStamp stamp; };
+
+RenderedDashboard render_dashboard(AppContext& ctx, BrokerType a, std::int64_t timeout_ms = kReadTimeoutMs) {
     feeds::MarketDataProvider* md = md_of(ctx, a);
     storage::DataStore& store = ctx.store;
-    return ctx.read(
-        a,
-        [md, &store, a](engine::EngineContext& e, engine::OrderGateway&) -> Json {
+    engine::AccountActor& act = ctx.actor(a);  // M09: resolve AccountActor BEFORE entering strand
+    struct Meta { std::uint64_t ver{0}; storage::LedgerStamp stamp; };
+    auto meta = std::make_shared<Meta>();
+    Json out = run_read(
+        act, a,
+        [&act, md, &store, a, meta](engine::EngineContext& e, engine::OrderGateway&) -> Json {
+            const auto snap = act.snapshot();
+            meta->ver = snap ? snap->version : 0;
+            storage::LedgerStamp pre_s, post_s;
+            try { pre_s = e.db().mutation_stamp(); } catch (const std::exception&) {}
             const DashboardLive live = collect_dashboard_live(e, md);
-            return dto::dashboard(store, a, e.now_ms(), e.now_iso(), &live);
+            Json d = dto::dashboard(store, a, e.now_ms(), e.now_iso(), &live, /*read_only_snapshot=*/true);
+            try { post_s = e.db().mutation_stamp(); } catch (const std::exception&) {}
+            meta->stamp = (pre_s.valid && post_s.valid && pre_s == post_s) ? post_s : storage::LedgerStamp{};
+            return d;
         },
         timeout_ms);
+    return {std::move(out), meta->ver, meta->stamp};
 }
 
-Json global_live(AppContext& ctx) {
-    const BrokerType active = ctx.manager.active_account();
-    const std::string now = ctx.now_iso();
-    const std::int64_t fx = cached_usd_twd_raw(ctx);
-    std::vector<Json> rows;
-    std::vector<BrokerType> ids(storage::kAccountIds.begin(), storage::kAccountIds.end());
-    for (const auto id : ids) {
-        if (dto::is_live_account(id)) rows.push_back(account_row(ctx, id, active, now, fx));
+struct RenderFlightGuard {
+    DashboardCache* cache; BrokerType acct; std::shared_ptr<DashboardCache::RenderFlight> fl; bool done{false};
+    ~RenderFlightGuard() {
+        if (!done && cache != nullptr) cache->finish_render(acct, fl, DashboardCache::RenderResult{false, {}, 500, Json("Internal Server Error"), 0, {}});
     }
-    return dto::global_live_summary(rows, ids, fx);
-}
-
-void apply_live_combined_total_capital(Json& body, BrokerType aid) {
-    if (!dto::is_live_account(aid) || !body.is_object() || !body.contains("pools") || !body["pools"].is_object()) return;
-    if (!body.contains("global_live_summary") || !body["global_live_summary"].is_object()) return;
-    const Json& gls = body["global_live_summary"];
-    if (gls.value("degraded", false) || !gls.contains("total_net_worth_usd") || !gls["total_net_worth_usd"].is_number()) return;
-    const bool tw = core::market_of(aid) == core::Market::TW;
-    const Json& v = (tw && gls.contains("total_net_worth_twd") && gls["total_net_worth_twd"].is_number())
-                        ? gls["total_net_worth_twd"]
-                        : gls["total_net_worth_usd"];
-    body["pools"]["total_capital_usd"] = v;
-}
+};
 
 HttpResponse dashboard(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
     const BrokerType a = ctx.account_of(req);
-    const std::uint64_t version = ctx.actor(a).snapshot() ? ctx.actor(a).snapshot()->version : 0;
+    const auto start = ctx.actor(a).snapshot();
+    const std::uint64_t version = start ? start->version : 0;
     const std::int64_t mono = ctx.clock.now_mono_ms();
+    const std::int64_t deadline_mono = mono + kReadTimeoutMs;
     Json body;
+    std::uint64_t body_version = 0;
+    storage::LedgerStamp body_stamp;
+    bool served_stale = false;
     if (ctx.dashboards != nullptr) {
-        if (auto hit = ctx.dashboards->get(a, version, mono)) body = std::move(*hit);
+        // R12-19: validate main dashboard cache hit against bounded current SQLite stamp (fail closed on shift/miss!).
+        const storage::LedgerStamp cur_stamp = ctx.store.try_ledger_stamp_nonblocking(a, 25).value_or(storage::LedgerStamp{});
+        if (auto hit = ctx.dashboards->get_meta(a, version, mono, cur_stamp)) {
+            body = std::move(hit->body); body_version = hit->version; body_stamp = hit->ledger_stamp;
+        }
     }
     if (body.is_null()) {
         const bool paper = core::is_paper(a);
-        const auto stale = (!paper && ctx.dashboards != nullptr && version > 0)
-                               ? ctx.dashboards->get_stale(a, version, mono, 120'000)
-                               : std::nullopt;
-        try {
-            body = render_dashboard(ctx, a, stale ? 2'500 : kReadTimeoutMs);
-            const std::uint64_t post_version = ctx.actor(a).snapshot() ? ctx.actor(a).snapshot()->version : 0;
-            if (ctx.dashboards != nullptr && post_version == version) {
-                ctx.dashboards->put(a, post_version, ctx.clock.now_mono_ms(), body);
+        std::optional<DashboardCache::StaleDashboardHit> stale;
+        if (!paper && ctx.dashboards != nullptr && version > 0) {
+            if (auto same = ctx.dashboards->get_stale_meta(a, version, mono, 120'000)) stale = std::move(same);
+            else stale = ctx.dashboards->get_any_stale_meta(a, version, mono, 300'000);
+        }
+        const std::int64_t wait_ms = stale ? 2'500 : kReadTimeoutMs;
+        if (ctx.dashboards != nullptr) {
+            auto [flight, is_leader] = ctx.dashboards->join_or_start_render(a, version);
+            if (is_leader) {
+                RenderFlightGuard fguard{ctx.dashboards, a, flight, false};
+                DashboardCache::RenderResult res;
+                try {
+                    auto [rendered, rv, rs] = render_dashboard(ctx, a, wait_ms);
+                    if (rv > 0 && rs.valid) ctx.dashboards->put(a, rv, ctx.clock.now_mono_ms(), rendered, flight->epoch, rs);
+                    res.body = std::make_shared<const Json>(std::move(rendered));
+                    res.version = rv; res.ledger_stamp = rs; res.ok = true;
+                } catch (const HttpError& err) { res.ok = false; res.error_status = err.status(); res.error_detail = err.detail(); }
+                catch (const std::exception& err) { res.ok = false; res.error_status = 500; res.error_detail = err.what(); }
+                catch (...) { res.ok = false; res.error_status = 500; res.error_detail = "Internal Server Error"; }
+                const bool ok = res.ok; const int err_st = res.error_status; const std::uint64_t rv_done = res.version;
+                const storage::LedgerStamp rs_done = res.ledger_stamp;
+                Json err_det = res.error_detail; auto body_sp = res.body;
+                fguard.done = true;
+                ctx.dashboards->finish_render(a, flight, std::move(res));
+                if (ok && body_sp) { body = *body_sp; body_version = rv_done; body_stamp = rs_done; }
+                else if (stale && err_st == 503) { body = stale->body; body_version = stale->version; body_stamp = stale->ledger_stamp; served_stale = true; }
+                else { throw HttpError(err_st, std::move(err_det), {}); }
+            } else if (flight->fut.wait_for(std::chrono::milliseconds(wait_ms)) == std::future_status::ready) {
+                const DashboardCache::RenderResult& res = flight->fut.get();
+                if (res.ok && res.body) { body = *res.body; body_version = res.version > 0 ? res.version : flight->version; body_stamp = res.ledger_stamp; }
+                else if (stale && res.error_status == 503) { body = stale->body; body_version = stale->version; body_stamp = stale->ledger_stamp; served_stale = true; }
+                else { throw HttpError(res.error_status, res.error_detail, {}); }
+            } else if (stale) { body = stale->body; body_version = stale->version; body_stamp = stale->ledger_stamp; served_stale = true; }
+            else {
+                throw HttpError(503, "帳號 " + std::string(core::to_string(a)) +
+                                         " 讀取逾時（15s，不影響下單與其他帳號），請稍後重新整理");
             }
-        } catch (const HttpError& err) {
-            if (!stale || err.status() != 503) throw;
-            body = *stale;
+        } else {
+            auto [rendered, rv, rs] = render_dashboard(ctx, a, kReadTimeoutMs);
+            body = std::move(rendered); body_version = rv; body_stamp = rs;
         }
     }
-    body["global_live_summary"] = global_live(ctx);
-    if (body.contains("summary") && body["summary"].is_object() && body["global_live_summary"].is_object() &&
-        body["global_live_summary"].contains("usd_twd_rate") && body["global_live_summary"]["usd_twd_rate"].is_number()) {
-        body["summary"]["usd_twd_rate"] = body["global_live_summary"]["usd_twd_rate"];
+    body["global_live_summary"] = global_live_summary(ctx, a, &body, served_stale || !body_stamp.valid, deadline_mono, body_version, body_stamp);
+    fold_live_kill_switch(ctx, a, body);
+    if (body.contains("summary") && body["summary"].is_object()) {
+        if (served_stale || !body_stamp.valid || body["global_live_summary"].value("valuation_stale", false)) body["summary"]["valuation_stale"] = true;
+        if (!body["summary"].value("valuation_stale", false) && body["global_live_summary"].is_object() &&
+            body["global_live_summary"].contains("usd_twd_rate") && body["global_live_summary"]["usd_twd_rate"].is_number()) {
+            body["summary"]["usd_twd_rate"] = body["global_live_summary"]["usd_twd_rate"];
+        }
     }
     apply_live_combined_total_capital(body, a);
     return ok_json(body);
@@ -579,8 +618,9 @@ HttpResponse simulate(AppContext& ctx, const HttpRequest& req, const RouteParams
         }
     };
     Json res;
+    auto sim_stamp = std::make_shared<storage::LedgerStamp>();
     try {
-        res = ctx.mutate(a, o, [md, &store, a, s = *sym, price, paper](engine::EngineContext& e, engine::OrderGateway& gw) -> Json {
+        res = ctx.mutate(a, o, [md, &store, a, s = *sym, price, paper, sim_stamp](engine::EngineContext& e, engine::OrderGateway& gw) -> Json {
             std::optional<storage::CustomEtf> etf;
             if (md != nullptr && md->allow_overrides()) {
                 for (const auto& x : e.db().list_custom_etfs_safe().valid) {
@@ -603,22 +643,32 @@ HttpResponse simulate(AppContext& ctx, const HttpRequest& req, const RouteParams
                 evs = events_to_json(bot_evs);
             }
             e.touch();
+            storage::LedgerStamp pre_s, post_s;
+            try { pre_s = e.db().mutation_stamp(); } catch (const std::exception&) {}
             const DashboardLive live = collect_dashboard_live(e, md);
             Json out = Json::object();
             out["quote"] = std::move(q);
             out["events"] = std::move(evs);
-            out["dashboard"] = dto::dashboard(store, a, e.now_ms(), e.now_iso(), &live);
+            out["dashboard"] = dto::dashboard(store, a, e.now_ms(), e.now_iso(), &live, /*read_only_snapshot=*/true);
+            try { post_s = e.db().mutation_stamp(); } catch (const std::exception&) {}
+            *sim_stamp = (pre_s.valid && post_s.valid && pre_s == post_s) ? post_s : storage::LedgerStamp{};
             return out;
         });
-    } catch (const engine::EngineError& e) {
-        throw HttpError(400, std::string(e.what()));
-    } catch (const std::logic_error& e) {
-        throw HttpError(400, std::string(e.what()));
-    }
+    } catch (const engine::EngineError& e) { throw HttpError(400, std::string(e.what())); }
+    catch (const std::logic_error& e) { throw HttpError(400, std::string(e.what())); }
     if (ctx.dashboards != nullptr) ctx.dashboards->invalidate(a);
     if (!res["events"].empty()) ctx.notify_json(a, res["events"]);
     ctx.refresh(a, res["events"]);
-    res["dashboard"]["global_live_summary"] = global_live(ctx);
+    const auto post_sim = ctx.actor(a).snapshot();
+    const std::uint64_t sim_ver = post_sim ? post_sim->version : 0;
+    const bool sim_stale = !sim_stamp->valid;
+    res["dashboard"]["global_live_summary"] =
+        global_live_summary(ctx, a, &res["dashboard"], sim_stale, std::nullopt, sim_ver, *sim_stamp);
+    if (sim_stale && res["dashboard"].contains("summary") && res["dashboard"]["summary"].is_object()) {
+        res["dashboard"]["summary"]["valuation_stale"] = true;
+    }
+    fold_live_kill_switch(ctx, a, res["dashboard"]);
+    apply_live_combined_total_capital(res["dashboard"], a);
     return ok_json(res);
 }
 

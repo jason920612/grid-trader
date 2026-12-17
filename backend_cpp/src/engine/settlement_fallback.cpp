@@ -1,5 +1,6 @@
 // GridTrader route C - Bank-grade ledger-compensated settlement fallback (see settlement_fallback.hpp).
 #include "engine/settlement_fallback.hpp"
+#include "broker/broker_message.hpp"
 
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
@@ -58,16 +59,76 @@ bool is_local_closed_unfilled(core::OrderStatus s) noexcept {
     return false;
 }
 
+std::string norm_sf_sym(std::string_view raw, bool tw) {
+    std::string s = core::text::ascii_upper(core::text::py_strip(raw));
+    if (tw) {
+        if (s.size() > 4 && s.compare(s.size() - 4, 4, ".TWO") == 0) return s.substr(0, s.size() - 4);
+        if (s.size() > 3 && s.compare(s.size() - 3, 3, ".TW") == 0) return s.substr(0, s.size() - 3);
+    }
+    return s;
+}
+
+std::string trade_day_iso(EngineContext& ctx, const broker::BrokerTradeStatus& tr) {
+    if (tr.order_datetime_ms) {
+        const auto d = ctx.market() == core::Market::TW ? core::to_taipei(*tr.order_datetime_ms).local.date
+                                                        : core::to_new_york(*tr.order_datetime_ms).local.date;
+        return core::to_iso(d);
+    }
+    return (tr.trade_date_ymd.size() == 10 && tr.trade_date_ymd[4] == '-' && tr.trade_date_ymd[7] == '-') ? tr.trade_date_ymd
+                                                                                                           : std::string();
+}
+
+bool trade_matches_local_day_and_id(EngineContext& ctx, const broker::BrokerTradeStatus& tr,
+                                    const storage::OrderRecord& local, bool require_trade_day) {
+    // R12-06: require affirmative non-empty symbol, action, positive order_qty AND proven exchange day!
+    if (tr.identity_conflict || tr.deal_conflict) return false;
+    const bool tw = ctx.market() == core::Market::TW;
+    if (tr.symbol.empty() || norm_sf_sym(tr.symbol, tw) != norm_sf_sym(local.symbol, tw)) return false;
+    if (!tr.has_action || tr.action != local.action) return false;
+    if (!tr.order_qty.is_positive() || tr.order_qty != local.quantity) return false;
+    const std::string tday = trade_day_iso(ctx, tr);
+    if (require_trade_day && tday.empty()) return false;
+    if (!tday.empty()) {
+        const std::string eff = local.effective_et_date.value_or("");
+        const std::string sub = local.submitted_et_date.value_or("");
+        if (!eff.empty() || !sub.empty()) {
+            const bool m1 = eff.size() >= 10 && eff.substr(0, 10) == tday;
+            const bool m2 = sub.size() >= 10 && sub.substr(0, 10) == tday;
+            if (!m1 && !m2) return false;
+        } else if (const auto sd = order_session_date(ctx, local); !sd || core::to_iso(*sd) != tday) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<storage::OrderRecord> find_unique_local_order_for_trade(EngineContext& ctx,
+                                                                      const broker::BrokerTradeStatus& tr,
+                                                                      bool require_trade_day = false) {
+    if (tr.broker_order_id.empty()) return std::nullopt;
+    const auto cands = ctx.db().list_orders_by_broker_id(tr.broker_order_id);
+    if (cands.empty()) return std::nullopt;
+    const bool multi = cands.size() > 1U;
+    std::optional<storage::OrderRecord> hit;
+    for (const auto& o : cands) {
+        if (!trade_matches_local_day_and_id(ctx, tr, o, require_trade_day || multi)) continue;
+        if (hit) return std::nullopt;  // ambiguous -> fail closed!
+        hit = o;
+    }
+    return hit;
+}
+
 bool is_post_close_stale_expired_echo(EngineContext& ctx, const broker::BrokerTradeStatus& tr,
                                       const storage::OrderRecord& local) {
-    // SinoPac keeps post-close DAY/ROD orders in Submitted/PartiallyFilled in list_trades() overnight even
-    // though close_out.cpp safely expired them after regular close + grace; only allow when fills match 1:1.
+    // R11-03 (P0): require proven matching exchange day, symbol, action & quantity before classifying a broker working
+    // row as yesterday's expired local buy's stale buying-power hold!
     if (local.status != core::OrderStatus::Expired) return false;
     if (local.tif != storage::TifType::Day && local.tif != storage::TifType::Rod) return false;
     if (tr.has_fractional_fill || tr.filled_qty != local.filled_quantity) return false;
     if (tr.status != broker::TradeStatus::Submitted && tr.status != broker::TradeStatus::PartiallyFilled) {
         return false;
     }
+    if (!trade_matches_local_day_and_id(ctx, tr, local, /*require_trade_day=*/true)) return false;
     return order_session_closed(ctx, local);
 }
 
@@ -279,14 +340,15 @@ Money us_verified_stale_expired_buy_earmark(EngineContext& ctx, const storage::A
     } catch (const std::exception&) {
         return Money{};
     }
-    if (!ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) return Money{};
+    if (ctx.broker().has_incomplete_batch() || !ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) return Money{};
     const storage::AppSettings s_bp = us_statutory_bp_settings(s);
     const Money monthly = ctx.monthly_volume();
     Money running, total_bp;
     std::set<std::string> seen;
     for (const auto& tr : trades) {
         if (tr.broker_order_id.empty()) continue;
-        const auto local = ctx.db().get_order_by_broker_id(tr.broker_order_id);
+        // R11-03 (P0): day- and identity-verified unique match (never let a new-day recycled external order consume rem_for_t0!).
+        const auto local = find_unique_local_order_for_trade(ctx, tr, /*require_trade_day=*/true);
         if (!local || !is_post_close_stale_expired_echo(ctx, tr, *local)) continue;
         if (!seen.insert(local->id).second) continue;
         total_bp = r2(total_bp + accumulate_stale_expired_buy_bp(ctx, *local, s, s_bp, monthly, running));
@@ -520,11 +582,12 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
     try {
         trades = ctx.broker().list_all_trades();
     } catch (const std::exception& ex) {
-        return fail_and_cache("無法取得券商委託紀錄（" + core::text::sanitize_sensitive_text(ex.what()) + "）");
+        return fail_and_cache("無法取得券商委託紀錄（" + broker::broker_error_message(ex.what()) + "）");
     }
     if (!ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) {
         return fail_and_cache("查詢委託紀錄後券商連線降級或世代變更");
     }
+    if (ctx.broker().has_incomplete_batch()) return fail_and_cache("券商委託清單不完整，待對帳完成後再試。");
     Money stale_expired_buy_bp;
     std::set<std::string> seen_stale_expired_ids;
     std::optional<storage::AppSettings> stale_s_local, stale_s_bp;
@@ -532,17 +595,30 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
     for (const auto& tr : trades) {
         const bool zero_terminal = (tr.status == broker::TradeStatus::Cancelled || tr.status == broker::TradeStatus::Rejected) &&
                                    !tr.filled_qty.is_positive() && !tr.has_fractional_fill;
-        if (zero_terminal) continue;
+        if (zero_terminal) {
+            for (const auto& o : open_safe.valid) {
+                if (tr.broker_order_id.empty() || tr.broker_order_id != o.broker_order_id) continue;
+                if (o.status != core::OrderStatus::Submitted && o.status != core::OrderStatus::PartiallyFilled &&
+                    o.status != core::OrderStatus::CancelPending) continue;
+                if (!tr.order_qty.is_positive() && trade_day_iso(ctx, tr) == o.effective_et_date.value_or(o.submitted_et_date.value_or("")))
+                    return fail_and_cache("券商結案紀錄缺少原委託股數，無法核實掛單。保留圈存並暫停補償，請核對券商紀錄。");
+                if (trade_matches_local_day_and_id(ctx, tr, o, true))
+                    return fail_and_cache("券商回報委託未成交且已結束，本機仍在掛單或等待撤單。保留圈存並暫停補償，請待自動對帳後核對。");
+            }
+            continue;
+        }
         if (tr.has_fractional_fill) {
             return fail_and_cache("券商委託紀錄包含碎股成交（" + core::text::sanitize_sensitive_text(tr.symbol) + "），禁止補償計算");
         }
         if (tr.broker_order_id.empty()) {
             return fail_and_cache("券商委託紀錄缺少委託編號，無法與本機帳本比對");
         }
-        const auto local = ctx.db().get_order_by_broker_id(tr.broker_order_id);
+        // R12-06: require affirmative exchange day + identity in settlement fallback too!
+        const auto local = find_unique_local_order_for_trade(ctx, tr, /*require_trade_day=*/true);
         if (!local) {
             const std::string tag = tr.symbol.empty() ? tr.broker_order_id : tr.symbol;
-            return fail_and_cache("偵測到本機帳本未紀錄之券商委託或成交（" + core::text::sanitize_sensitive_text(tag) + "），禁止補償計算");
+            return fail_and_cache("偵測到本機帳本未紀錄、缺少交易日或跨日同號無法唯一確認之券商委託（" +
+                                  core::text::sanitize_sensitive_text(tag) + "），禁止補償計算");
         }
         if (local->status == core::OrderStatus::Unknown || local->status == core::OrderStatus::NeedsReview) {
             return fail_and_cache("對應本機委託狀態待核對，禁止補償計算");
@@ -552,6 +628,12 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
         }
         if (tr.status == broker::TradeStatus::Filled && !local->filled_quantity.is_positive()) {
             return fail_and_cache("券商回報已成交但本機尚未入帳，禁止補償計算");
+        }
+        if (is_broker_working(tr.status) && local->status == core::OrderStatus::Filled) {
+            const std::string sym_tag =
+                core::text::sanitize_sensitive_text(tr.symbol.empty() ? tr.broker_order_id : tr.symbol);
+            return fail_and_cache("券商仍回報「" + sym_tag +
+                                  "」委託進行中但本機已註記全數成交，狀態矛盾暫停帳本補償（系統將持續對帳，或請至券商 App 確認）");
         }
         if (is_broker_working(tr.status) && is_local_closed_unfilled(local->status)) {
             if (!is_post_close_stale_expired_echo(ctx, tr, *local)) {

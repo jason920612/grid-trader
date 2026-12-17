@@ -1,4 +1,5 @@
 // GridTrader route C - M4-A per-account engine context (see engine_context.hpp).
+#include "engine/us_fee_timeline.hpp"
 #include "engine/engine_context.hpp"
 
 #include "engine/broker_health.hpp"
@@ -60,8 +61,9 @@ std::string EngineContext::now_iso() const { return core::format_iso_utc(now_ms(
 
 std::string EngineContext::year_month() const { return now_iso().substr(0, 7); }
 
-Money EngineContext::monthly_volume(const std::optional<std::string>& exclude_order_id) const {
-    return db().monthly_traded_volume(year_month(), exclude_order_id);
+Money EngineContext::monthly_volume(const std::optional<std::string>& exclude_order_id,
+                                    const std::optional<std::string>& as_of_order_id) const {
+    return db().monthly_traded_volume(year_month(), exclude_order_id, as_of_order_id);
 }
 
 FeeQuote EngineContext::calc_fees(core::Action action, Shares qty, Px price, std::string_view symbol,
@@ -76,6 +78,7 @@ FeeQuote EngineContext::calc_fees(core::Action action, Shares qty, Px price, std
         p.common_lot_min_fee = st.tw_common_lot_min_fee_twd;
         p.stock_tax_rate_pct = st.tw_stock_tax_rate_pct;
         p.etf_tax_rate_pct = st.tw_etf_tax_rate_pct;
+        p.gross_override = args.gross_override;
         const auto b = market::compute_tw_order_fees(action, qty, price, symbol, p, args.order_type, args.tif, args.actual_lot);
         q.gross = b.gross.money();
         q.commission = b.commission.money();
@@ -84,16 +87,11 @@ FeeQuote EngineContext::calc_fees(core::Action action, Shares qty, Px price, std
         q.net_settlement = b.net_settlement.money();
         return q;
     }
-    market::UsFeeParams p;
-    const Money base = args.monthly_base ? *args.monthly_base : monthly_volume(args.exclude_order_id);
+    auto p = us_fee_params(st);
+    const Money base =
+        args.monthly_base ? *args.monthly_base : monthly_volume(args.exclude_order_id, args.as_of_order_id);
     p.monthly_used_before = base + max_money(args.extra_monthly_volume, Money{});
-    p.monthly_cap = st.monthly_fee_cap_usd;
-    p.promo_fee_rate_pct = st.fee_rate_pct;
-    p.overflow_fee_rate_pct = st.overflow_fee_rate_pct;
-    p.overflow_min_fee = st.overflow_min_fee_usd;
-    p.taf_per_share = st.taf_fee_per_share_usd;
-    p.taf_max = st.taf_max_fee_usd;
-    p.sec_rate_per_million = st.sec_fee_rate_per_million;
+    p.gross_override = args.gross_override;
     const auto b = market::compute_us_order_fees(action, qty, price, p);
     q.gross = b.gross.money();
     q.commission = b.commission.money();
@@ -109,8 +107,11 @@ storage::AccountPools EngineContext::pools() const { return db().get_pools(now_i
 
 storage::AccountPools EngineContext::save_pools(const storage::AccountPools& p, std::optional<bool> confirm) {
     storage::AccountPools saved = db().save_pools(p, std::nullopt, confirm, now_iso());
-    balance_.cash_backoff_until.clear();  // M5-Fix P1-A: the pools changed -> cash-blocked legs may try again at once
-    ++balance_.cash_epoch;                // V-P1-3: wake cash-deferred compensation rows immediately on pool change
+    // R12-21: defer in-memory cash retry wake until outermost SQLite tx commits so rolled-back writes leave zero side effects!
+    db().db().on_after_commit([this] {
+        balance_.cash_backoff_until.clear();
+        ++balance_.cash_epoch;
+    });
     return saved;
 }
 

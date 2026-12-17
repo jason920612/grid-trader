@@ -42,6 +42,8 @@ from .database import (
     is_pools_unconfirmed,
 )
 from .engine.account_manager import AccountManager
+from .engine.order_review import ReviewConflict
+from .engine import spot_receipt
 from .engine.strategy_engine import (
     MutationCancelledError,
     StrategyEngine,
@@ -1239,6 +1241,10 @@ async def _run_account_http_read(
         ) from exc
 
 
+class _WriteQueueFull(HTTPException):
+    """Admission failed before the account worker was started."""
+
+
 async def _run_account_http_mutation(
     acct_id: str,
     fn: Any,
@@ -1263,11 +1269,12 @@ async def _run_account_http_mutation(
         if idem_slot is not None and idem_slot in _inflight_idem_keys:
             raise HTTPException(
                 status_code=409,
+                headers={"X-Idempotency-State": "processing"},
                 detail="相同請求（X-Idempotency-Key）仍在處理中，請先檢查歷史委託紀錄，切勿重複送單",
             )
         cur = _http_write_inflight_counts.get(acct_id, 0)
         if cur >= _HTTP_MAX_INFLIGHT_PER_ACCOUNT:
-            raise HTTPException(
+            raise _WriteQueueFull(
                 status_code=503,
                 detail=f"帳號 {acct_id} 寫入佇列忙碌或券商連線異常（不影響其他帳號），請先檢查委託狀態後再操作",
             )
@@ -2334,6 +2341,12 @@ def _sanitize_json_value(val: Any) -> Any:
     return val
 
 
+@app.exception_handler(_WriteQueueFull)
+async def _write_queue_full(_request: Request, exc: _WriteQueueFull):
+    return JSONResponse(status_code=503, content={"detail": exc.detail, "definitely_unsent": True},
+                        headers={"retry-after": "1"})
+
+
 @app.exception_handler(RequestValidationError)
 async def _safe_validation_exception_handler(_request: Request, exc: RequestValidationError):
     """P1-8 / R8 P2-1: Return ONLY safe (`type`, `loc`, `msg`) fields so neither `inf`/`nan`,
@@ -3396,11 +3409,15 @@ async def manual_order(bot_id: str, req: ManualOrderRequest, request: Request):
     aid = acct_db.active_mode
     idem_key = _require_idempotency_key(request, req.idempotency_key)
 
-    def _on_late_manual(late_res: Any) -> None:
-        if isinstance(late_res, dict) and late_res.get("event"):
+    def _notify_manual(result: Any) -> None:
+        if (isinstance(result, dict) and result.get("event")
+                and not result.get("idempotent_replay") and not result.get("_notified")):
             enqueue_telegram_events(
-                [late_res], account_id=aid, account_label=_get_cached_account_label(aid)
+                [result], account_id=aid, account_label=_get_cached_account_label(aid)
             )
+
+    def _on_late_manual(late_res: Any) -> None:
+        _notify_manual(late_res)
         ws_manager.broadcast_threadsafe({"type": "refresh", "account_id": aid})
 
     etf_args = req.model_dump(include={"sell_ratio_pct", "budget_usd"}, exclude_none=True)
@@ -3416,42 +3433,34 @@ async def manual_order(bot_id: str, req: ManualOrderRequest, request: Request):
             on_late_result=_on_late_manual,
             unknown_outcome_on_timeout=True,
         )
-        if isinstance(res, dict) and res.get("event"):
-            enqueue_telegram_events(
-                [res],
-                account_id=aid,
-                account_label=_get_cached_account_label(aid),
-            )
+        _notify_manual(res)
         await ws_manager.broadcast({"type": "refresh", "account_id": aid})
         # P2-8 / P1-4: Do NOT return HTTP 200 when broker is offline, order rejected, or submission state unknown!
         if isinstance(res, dict):
             ev_name = res.get("event")
+            if any(spot_receipt.uncertain_leg(leg) for leg in res.get("split_results") or [] if isinstance(leg, dict)):
+                res = {**res, "unknown": True, "event": "order_unknown"}
+            if spot_receipt.uncertain_leg(res):
+                detail_msg = (res.get("message") or res.get("reason") or (res.get("order") or {}).get("note")
+                              or "請先核對歷史委託，切勿重複送單")
+                if "不明" not in detail_msg:
+                    prefix = "自組 ETF 委託狀態不明" if res.get("etf_basket") else "委託結果不明"
+                    detail_msg = f"{prefix}：{detail_msg}"
+                return JSONResponse(status_code=400, content={**res, "detail": detail_msg},
+                                    headers={"X-Order-Outcome": "unknown"})
             if ev_name in ("broker_unhealthy_alert", "broker_unhealthy_suppressed"):
                 raise HTTPException(
                     status_code=503,
                     detail=res.get("message") or "券商連線異常或降級中，未送出委託",
                 )
-            if ev_name in ("order_rejected", "order_unknown", "blocked_kill_switch", "buy_blocked_insufficient_cash"):
+            if ev_name in ("order_rejected", "blocked_kill_switch", "buy_blocked_insufficient_cash"):
                 detail_msg = (
                     res.get("message")
                     or res.get("reason")
                     or (res.get("order") or {}).get("note")
-                    or (
-                        f"委託結果不明，請先檢查歷史委託{'與永豐大戶投 App' if aid in LIVE_ACCOUNT_IDS else ''}，切勿重複送單"
-                        if ev_name == "order_unknown"
-                        else "委託未成功送出，請檢查歷史委託"
-                    )
+                    or "委託未成功送出，請檢查歷史委託"
                 )
-                if ev_name == "order_unknown" and "不明" not in detail_msg:
-                    detail_msg = f"委託結果不明：{detail_msg}"
-                hdrs = {"X-Order-Outcome": "unknown"} if ev_name == "order_unknown" else None
-                raise HTTPException(status_code=400, detail=detail_msg, headers=hdrs)
-            if res.get("etf_basket") and res.get("unknown"):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"自組 ETF 委託狀態不明：{res.get('message')}",
-                    headers={"X-Order-Outcome": "unknown"},
-                )
+                raise HTTPException(status_code=400, detail=detail_msg)
         return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -3522,17 +3531,53 @@ async def place_spot(req: SpotOrderRequest, request: Request):
             )
             if "不明" not in detail_msg:
                 detail_msg = f"手動委託回應狀態不明：{detail_msg}"
+            if "execution_summary" in res:
+                return JSONResponse(status_code=400, content={**res, "detail": detail_msg},
+                                    headers={"X-Order-Outcome": "unknown"})
             raise HTTPException(
                 status_code=400,
                 detail=detail_msg,
                 headers={"X-Order-Outcome": "unknown"},
             )
+        if "detail" in res and "execution_summary" in res:
+            return JSONResponse(status_code=400, content=res)
+        blocked = res.get("execution_summary", {}).get("blocked_shares", 0) > 0
+        if (blocked or not res.get("queued")) and not res.get("sent_quantity") and not res.get("order"):
+            return _blocked_spot_response(res)
         return res
+    except spot_receipt.OrderConflict as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "code": "split_plan_changed"})
+    except HTTPException as exc:
+        if exc.status_code not in (409, 504):
+            raise
+        saved = spot_receipt.saved_receipt(acct_db, idem_key, req.quantity)
+        if not saved or "execution_summary" not in saved:
+            raise
+        return JSONResponse(status_code=exc.status_code, content={**saved, "detail": exc.detail, "unknown": True},
+                            headers={**(exc.headers or {}), "X-Order-Outcome": "unknown"})
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        code = getattr(exc, "block_code", "")
+        if code in ("broker_unhealthy", "recovery_pending"):
+            blocked = [dict(quantity=req.quantity, block_code=code, reason=str(exc))]
+            receipt = spot_receipt.summarize(None, [], req.quantity, blocked, replay=True)
+            receipt.pop("idempotent_replay")
+            receipt.pop("message")
+            return _blocked_spot_response(receipt)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-# ---------- Self-Made Custom Thematic ETFs (US Bipartisan Consensus Themes) ----------
+def _blocked_spot_response(res):
+    first = (res.get("blocked") or [{}])[0]
+    msg = res.get("message") or first.get("reason") or "手動委託遭風控閘門攔截，未能送出（請檢查系統與券商連線狀態）"
+    status = 503 if first.get("block_code") in ("broker_unhealthy", "recovery_pending") else 400
+    if "execution_summary" not in res:
+        raise HTTPException(status_code=status, detail=msg)
+    body = dict(res)
+    if body["execution_summary"]["blocked_shares"] and not body.get("submitted") and not body.get("unknown"):
+        body["definitely_unsent"] = True
+    if "compensation" in body:
+        msg += "。本日委託未送出，次一交易日預約已保存，請勿重複預約。"
+    return JSONResponse(status_code=status, content={**body, "detail": msg})
 
 
 @app.get("/api/custom-etfs/themes")
@@ -3722,12 +3767,11 @@ async def trade_custom_etf(
             )
             if "不明" not in detail_msg:
                 detail_msg = f"自組 ETF 委託狀態不明：{detail_msg}"
-            raise HTTPException(
-                status_code=400,
-                detail=detail_msg,
-                headers={"X-Order-Outcome": "unknown"},
-            )
+            return JSONResponse(status_code=400, content={**res, "detail": detail_msg},
+                                headers={"X-Order-Outcome": "unknown"})
         return res
+    except spot_receipt.OrderConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -3845,10 +3889,9 @@ async def dismiss_signal(signal_id: str, request: Request):
 @app.get("/api/orders")
 async def list_orders(request: Request):
     acct_db, _, _ = _resolve_account(request)
-    orders = await _run_account_http_read(
-        acct_db.active_mode, acct_db.list_orders, coalesce_key="orders"
+    return await _run_account_http_read(
+        acct_db.active_mode, acct_db.order_history, coalesce_key="orders"
     )
-    return [o.model_dump() for o in orders]
 
 
 @app.post("/api/orders/{order_id}/cancel")
@@ -3868,6 +3911,8 @@ class ResolveReviewRequest(StrictModel):
     fill_price: Optional[float] = Field(default=None, gt=0)
     filled_quantity: Optional[int] = Field(default=None, gt=0)
     fee_usd: Optional[float] = Field(default=None, ge=0)
+    fee_only: bool = False
+    expected_revision: Optional[dict[str, Any]] = None
     broker_order_id: Optional[str] = Field(default=None, max_length=64)
     note: str = Field(default="", max_length=200)
     idempotency_key: Optional[str] = Field(default=None, max_length=128)
@@ -3902,29 +3947,42 @@ async def resolve_review_order(order_id: str, req: ResolveReviewRequest, request
             req.fee_usd,
             req.broker_order_id,
             idem_key,
+            req.expected_revision,
+            req.fee_only,
             idempotency_key=idem_key,
             unknown_outcome_on_timeout=(req.action == "mark_filled"),
         )
         await ws_manager.broadcast({"type": "refresh", "account_id": aid})
         return res
+    except ReviewConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 class ReverseManualFillRequest(StrictModel):
     note: str = Field(default="", max_length=200)
+    expected_revision: Optional[dict[str, Any]] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
 
+@app.post("/api/orders/{order_id}/reverse")
 @app.post("/api/orders/{order_id}/reverse-manual-fill")
 async def reverse_manual_fill_order(order_id: str, req: ReverseManualFillRequest, request: Request):
     """P1-8: Atomically reverse a mistakenly entered manual fill resolution (`manually_filled=True`)."""
     acct_db, acct_engine, _ = _resolve_account(request)
     try:
-        res = await _run_account_http(
-            acct_db.active_mode, acct_engine.reverse_manual_fill, order_id, req.note
+        key = (request.headers.get("X-Idempotency-Key") or req.idempotency_key or "").strip()
+        if key and not _IDEM_KEY_RE.match(key):
+            raise HTTPException(status_code=400, detail="無效的 X-Idempotency-Key 格式（須為 8–128 碼英數字或 . _ : -）")
+        res = await _run_account_http_mutation(
+            acct_db.active_mode, acct_engine.reverse_manual_fill, order_id, req.note, req.expected_revision,
+            idempotency_key=key or None, unknown_outcome_on_timeout=False,
         )
         await ws_manager.broadcast({"type": "refresh", "account_id": acct_db.active_mode})
         return res
+    except ReviewConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

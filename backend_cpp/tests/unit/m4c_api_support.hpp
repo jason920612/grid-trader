@@ -57,7 +57,7 @@ struct Rig {
     std::unique_ptr<gt::api::AppServer> srv;
     std::uint16_t port{0};
 
-    explicit Rig(bool seed = false) {
+    explicit Rig(bool seed = false, bool trust_reverse_proxy = false) {
         std::filesystem::create_directories(dist.path() / "assets");
         std::ofstream(dist.path() / "index.html") << "<!doctype html><title>GridTrader</title>";
         std::ofstream(dist.path() / "assets" / "app.js") << "console.log('gt');";
@@ -73,7 +73,10 @@ struct Rig {
         c.http_workers = 16;
         c.market_http = std::make_shared<m3test::MockHttp>();
         c.telegram_http = std::make_shared<m3test::MockHttp>();
-        c.env = [](std::string_view) -> std::optional<std::string> { return std::nullopt; };
+        c.env = [trust_reverse_proxy](std::string_view name) -> std::optional<std::string> {
+            if (trust_reverse_proxy && name == "GRIDTRADER_TRUST_REVERSE_PROXY") return "1";
+            return std::nullopt;
+        };
         srv = std::make_unique<gt::api::AppServer>(c);
         srv->start();
         port = srv->port();

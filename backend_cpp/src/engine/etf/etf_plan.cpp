@@ -1,4 +1,6 @@
 // GridTrader route C - M4-C1 custom-ETF basket trade planning (see etf_plan.hpp).
+#include "engine/tw_schedule.hpp"
+#include "engine/etf/etf_replay.hpp"
 #include "engine/etf/etf_plan.hpp"
 
 #include "engine/bot_rules.hpp"
@@ -71,6 +73,7 @@ struct Ctx {
         return quote_tradable(ctx, q, live_rth) && (!live_rth || us_trigger_grade(ctx, q, session));
     }
     Px buy_limit(const std::string& sym) const {
+        if (!ref(sym).is_positive()) return {};
         return round_market_price(ctx, px_scale_pct(ref(sym), slip, true), sym, core::Round::Ceil, true, core::Action::Buy);
     }
     Px sell_limit(const std::string& sym) const {
@@ -88,7 +91,7 @@ struct Ctx {
         l.action = action;
         l.target_weight_pct = c.target_weight_pct;
         l.current_price = ref(c.symbol);
-        l.tradable = ok(c.symbol);
+        l.tradable = l.current_price.is_positive() && ok(c.symbol);
         l.held_shares = c.shares;
         l.free_sell_shares = free_sell_shares(ctx, etf, c.symbol);
         return l;
@@ -131,6 +134,8 @@ struct Ctx {
         l.notional = f.gross;
         l.fee = f.total_fees;
         l.net = f.net_settlement;
+        if (a == core::Action::Buy)
+            l.reserve_net = ctx.profile().tw() ? buy_cash_reserve_net(ctx, q, lmt, l.symbol, {}, s) : l.net;
         return f;
     }
 };
@@ -163,16 +168,19 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
     const std::size_t n = c.etf.constituents.size();
     std::vector<Px> lmt(n);
     std::vector<Shares> qty(n);
+    const auto lot = share_increment(ctx.profile(), req.tif);
     for (std::size_t i = 0; i < n; ++i) {
         const auto& con = c.etf.constituents[i];
         lmt[i] = c.buy_limit(con.symbol);
-        qty[i] = lmt[i].is_positive() ? floor_shares(share_of(eff, con.target_weight_pct), with_fee(lmt[i], c.s.fee_rate_pct)) : Shares{};
+        qty[i] = lmt[i].is_positive() ? floor_shares(share_of(eff, con.target_weight_pct), ctx.profile().tw() ? lmt[i] : with_fee(lmt[i], c.s.fee_rate_pct)) : Shares{};
+        qty[i] = tradable_quantity(qty[i], lot);
     }
-    Money tot_notional, tot_fees, tot_net;
+    // TW minimums apply per exchange order. Start at gross weight, then trim the basket by exact reserves.
+    Money tot_notional, tot_fees, tot_net, tot_reserve;
     const auto evaluate = [&] {
         p.legs.clear();
         Money extra = other_open_buy_gross;
-        tot_notional = tot_fees = tot_net = Money{};
+        tot_notional = tot_fees = tot_net = tot_reserve = Money{};
         for (std::size_t i = 0; i < n; ++i) {
             PlanLeg l = c.base(i, "BUY");
             l.limit_price = lmt[i];
@@ -183,8 +191,9 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
                 tot_notional = tot_notional + f.gross;
                 tot_fees = tot_fees + f.total_fees;
                 tot_net = tot_net + f.net_settlement;
+                tot_reserve += l.reserve_net;
             } else {
-                l.skipped_reason = "權重配額不足買 1 股（限價約 " + std::string(ctx.profile().cur()) + px2(lmt[i]) + "）";
+                l.skipped_reason = !l.current_price.is_positive() ? "缺少有效報價" : "權重配額不足買 1 股（限價約 " + std::string(ctx.profile().cur()) + px2(lmt[i]) + "）";
             }
             p.legs.push_back(std::move(l));
         }
@@ -198,20 +207,20 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
         return t;
     };
     evaluate();
-    // P2-8 / P3-3: proportional trim against the effective budget (keeps at least 1 share per leg)
-    for (int it = 0; it < 12 && tot_net > eff + kCent && total_qty() > 0; ++it) {
+    // P2-8 / P3-3: proportional trim against the effective budget (keeps one tradable unit per leg)
+    for (int it = 0; it < 12 && tot_reserve > eff && total_qty() > 0; ++it) {
         Money one_round;
         for (std::size_t i = 0; i < n; ++i) {
-            if (qty[i].is_positive()) one_round = one_round + Money::from_raw(lmt[i].raw());
+            if (qty[i].is_positive()) one_round = one_round + Money::from_raw(lmt[i].raw()).times(lot);
         }
-        const Money overshoot = tot_net - eff;
+        const Money overshoot = tot_reserve - eff;
         if (overshoot <= max_money(one_round.times(2), kCent)) break;
-        const std::int64_t scale = std::clamp<std::int64_t>(core::mul_div_or_throw(eff.raw(), 99'950'000, tot_net.raw(), core::Round::Floor), 1'000'000,
+        const std::int64_t scale = std::clamp<std::int64_t>(core::mul_div_or_throw(eff.raw(), 99'950'000, tot_reserve.raw(), core::Round::Floor), 1'000'000,
                                                             99'900'000);
         bool changed = false;
         for (std::size_t i = 0; i < n; ++i) {
-            if (qty[i].count() <= 1) continue;
-            const std::int64_t nxt = std::max<std::int64_t>(1, core::mul_div_or_throw(qty[i].count(), scale, kE8, core::Round::Floor));
+            if (qty[i].count() <= lot) continue;
+            const std::int64_t nxt = lot * std::max<std::int64_t>(1, core::mul_div_or_throw(qty[i].count() / lot, scale, kE8, core::Round::Floor));
             if (nxt < qty[i].count()) {
                 qty[i] = Shares::of(nxt);
                 changed = true;
@@ -220,15 +229,15 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
         if (!changed) break;
         evaluate();
     }
-    // exact over-weight trim (never drop a 1-share leg while multi-share legs exist)
-    for (int it = 0; it < 200 && tot_net > eff + kCent && total_qty() > 0; ++it) {
+    // exact over-weight trim (keep the last tradable unit while larger legs exist)
+    for (int it = 0; it < 200 && tot_reserve > eff && total_qty() > 0; ++it) {
         std::optional<std::size_t> best;
         std::pair<int, std::int64_t> best_key{-1, 0};
         for (std::size_t i = 0; i < n; ++i) {
             if (!qty[i].is_positive()) continue;
             const Money target = max_money(share_of(eff, c.etf.constituents[i].target_weight_pct), Money::from_units(1));
             const std::int64_t rel = core::mul_div_or_throw((core::notional(lmt[i], qty[i]) - target).raw(), kE8, target.raw(), core::Round::HalfEven);
-            const std::pair<int, std::int64_t> key{qty[i].count() > 1 ? 1 : 0, rel};
+            const std::pair<int, std::int64_t> key{qty[i].count() > lot ? 1 : 0, rel};
             if (!best || key > best_key) {
                 best = i;
                 best_key = key;
@@ -236,27 +245,28 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
         }
         if (!best) break;
         const std::size_t b = *best;
-        const Money overshoot = tot_net - eff;
-        const std::int64_t max_trim = qty[b].count() > 1 ? qty[b].count() - 1 : 1;
+        const Money overshoot = tot_reserve - eff;
+        const std::int64_t max_trim = std::max<std::int64_t>(1, qty[b].count() / lot - 1);
         std::int64_t step = 1;
-        if (lmt[b].is_positive() && overshoot > Money::from_raw(lmt[b].raw()).times(4)) {
-            const Money unit = max_money(Money::from_raw(lmt[b].raw()).times(2), kCent);
+        if (lmt[b].is_positive() && overshoot > Money::from_raw(lmt[b].raw()).times(4 * lot)) {
+            const Money unit = max_money(Money::from_raw(lmt[b].raw()).times(2 * lot), kCent);
             step = std::min(std::max<std::int64_t>(1, core::div_round_or_throw(overshoot.raw(), unit.raw(), core::Round::Floor)), max_trim);
         }
-        qty[b] = Shares::of(std::max<std::int64_t>(qty[b].count() - step, 0));
+        qty[b] = Shares::of(std::max<std::int64_t>(qty[b].count() - step * lot, 0));
         evaluate();
     }
     for (auto& l : p.legs) l.actual_weight_pct = pct_of(l.notional, tot_notional);
-    const bool within = tot_net <= eff + kCent;
+    const bool within = tot_reserve <= eff;
     CashGateOptions go;
     go.symbol = c.etf.ticker;
     go.read_only = read_only;
     go.reserve_active_bots = true;
-    const CashGateResult gate = evaluate_buy_cash_gate(ctx, tot_net, go);
+    const CashGateResult gate = evaluate_buy_cash_gate(ctx, tot_reserve, go);
     p.total_buy_notional = tot_notional;
     p.total_fees = tot_fees;
     p.total_buy_net = tot_net;
-    p.unallocated_cash = r2(max_money(budget - tot_net, Money{}));
+    p.total_buy_reserve = tot_reserve;
+    p.unallocated_cash = r2(max_money(budget - tot_reserve, Money{}));
     p.free_cash = gate.effective_free;
     p.local_free_cash = gate.local_free;
     p.active_bots_reserve = gate.active_bots_waiting;
@@ -268,28 +278,22 @@ void plan_buy(Ctx& c, TradePlan& p, const TradeRequest& req, Money other_open_bu
     p.blocked_only_by_bot_reserve = gate.blocked_only_by_bot_reserve;
     p.sufficient_funds = gate.allowed && within;
     const std::string cur(ctx.profile().cur());
-    std::vector<std::string> bad;
-    for (const auto& l : p.legs) {
-        if (!l.tradable) bad.push_back(l.symbol);
-    }
-    p.has_untradable = !c.paper && !bad.empty();
     if (trimmed) p.warnings.push_back("已自動預留 " + fmt_g(buf) + "% 防違約安全緩衝，本次實際投入上限調整為 " + cur + fmt2(eff) + "。");
-    if (std::any_of(p.legs.begin(), p.legs.end(), [](const PlanLeg& l) { return !l.planned_shares.is_positive(); })) {
+    if (std::any_of(p.legs.begin(), p.legs.end(), [](const PlanLeg& l) { return l.current_price.is_positive() && !l.planned_shares.is_positive(); })) {
         p.warnings.emplace_back("部分高單價成分股因本次權重配額不足 1 股已略過，可調高投入金額以完整配置。");
     }
     if (!within) {
-        p.warnings.push_back(std::string("計入") + (ctx.profile().tw() ? "" : "階梯") + "手續費後總交割款（" + cur + fmt2(tot_net) + "）仍超過本次設定預算（" + cur +
+        p.warnings.push_back(std::string("計入") + (ctx.profile().tw() ? "" : "階梯") + "手續費後總交割款（" + cur + fmt2(tot_reserve) + "）仍超過本次設定預算（" + cur +
                              fmt2(budget) + "），請微調預算。");
     } else if (!gate.allowed) {
         p.warnings.push_back(!gate.reason.empty() ? gate.reason
-                                                  : "交割戶自由可用" + std::string(ctx.profile().ccy_zh()) + "不足（需 " + cur + fmt2(tot_net) + "，目前有效可用 " +
+                                                  : "交割戶自由可用" + std::string(ctx.profile().ccy_zh()) + "不足（需 " + cur + fmt2(tot_reserve) + "，目前有效可用 " +
                                                         cur + fmt2(gate.effective_free) + "）。");
     }
     if (unclear_orders) p.warnings.emplace_back("此自組 ETF 尚有狀態不明或待核對委託，需先至歷史委託結案後才能買進。");
-    if (p.has_untradable) untradable_warning(c, p, bad);
 }
 
-void plan_sell(Ctx& c, TradePlan& p, const TradeRequest& req, const std::vector<storage::OrderRecord>& open,
+void plan_sell(Ctx& c, TradePlan& p, const TradeRequest& req,
                const std::vector<storage::QueuedCompensationOrder>& comps) {
     EngineContext& ctx = c.ctx;
     const Ratio ratio = core::round_to(req.sell_ratio_pct.value_or(Ratio::from_units(100)), 2, core::Round::HalfEven);
@@ -310,6 +314,7 @@ void plan_sell(Ctx& c, TradePlan& p, const TradeRequest& req, const std::vector<
             q = min_shares(Shares::of(core::mul_div_or_throw(free.count(), ratio.raw(), kHundredPct, core::Round::HalfEven)), free);
             if (!q.is_positive()) l.skipped_reason = "持股數過少，依此比例計算不足 1 股";
         }
+        q = tradable_quantity(q, share_increment(ctx.profile(), req.tif));
         l.planned_shares = q;
         if (q.is_positive()) {
             const FeeQuote f = c.price(l, core::Action::Sell, q, l.limit_price, extra);
@@ -325,18 +330,10 @@ void plan_sell(Ctx& c, TradePlan& p, const TradeRequest& req, const std::vector<
     p.total_sell_net = r2(p.total_sell_net);
     p.free_cash = free_local_cash(ctx, c.s);
     p.local_free_cash = p.free_cash;
-    if (!open.empty()) p.warnings.push_back("此自組 ETF 尚有 " + std::to_string(open.size()) + " 筆在途或待核對委託，需待成交或撤單後才能執行籃子賣出。");
+    if (p.has_unclear_orders) p.warnings.emplace_back("此自組 ETF 尚有待核對委託，需確認狀態後才能執行籃子賣出。");
     if (std::any_of(comps.begin(), comps.end(), [](const auto& x) { return x.action == core::Action::Buy || x.status == core::CompStatus::Processing; })) {
         p.warnings.emplace_back("此自組 ETF 尚有預約買進或送單處理中的開盤補償單，請先取消或待結案後再賣出。");
     }
-    std::vector<std::string> bad;
-    if (!c.paper) {
-        for (const auto& l : p.legs) {
-            if ((l.held_shares.is_positive() || l.planned_shares.is_positive()) && !l.tradable) bad.push_back(l.symbol);
-        }
-    }
-    p.has_untradable = !bad.empty();
-    untradable_warning(c, p, bad);
 }
 
 void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force, bool read_only, const std::vector<storage::OrderRecord>& open,
@@ -357,14 +354,14 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
         l.actual_weight_pct = pct_of(cur_val, total_mv);
         if (!total_mv.is_positive() || !ref.is_positive()) {
             l.actual_weight_pct = Ratio{};
-            l.skipped_reason = "無持倉";
+            l.skipped_reason = ref.is_positive() ? "無持倉" : "缺少有效報價";
             holds.push_back(std::move(l));
             continue;
         }
         const Money ref_m = Money::from_raw(ref.raw());
-        if (diff < -ref_m) {
+        if (diff <= -ref_m) {
             const Px lmt = c.sell_limit(con.symbol);
-            const Shares q = min_shares(floor_shares(-diff, ref), l.free_sell_shares);
+            const Shares q = tradable_quantity(min_shares(floor_shares(-diff, ref), l.free_sell_shares), share_increment(ctx.profile(), p.tif));
             if (q.is_positive()) {
                 const FeeQuote f = c.price(l, core::Action::Sell, q, lmt, extra);
                 extra = extra + f.gross;
@@ -377,14 +374,32 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
                 sells.push_back(std::move(l));
                 continue;
             }
-        } else if (diff > ref_m) {
+        } else if (diff >= ref_m) {
             const Px lmt = c.buy_limit(con.symbol);
-            const Shares q = floor_shares(diff, with_fee(lmt, c.s.fee_rate_pct));
+            const auto step = share_increment(ctx.profile(), p.tif);
+            const auto unit = ctx.profile().tw() ? lmt : with_fee(lmt, c.s.fee_rate_pct);
+            Shares q = tradable_quantity(floor_shares(diff, unit), step);
+            if (ctx.profile().tw()) {
+                // Start with principal, then trim to actual TW settlement (including split-lot minimums).
+                const auto fits = [&](Shares n) {
+                    return buy_cash_reserve_net(ctx, n, lmt, con.symbol, {}, c.s) <= diff;
+                };
+                if (q.is_positive() && !fits(q)) {
+                    std::int64_t lo = 0, hi = q.count() / step;
+                    while (hi - lo > 1) {
+                        const auto mid = lo + (hi - lo) / 2;
+                        if (fits(Shares::of(mid * step))) lo = mid;
+                        else hi = mid;
+                    }
+                    q = Shares::of(lo * step);
+                }
+            }
             if (q.is_positive()) {
                 const FeeQuote f = c.price(l, core::Action::Buy, q, lmt, extra);
                 extra = extra + f.gross;
                 p.total_buy_notional = p.total_buy_notional + f.gross;
                 p.total_buy_net = p.total_buy_net + f.net_settlement;
+                p.total_buy_reserve += l.reserve_net;
                 p.total_fees = p.total_fees + f.total_fees;
                 l.action = "BUY";
                 l.limit_price = lmt;
@@ -427,7 +442,7 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
             p.warnings.push_back(p.block_reason);
         } else {
             const Ratio buf = core::max_of(c.s.buy_cash_buffer_pct, Ratio{});
-            const Money need = with_pct_2dp(p.total_buy_net, buf);
+            const Money need = with_pct_2dp(p.total_buy_reserve, buf);
             const Money unprot_avail = r2(free_cash + p.total_sell_net);
             const Money avail = r2(max_money(unprot_avail - bot_res, Money{}));
             p.sufficient_funds = avail >= need;
@@ -435,7 +450,7 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
             if (!p.sufficient_funds) {
                 const std::string buf_txt = buf.is_positive() ? "（含 " + fmt_g(buf) + "% 安全緩衝後需 " + cur + fmt2(need) + "）" : "";
                 const std::string bot_txt = bot_res > kCent ? ("，已扣除運行中機器人預留 " + cur + fmt2(bot_res)) : "";
-                p.warnings.push_back("再平衡買進所需" + ccy + "不足（需 " + cur + fmt2(p.total_buy_net) + buf_txt + "，賣出回補後可用 " + cur + fmt2(avail) +
+                p.warnings.push_back("再平衡買進所需" + ccy + "不足（需 " + cur + fmt2(p.total_buy_reserve) + buf_txt + "，賣出回補後可用 " + cur + fmt2(avail) +
                                      bot_txt + "）。");
             }
         }
@@ -447,7 +462,7 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
         go.symbol = c.etf.ticker;
         go.read_only = read_only;
         go.reserve_active_bots = true;
-        const CashGateResult gate = evaluate_buy_cash_gate(ctx, p.total_buy_net, go);
+        const CashGateResult gate = evaluate_buy_cash_gate(ctx, p.total_buy_reserve, go);
         p.free_cash = gate.effective_free;
         p.local_free_cash = gate.local_free;
         p.active_bots_reserve = gate.active_bots_waiting;
@@ -458,7 +473,7 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
         p.sufficient_funds = gate.allowed;
         if (!gate.allowed) {
             p.warnings.push_back(!gate.reason.empty() ? gate.reason
-                                                      : "實盤／模擬盤賣單非即時入帳，再平衡買單需使用現有交割戶自由" + ccy + "（需 " + cur + fmt2(p.total_buy_net) +
+                                                      : "實盤／模擬盤賣單非即時入帳，再平衡買單需使用現有交割戶自由" + ccy + "（需 " + cur + fmt2(p.total_buy_reserve) +
                                                             "，目前有效可用 " + cur + fmt2(gate.effective_free) + "）。");
         }
     }
@@ -467,14 +482,6 @@ void plan_rebalance(Ctx& c, TradePlan& p, Money other_open_buy_gross, bool force
     for (auto& l : sells) p.legs.push_back(std::move(l));
     for (auto& l : buys) p.legs.push_back(std::move(l));
     for (auto& l : holds) p.legs.push_back(std::move(l));
-    std::vector<std::string> bad;
-    if (!c.paper) {
-        for (const auto& l : p.legs) {
-            if (!l.tradable) bad.push_back(l.symbol);
-        }
-    }
-    p.has_untradable = !bad.empty();
-    untradable_warning(c, p, bad);
 }
 
 }  // namespace
@@ -529,6 +536,7 @@ Json TradePlan::to_json() const {
         r["estimated_notional_usd"] = money_json(l.notional);
         r["estimated_fee_usd"] = money_json(l.fee);
         r["net_settlement_usd"] = money_json(l.net);
+        r["buy_cash_reserve_usd"] = l.action == "BUY" ? money_json(l.reserve_net) : Json(nullptr);
         if (l.priced) {
             r["tw_lot_summary_zh"] = l.tw_lot_summary_zh ? Json(*l.tw_lot_summary_zh) : Json(nullptr);
             r["tw_saved_fee_twd"] = money_json(Money{});
@@ -549,6 +557,7 @@ Json TradePlan::to_json() const {
     j["total_sell_notional_usd"] = money_json(total_sell_notional);
     j["total_fees_usd"] = money_json(total_fees);
     j["total_buy_net_usd"] = money_json(total_buy_net);
+    j["buy_cash_reserve_usd"] = sell ? Json(nullptr) : money_json(total_buy_reserve);
     j["total_sell_net_usd"] = money_json(total_sell_net);
     j["unallocated_cash_usd"] = money_json(unallocated_cash);
     j["free_broker_cash_usd"] = money_json(free_cash);
@@ -565,10 +574,20 @@ Json TradePlan::to_json() const {
     j["has_untradable_quotes"] = has_untradable;
     j["open_orders_count"] = open_orders;
     j["queued_comps_count"] = queued_comps;
+    j["has_pending_resume"] = has_pending_resume;
+    j["has_cancellable_remainder"] = has_cancellable_remainder;
+    j["has_unclear_orders"] = has_unclear_orders;
     j["will_queue_for_open"] = will_queue;
     j["scheduled_open_tw"] = scheduled_open_tw;
     j["warnings"] = warnings;
     return j;
+}
+
+bool queue_trade(EngineContext& ctx, const TradeRequest& req, const market::MarketSessionInfo& session,
+                 const storage::AppSettings& settings) {
+    return req.queue_for_open || ctx.must_queue_for_rth(session, settings) ||
+           (ctx.profile().tw() && session.is_preopen_auction &&
+            (req.tif == storage::TifType::Ioc || req.tif == storage::TifType::Fok));
 }
 
 TradePlan plan_custom_etf_legs(EngineContext& ctx, const storage::CustomEtf& etf, const TradeRequest& req, const QuoteMap* prefetched,
@@ -585,7 +604,7 @@ TradePlan plan_custom_etf_legs(EngineContext& ctx, const storage::CustomEtf& etf
             if (prefetched->count(c.symbol) != 0) quotes[c.symbol] = prefetched->at(c.symbol);
         }
     }
-    const bool will_queue = req.queue_for_open || ctx.must_queue_for_rth(session, s);
+    const bool will_queue = queue_trade(ctx, req, session, s);
     const Ratio slip = req.slippage_limit_pct ? core::round_to(*req.slippage_limit_pct, 2, core::Round::HalfEven) : etf.slippage_limit_pct;
     Ctx c{ctx, etf, s, session, std::move(quotes), ctx.profile().paper, will_queue, slip};
     ReservationExclusions ex;
@@ -601,8 +620,15 @@ TradePlan plan_custom_etf_legs(EngineContext& ctx, const storage::CustomEtf& etf
     p.slippage_pct = slip;
     p.open_orders = static_cast<std::int64_t>(open.size());
     p.queued_comps = static_cast<std::int64_t>(comps.size());
+    p.has_pending_resume = ctx.db().get_kv("etf_resume:" + etf.id).has_value();
+    p.has_cancellable_remainder = cancellable_remainders(ctx, etf.id) > 0;
+    p.has_unclear_orders = has_unclear_orders(ctx, etf.id, open);
     p.will_queue = will_queue;
-    p.scheduled_open_tw = session.next_rth_exec_tw;
+    const auto target = market::target_trading_date_for_session(session, ctx.market());
+    p.scheduled_open_tw = ctx.profile().tw() && !target.empty()
+        ? tw_scheduled_open_for_date(core::to_taipei(ctx.now_ms()).local.date, target,
+                                     tw_comp_open_time(storage::OrderKind::Lmt, req.tif))
+        : session.next_rth_exec_tw;
     switch (req.action) {
         case storage::EtfTradeAction::Buy: {
             const bool unclear = std::any_of(open.begin(), open.end(), [](const auto& o) {
@@ -611,9 +637,19 @@ TradePlan plan_custom_etf_legs(EngineContext& ctx, const storage::CustomEtf& etf
             plan_buy(c, p, req, other_open_buy_gross, force_refresh_broker, read_only, unclear);
             break;
         }
-        case storage::EtfTradeAction::Sell: plan_sell(c, p, req, open, comps); break;
+        case storage::EtfTradeAction::Sell: plan_sell(c, p, req, comps); break;
         case storage::EtfTradeAction::Rebalance: plan_rebalance(c, p, other_open_buy_gross, force_refresh_broker, read_only, open, comps); break;
     }
+    // A missing price can hide an entire target by making its computed quantity zero.
+    for (const auto& l : p.legs) {
+        const bool needs_quote = l.planned_shares.is_positive() ||
+            (p.action != storage::EtfTradeAction::Sell && !l.current_price.is_positive()) ||
+            (p.action == storage::EtfTradeAction::Rebalance && l.held_shares.is_positive());
+        if (needs_quote && !l.tradable && (!c.paper || !l.current_price.is_positive()))
+            p.untradable_symbols.push_back(l.symbol);
+    }
+    p.has_untradable = !p.untradable_symbols.empty();
+    untradable_warning(c, p, p.untradable_symbols);
     return p;
 }
 

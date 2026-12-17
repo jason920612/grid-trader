@@ -79,6 +79,7 @@ struct AppContext {
     // the strand's ensure_persisted clears it once the flag is confirmed).  Returns false if the marker failed.
     bool latch_kill_now(core::BrokerType a) noexcept;
     Json read(core::BrokerType a, StrandFn fn, std::int64_t timeout_ms = kReadTimeoutMs);
+    Json read_uncancellable(core::BrokerType a, StrandFn fn, std::int64_t timeout_ms = kReadTimeoutMs);
     Json mutate(core::BrokerType a, MutationOptions opts, StrandFn fn);
 
     void broadcast(const Json& msg);
@@ -141,7 +142,7 @@ private:
 // The HTTP replay cache of an idempotent write (write_guard.hpp): a stored 2xx answer for the same key + the same
 // request is replayed, the same key with another request is 409; otherwise `run` executes and a 2xx is stored.
 HttpResponse with_replay(AppContext& ctx, core::BrokerType a, const std::string& key, const HttpRequest& req,
-                         const std::function<HttpResponse(bool replayed)>& run);
+                         const std::function<HttpResponse(bool replayed)>& run, const std::string& review_digest = {});
 
 // JSON body helpers for route responses.
 inline HttpResponse ok_json(const Json& body) { return HttpResponse::json(200, body); }

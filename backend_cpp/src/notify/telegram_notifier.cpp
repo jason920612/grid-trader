@@ -29,7 +29,7 @@ std::int64_t ms_between(std::chrono::steady_clock::time_point a, std::chrono::st
 }  // namespace
 
 bool is_critical_event_kind(std::string_view kind) noexcept {
-    static constexpr std::array<std::string_view, 24> kCritical{
+    static constexpr std::array<std::string_view, 32> kCritical{
         "kill_switch_engaged",
         "cancel_failed_alert",
         "cash_overdraft_alert",
@@ -54,6 +54,14 @@ bool is_critical_event_kind(std::string_view kind) noexcept {
         "compensation_failed",
         "trailing_stop_unfilled_alert",
         "disposition_reserve_failed",
+        "rolled_comp_duplicate_order_alert",
+        "broker_recovered_alert",
+        "ca_expiry_warning",
+        "bot_eval_error",
+        "bot_eval_recovered",
+        "corrupt_row_quarantined",
+        "compensation_expired",
+        "unknown_order_bound",
     };
     return std::find(kCritical.begin(), kCritical.end(), kind) != kCritical.end();
 }
@@ -346,7 +354,7 @@ TelegramNotifier::LogRecord TelegramNotifier::settle_locked(Item item, Outcome o
         case Outcome::Failed:
             ++stats_.failed;
             stats_.last_error = result.message;
-            return {core::LogLevel::Warn, "telegram_send_failed", {core::LogField("error", result.message)}};
+            return {item.critical ? core::LogLevel::Error : core::LogLevel::Warn, "telegram_send_failed", {core::LogField("error", result.message)}};
         case Outcome::Retry:
             stats_.last_error = result.message;
             break;

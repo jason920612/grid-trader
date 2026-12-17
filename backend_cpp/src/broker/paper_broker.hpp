@@ -61,6 +61,8 @@ public:
     BrokerOrderResult place_order(const BrokerOrderRequest& request) override;
     std::optional<BrokerTradeStatus> get_order_status(const std::string& broker_order_id) override;
     std::pair<bool, std::string> cancel_order(const std::string& broker_order_id) override;
+    BrokerCancelOutcome cancel_order_checked(const std::string& id, const CancelTargetHint& hint,
+                                              bool force_through_price_conflict = false) override;
     // Re-hydrates a resting order after a restart (never overwrites a known one, never a cancelled id).
     void restore_resting_order(const std::string& broker_order_id, const BrokerOrderRequest& request,
                                const std::string& submitted_date = {});
@@ -94,7 +96,7 @@ private:
     mutable std::mutex mutex_;
     bool connected_{true};
     std::map<std::string, Resting> resting_;
-    std::set<std::string> cancelled_;
+    std::map<std::string, std::optional<Resting>> cancelled_;
 };
 
 }  // namespace gt::broker

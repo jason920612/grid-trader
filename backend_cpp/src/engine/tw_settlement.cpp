@@ -1,25 +1,31 @@
 // GridTrader route C - TW T+2 post-settlement payable & T=0 bank-debit verification (see cash_gate.hpp).
 #include "engine/cash_gate.hpp"
 #include "engine/cash_sync.hpp"
+#include "engine/resting_sync.hpp"
 #include "engine/order_sync.hpp"
 #include "engine/us_settlement.hpp"
+#include "engine/tw_settlement_fills.hpp"
 
 #include "core/civil_time.hpp"
 #include "core/log.hpp"
 #include "market/settlement.hpp"
 #include "storage/codec_common.hpp"
 
+#include <algorithm>
 #include <map>
 #include <set>
 
 namespace gt::engine {
 
-TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable,
-                                      bool assume_today_t0_confirmed) {
+static TwCombinedPayable compute_tw_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal,
+                                             Money broker_payable, bool assume_today_t0_confirmed, Money* sync_gap) {
     if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash) {
         const Money raw_recv = r2(max_money(bal.pending_receivable, max_money(r2(bal.pending_settlement), Money{})));
         return {broker_payable, broker_payable, {}, {}, {}, false, false, broker_payable, false, raw_recv, false, {}, "", false};
     }
+    // Validate before recording any T+0 bank evidence, even for an adapter claiming verification.
+    if (bal.has_unkeyed_tw_settlement())
+        throw EngineError("非零交割款缺少有效日期與 T 值，無法與本機成交核對");
     const std::int64_t now = ctx.now_ms();
     const auto taipei = core::to_taipei(now).local;
     const core::CivilDate today = taipei.date;
@@ -29,21 +35,17 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
 
     const std::string t1_iso = core::to_iso(cal->add_settlement_days(today, 1));
     const std::string t2_iso = core::to_iso(cal->add_settlement_days(today, 2));
-    constexpr std::int64_t kRateNum = 1425;
-    constexpr std::int64_t kRateDen = 1'000'000LL * Money::kScale;
     std::map<std::string, Money> local_stat_by_date, local_rec_by_date, local_sell_by_date, local_sell_comm_by_date;
     Money unparseable_stat, unparseable_rec, unparseable_sell;
     Money t0_local_stat, t0_local_rec, t0_local_sell, t0_sell_comm;
     // D01-P2-4: 28-day lookback covers TW Lunar New Year extended holiday settlement windows.
-    for (const auto& r : ctx.db().list_recent_order_fills(core::format_iso_utc(now - 28 * core::kMsPerDay))) {
-        const auto settle = market::tw_equity_fill_settlement_date_for_order(r.session_date, r.created_at, *cal, 0, 0);
+    for (const auto& [key, group] : tw_settlement_fills(ctx, *cal, now)) {
+        const auto& [r, settle] = group;
         const Money notional = max_money(r.notional_usd, Money{});
         const Money rec_fee = max_money(r.fee_usd, Money{});
-        const std::int64_t min_whole = r.delta_qty.count() >= 1000 ? 20 : 1;
-        const std::int64_t stat_whole =
-            std::max<std::int64_t>(core::mul_div_or_throw(notional.raw(), kRateNum, kRateDen, core::Round::Floor), min_whole);
+        const Money commission = group.commission(notional);
         if (r.action == "BUY") {
-            const Money stat_fee = max_money(rec_fee, Money::from_units(stat_whole));
+            const Money stat_fee = max_money(rec_fee, commission);
             const Money rec_amt = notional + rec_fee;
             const Money stat_amt = notional + stat_fee;
             if (!settle) {
@@ -58,8 +60,8 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
                 t0_local_stat += stat_amt;
             }
         } else if (r.action == "SELL") {
-            const Money sell_net = max_money(notional - rec_fee, Money{});
-            const Money sell_comm = Money::from_units(stat_whole);  // P2-02: monthly-rebate sell fee diff upper bound
+            const Money sell_net = notional - rec_fee;
+            const Money sell_comm = commission;
             if (!settle) {
                 unparseable_sell += sell_net;
             } else if (today < *settle) {
@@ -74,17 +76,18 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
     }
 
     const auto row_date_key = [&](const broker::BrokerSettlement& row) -> std::string {
-        if (!row.date.empty()) return row.date;
-        if (row.t_day && *row.t_day >= 0 && *row.t_day <= 5) return core::to_iso(cal->add_settlement_days(today, *row.t_day));
+        if (!row.date.empty() && core::parse_iso_date(row.date).has_value()) return row.date;
+        if (row.valid_tw_offset(row.t_day)) return core::to_iso(cal->add_settlement_days(today, *row.t_day));
         return {};
     };
-    const auto is_intraday_t2_placeholder = [&](const broker::BrokerSettlement& row, const std::string& key) -> bool {
-        const bool is_t2 = (row.t_day && *row.t_day == 2) || (!row.t_day && !key.empty() && key == t2_iso);
-        if (!is_t2 || !row.amount.is_zero()) return false;
-        const bool before_posting = taipei.time.hour < 17;
-        const Money loc_rec = (!key.empty() && local_rec_by_date.count(key)) ? local_rec_by_date[key] : Money{};
-        const Money loc_sell = (!key.empty() && local_sell_by_date.count(key)) ? local_sell_by_date[key] : Money{};
-        return before_posting || loc_rec.is_positive() || loc_sell.is_positive();
+    const auto is_active_placeholder = [&](const broker::BrokerSettlement& row, const std::string& key) -> bool {
+        if (!row.amount.is_zero() || key.empty() || key < today_iso) return false;
+        // A posted zero can reflect a local sale offset by a purchase outside this ledger.
+        const auto buy = local_rec_by_date.find(key);
+        const auto sell = local_sell_by_date.find(key);
+        return (key == t2_iso && taipei.time.hour < 17) ||
+               (buy != local_rec_by_date.end() && buy->second.is_positive() &&
+                (sell == local_sell_by_date.end() || !sell->second.is_positive()));
     };
 
     static constexpr const char* kT0ConfirmedDatesKv = "tw_t0_confirmed_dates";
@@ -156,7 +159,7 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
             else if (row.amount.is_positive()) t0_broker_recv += row.amount;
         } else {
             const std::string key = row_date_key(row);
-            if (is_intraday_t2_placeholder(row, key)) continue;
+            if (is_active_placeholder(row, key)) continue;
             non_t0_broker_net += row.amount;
             if (row.amount.is_negative()) non_t0_broker_pay += -row.amount;
             else if (row.amount.is_positive()) non_t0_broker_recv += row.amount;
@@ -394,7 +397,25 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
     if (include_t0) {
         if (t0_local_rec.is_positive()) local_rec_by_date[today_iso] += t0_local_rec;
         if (t0_local_stat.is_positive()) local_stat_by_date[today_iso] += t0_local_stat;
-        if (t0_local_sell.is_positive()) local_sell_by_date[today_iso] += t0_local_sell;
+        if (!t0_local_sell.is_zero()) local_sell_by_date[today_iso] += t0_local_sell;
+    }
+
+    // Only manual sync needs a cash ceiling. Translate previously absorbed
+    // commission back to its settlement date before allowing any fee discount.
+    // Open partial fills count here even when their balance is reserved separately.
+    std::map<std::string, Money> unpaid;
+    if (sync_gap && !local_stat_by_date.empty()) {
+        const auto state = load_tw_fee_rebate_state(ctx, ctx.settings());
+        if (!state.kv_corrupt) {
+            for (const auto& [date, stat] : local_stat_by_date)
+                unpaid[date] = max_money(stat - local_rec_by_date[date], Money{});
+            for (const auto& [date, paid] : state.absorbed_by_date) {
+                const auto d = market::tw_equity_fill_settlement_date_for_order(date, {}, *cal, 0, 0);
+                if (!d) continue;
+                if (auto it = unpaid.find(core::to_iso(*d)); it != unpaid.end())
+                    it->second = max_money(it->second - paid, Money{});
+            }
+        }
     }
 
     const Money excl_broker_pay = (!include_t0 ? t0_broker_pay : Money{}) + confirmed_past_pay;
@@ -408,10 +429,20 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
                                   : raw_broker_recv;
     const bool has_adj_recv = broker_recv < raw_broker_recv;
     if (bal.settlement_rows.empty()) {
-        Money sum_rec = unparseable_rec, sum_stat = unparseable_stat, sum_sell = unparseable_sell;
+        Money sum_rec = unparseable_rec, sum_stat = unparseable_stat, sum_sell;
+        Money sell_debit = max_money(-unparseable_sell, Money{});
+        sum_sell += max_money(unparseable_sell, Money{});
         for (const auto& [d, amt] : local_rec_by_date) sum_rec += amt;
         for (const auto& [d, amt] : local_stat_by_date) sum_stat += amt;
-        for (const auto& [d, amt] : local_sell_by_date) sum_sell += amt;
+        for (const auto& [d, amt] : local_sell_by_date) {
+            sell_debit += max_money(-amt, Money{});
+            sum_sell += max_money(amt, Money{});
+        }
+        sum_stat += sell_debit;
+        sum_rec += sell_debit;
+        if (sync_gap) {
+            for (const auto& [date, gap] : unpaid) *sync_gap += gap;
+        }
         const bool pure_unposted = adj_broker_pay.is_zero() && broker_recv.is_zero();
         const Money t0_p_amt = t0_need.is_positive()
                                    ? (t0_broker_pay.is_positive() ? t0_broker_pay : t0_need)
@@ -433,58 +464,67 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
                 before_10};
     }
 
-    // V-P1-03 + V-P0-1: track posted settlement dates (skipping intraday T=2 placeholder row `{T:2, amount:0}`).
+    // P1-01: before T+0 bank confirmation, an all-zero schedule with undated future
+    // slots cannot release gross purchase reserves or settle the pending T+0 credit.
+    const auto& rows = bal.settlement_rows;
+    const bool pending_schedule = before_10 && include_t0 && t0_debit_unconfirmed &&
+        adj_broker_pay.is_zero() && broker_recv.is_zero() &&
+        std::any_of(rows.begin(), rows.end(), is_t0_row) &&
+        std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.date.empty() && row.t_day > 0; }) &&
+        std::all_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return row.amount.is_zero() && (row.date.empty() || is_t0_row(row));
+        });
     std::map<std::string, Money> broker_net_by_date;
-    Money unkeyed_broker_pay, unkeyed_broker_net;
-    bool any_keyed = false;
     for (const auto& row : bal.settlement_rows) {
         if (is_confirmed_past_row(row) || (is_t0_row(row) && !include_t0)) continue;
         const std::string key = row_date_key(row);
-        if (is_intraday_t2_placeholder(row, key)) continue;
-        if (!key.empty()) {
-            broker_net_by_date[key] += row.amount;
-            any_keyed = true;
-        } else {
-            unkeyed_broker_net += row.amount;
-            if (row.amount.is_negative()) unkeyed_broker_pay += -row.amount;
-        }
+        if (key.empty() || is_active_placeholder(row, key)) continue;
+        broker_net_by_date[key] += row.amount;
     }
 
     std::set<std::string> dates;
     for (const auto& [d, _] : broker_net_by_date) dates.insert(d);
     for (const auto& [d, _] : local_stat_by_date) dates.insert(d);
     for (const auto& [d, _] : local_sell_by_date) dates.insert(d);
-    Money combined_stat = unkeyed_broker_pay + unparseable_stat;
-    Money combined_rec = unkeyed_broker_pay + unparseable_rec;
-    Money net_reconcile = unkeyed_broker_net + unparseable_sell - unparseable_rec;
-    Money net_reconcile_stat = unkeyed_broker_net + unparseable_sell - unparseable_stat;
-    Money unposted_sell = unparseable_sell;
+    Money combined_stat = unparseable_stat + max_money(-unparseable_sell, Money{});
+    Money combined_rec = unparseable_rec + max_money(-unparseable_sell, Money{});
+    Money net_reconcile = unparseable_sell - unparseable_rec;
+    Money net_reconcile_stat = unparseable_sell - unparseable_stat;
+    Money unposted_sell = max_money(unparseable_sell, Money{});
     for (const auto& d : dates) {
-        const bool posted = broker_net_by_date.count(d) != 0;
-        const Money b_net = posted ? broker_net_by_date[d] : Money{};
-        const Money b_pay = b_net.is_negative() ? -b_net : Money{};
         const Money ls_amt = local_stat_by_date.count(d) ? local_stat_by_date[d] : Money{};
         const Money lr_amt = local_rec_by_date.count(d) ? local_rec_by_date[d] : Money{};
         const Money sell_amt = local_sell_by_date.count(d) ? local_sell_by_date[d] : Money{};
+        // Even an undated T+1 zero must cap a positive local net sale (V-P1-03).
+        const bool provisional = pending_schedule && (d == today_iso || sell_amt <= lr_amt);
+        const bool posted = !provisional && broker_net_by_date.contains(d);
+        const Money b_net = posted ? broker_net_by_date.at(d) : Money{};
+        const Money b_pay = b_net.is_negative() ? -b_net : Money{};
+        if (sync_gap && unpaid.contains(d)) {
+            const Money base = sell_amt - ls_amt;
+            *sync_gap += posted ? min_money(b_net, base + unpaid.at(d)) - min_money(b_net, base) : unpaid.at(d);
+        }
         if (posted) {
             // V-P0-2: on a posted netted settlement date, broker b_net ALREADY nets day's buys and sells together;
             // compare b_pay against netted local payable max(B - S, 0) instead of gross B, and use min(b_net, S - B_stat)
             // for conservative statutory reconciliation (never double-deducting min(S, B)).
             combined_stat += max_money(b_pay, max_money(ls_amt - sell_amt, Money{}));
             combined_rec += max_money(b_pay, max_money(lr_amt - sell_amt, Money{}));
-            net_reconcile += b_net;
-            net_reconcile_stat += min_money(b_net, sell_amt - ls_amt);
+            // Only a date with local activity has a local ceiling on the broker's net credit.
+            const bool has_local = lr_amt.is_positive() || ls_amt.is_positive() || !sell_amt.is_zero();
+            net_reconcile += has_local ? min_money(b_net, sell_amt - lr_amt) : b_net;
+            net_reconcile_stat += has_local ? min_money(b_net, sell_amt - ls_amt) : b_net;
         } else {
             // Unposted date (e.g. today's T+0 trades settling at D+2): buying power/withdrawable conservatively
             // reserve full statutory gross buy without advancing unposted sell proceeds.
-            combined_stat += ls_amt;
-            combined_rec += lr_amt;
+            combined_stat += ls_amt + max_money(-sell_amt, Money{});
+            combined_rec += lr_amt + max_money(-sell_amt, Money{});
             net_reconcile += sell_amt - lr_amt;
             net_reconcile_stat += sell_amt - ls_amt;
-            unposted_sell += sell_amt;
+            unposted_sell += max_money(sell_amt, Money{});
         }
     }
-    const bool has_net = any_keyed || !unkeyed_broker_net.is_zero() || (adj_broker_pay.is_zero() && broker_recv.is_zero());
+    const bool has_net = !broker_net_by_date.empty() || (adj_broker_pay.is_zero() && broker_recv.is_zero());
     const Money t0_p_amt = t0_need.is_positive()
                                ? (t0_broker_pay.is_positive() ? t0_broker_pay : t0_need)
                                : (t0_broker_recv.is_positive() ? t0_broker_recv : t0_recv_need);
@@ -505,153 +545,21 @@ TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAc
             before_10};
 }
 
-namespace {
-constexpr const char* kTwFeeRebateAbsorbedKv = "tw_fee_rebate_absorbed";
-}  // namespace
-
-TwFeeRebateState load_tw_fee_rebate_state(EngineContext& ctx, const storage::AppSettings& s,
-                                          const broker::BrokerAccountBalance* bal) {
-    TwFeeRebateState st;
-    if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash) return st;
-    const std::int64_t now = ctx.now_ms();
-    const core::CivilDate today = core::to_taipei(now).local.date;
-    const auto rows = ctx.db().list_recent_order_fills(core::format_iso_utc(now - 28 * core::kMsPerDay));
-    const auto cal = ctx.calendar();
-    std::set<std::string> posted_settle_dates;
-    const bool filter_by_posted = bal != nullptr && !bal->settlement_rows.empty();
-    if (filter_by_posted) {
-        for (const auto& sr : bal->settlement_rows) {
-            if (sr.amount.is_zero()) continue;
-            if (!sr.date.empty()) {
-                posted_settle_dates.insert(sr.date);
-            } else if (sr.t_day && *sr.t_day >= 0 && *sr.t_day <= 5) {
-                posted_settle_dates.insert(core::to_iso(cal->add_settlement_days(today, *sr.t_day)));
-            }
-        }
-    }
-    const core::Ratio one = core::Ratio::from_units(1);
-    const core::Ratio discount = s.tw_fee_discount.raw() < 0 ? core::Ratio{} : (s.tw_fee_discount > one ? one : s.tw_fee_discount);
-    constexpr std::int64_t kRateNum = 1425;
-    constexpr std::int64_t kRateDen = 1'000'000LL * Money::kScale;
-    const Money kOneTwd = Money::from_units(1);
-    for (const auto& r : rows) {
-        core::Action act{};
-        if (r.action == "BUY") act = core::Action::Buy;
-        else if (r.action == "SELL") act = core::Action::Sell;
-        else continue;
-        // CRO-P1-02: include SELL fills through T=0 settlement day (today <= *settle), because the bank debits
-        // netted BUY+SELL statutory commissions on T=0 morning (01:39-10:00 CST) even though SELL proceeds are
-        // not advanced for buying power on T=0. When per-date broker rows exist, only include dates whose statutory
-        // settlement has actually been posted by the broker or debited on T=0 (never unposted intraday T+0 fills).
-        const auto settle = market::tw_equity_fill_settlement_date_for_order(r.session_date, r.created_at, *cal, 0, 0);
-        if (!settle) {
-            if (act != core::Action::Buy || filter_by_posted) continue;
-        } else if (today > *settle) {
-            continue;
-        } else if (filter_by_posted && today != *settle && posted_settle_dates.count(core::to_iso(*settle)) == 0) {
-            continue;
-        }
-        std::string trade_d;
-        if (r.session_date.size() >= 10) {
-            trade_d = r.session_date.substr(0, 10);
-        } else {
-            const auto ts_ms = core::parse_iso8601_utc_ms(r.created_at, core::NaiveTz::Utc);
-            if (!ts_ms) continue;
-            trade_d = core::to_iso(core::to_taipei(*ts_ms).local.date);
-        }
-        const Money notional = max_money(r.notional_usd, Money{});
-        const Money rec_fee = max_money(r.fee_usd, Money{});
-        const std::int64_t min_whole = r.delta_qty.count() >= 1000 ? 20 : 1;
-        const std::int64_t stat_whole =
-            std::max<std::int64_t>(core::mul_div_or_throw(notional.raw(), kRateNum, kRateDen, core::Round::Floor), min_whole);
-        const Money statutory = Money::from_units(stat_whole);
-        Money rec_comm = rec_fee;
-        if (act == core::Action::Sell) {
-            const Money disc_notional = core::mul_ratio(notional, discount, core::Round::Floor);
-            const std::int64_t disc_whole = std::max<std::int64_t>(
-                core::mul_div_or_throw(disc_notional.raw(), kRateNum, kRateDen, core::Round::Floor), min_whole);
-            rec_comm = Money::from_units(disc_whole);
-        }
-        const Money row_cap = r2(max_money(statutory - rec_comm, Money{}) + kOneTwd);
-        st.budget_by_date[trade_d] = r2(st.budget_by_date[trade_d] + row_cap);
-    }
-    if (const auto raw_kv = ctx.db().get_kv(kTwFeeRebateAbsorbedKv)) {
-        const Json parsed = Json::parse(*raw_kv, nullptr, false);
-        if (parsed.is_discarded() || !parsed.is_object()) {
-            st.kv_corrupt = true;
-            return st;
-        }
-        for (const auto& [k, v] : parsed.items()) {
-            try {
-                const Money m = Money::from_raw(storage::codec::number_to_raw(v, Money::kDecimals, {}, kTwFeeRebateAbsorbedKv));
-                if (m.raw() < 0) {
-                    st.kv_corrupt = true;
-                    return st;
-                }
-                if (st.budget_by_date.count(k) != 0 && m.is_positive()) st.absorbed_by_date[k] = r2(m);
-            } catch (const std::exception&) {
-                st.kv_corrupt = true;
-                return st;
-            }
-        }
-    }
-    return st;
+TwCombinedPayable tw_combined_payable(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money broker_payable,
+                                      bool assume_today_t0_confirmed) {
+    return compute_tw_payable(ctx, bal, broker_payable, assume_today_t0_confirmed, nullptr);
 }
 
-bool consume_tw_fee_rebate_budget(EngineContext& ctx, Money shortfall, const TwFeeRebateState& st) {
-    if (st.kv_corrupt) return false;
-    Money rem_total;
-    for (const auto& [d, cap] : st.budget_by_date) {
-        const auto it = st.absorbed_by_date.find(d);
-        const Money used = it == st.absorbed_by_date.end() ? Money{} : it->second;
-        rem_total = r2(rem_total + max_money(cap - used, Money{}));
-    }
-    if (shortfall <= kCent || shortfall > rem_total) return false;
-    Money left = r2(shortfall);
-    std::map<std::string, Money> updated = st.absorbed_by_date;
-    for (const auto& [d, cap] : st.budget_by_date) {
-        if (!left.is_positive()) break;
-        const Money used = updated.count(d) ? updated[d] : Money{};
-        const Money room = r2(max_money(cap - used, Money{}));
-        if (!room.is_positive()) continue;
-        const Money take = r2(min_money(room, left));
-        updated[d] = r2(used + take);
-        left = r2(left - take);
-    }
-    if (left > kCent) return false;
-    Json out = Json::object();
-    for (const auto& [d, amt] : updated) out[d] = money_json(amt);
-    ctx.db().set_kv(kTwFeeRebateAbsorbedKv, out.dump(), ctx.now_iso());
-    return true;
-}
-
-void mark_tw_fee_rebate_absorbed_up_to(EngineContext& ctx, const storage::AppSettings& s, Money downward_alignment) {
-    if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash) return;
-    if (downward_alignment <= kCent) return;
-    const TwFeeRebateState st = load_tw_fee_rebate_state(ctx, s);
-    if (st.kv_corrupt || st.budget_by_date.empty()) return;
-    Money rem_total;
-    for (const auto& [d, cap] : st.budget_by_date) {
-        const auto it = st.absorbed_by_date.find(d);
-        const Money used = it == st.absorbed_by_date.end() ? Money{} : it->second;
-        rem_total = r2(rem_total + max_money(cap - used, Money{}));
-    }
-    const Money take = r2(min_money(downward_alignment, rem_total));
-    if (take > kCent) (void)consume_tw_fee_rebate_budget(ctx, take, st);
-}
-
-Money tw_unabsorbed_fee_rebate_headroom(EngineContext& ctx, const storage::AppSettings& s,
-                                        const broker::BrokerAccountBalance* bal) {
-    if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash) return Money{};
-    const TwFeeRebateState st = load_tw_fee_rebate_state(ctx, s, bal);
-    if (st.kv_corrupt || st.budget_by_date.empty()) return Money{};
-    Money rem_total;
-    for (const auto& [d, cap] : st.budget_by_date) {
-        const auto it = st.absorbed_by_date.find(d);
-        const Money used = it == st.absorbed_by_date.end() ? Money{} : it->second;
-        rem_total = r2(rem_total + max_money(cap - used, Money{}));
-    }
-    return rem_total;
+Money tw_manual_sync_net(EngineContext& ctx, const broker::BrokerAccountBalance& bal, Money payable,
+                         Money receivable, bool confirm_t0) {
+    if (!bal.settlement_verified) throw EngineError("券商未交割明細尚未確認，禁止覆寫交割戶餘額");
+    Money gap;
+    const auto p = compute_tw_payable(ctx, bal, payable, confirm_t0, &gap);
+    if (p.t0_debit_unconfirmed) throw EngineError(tw_t0_unconfirmed_message(ctx, false));
+    const Money net = p.has_reconcile_net ? p.net_for_reconcile : receivable - p.recorded;
+    const Money statutory = p.has_reconcile_net ? p.net_for_reconcile_statutory
+                                                : receivable + p.unposted_sell_only - p.statutory;
+    return min_money(net, statutory + gap);
 }
 
 bool tw_resting_sync_allowed(const EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
@@ -662,17 +570,7 @@ bool tw_resting_sync_allowed(const EngineContext& ctx, const broker::BrokerAccou
 // CRO-P1-05 + AUD-P1-03: safe resting SELLs never block sync; US safe resting 0-fill BUYs unlock sync when
 // settlements are verified and no BUY fill occurred within the 90s balance propagation window (post_snap + recheck guard races).
 RestingSyncPolicy resting_sync_policy(EngineContext& ctx, const broker::BrokerAccountBalance& bal) {
-    if (ctx.profile().paper || ctx.profile().simulated_cash || !bal.total_cash.has_value()) return {};
-    if (tw_resting_sync_allowed(ctx, bal)) return {true, true};
-    if (bal.buy_settlements_prefunded) {
-        if (!bal.settlement_verified) return {true, false};
-        bool fresh_buy_fill = false;
-        for (const auto& r : ctx.db().list_recent_order_fills(core::format_iso_utc(ctx.now_ms() - 90'000))) {
-            if (r.action == "BUY") { fresh_buy_fill = true; break; }
-        }
-        return {true, !fresh_buy_fill};
-    }
-    return {};
+    return resting_sync_policy(ctx, bal, false);
 }
 
 bool is_tw_resting_order_safe(const storage::OrderRecord& o) {
@@ -735,7 +633,7 @@ bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::B
 bool validate_tw_t0_manual_confirm(EngineContext& ctx, const broker::BrokerAccountBalance& bal, std::string* out_err) {
     if (ctx.market() != core::Market::TW || ctx.profile().paper || ctx.profile().simulated_cash ||
         bal.buy_settlements_prefunded) return true;
-    if (!bal.settlement_verified) {
+    if (!bal.settlement_verified || bal.has_unkeyed_tw_settlement()) {
         if (out_err) *out_err = "券商未交割明細查詢異常，暫無法確認今日交割狀態，請待恢復後再試";
         return false;
     }

@@ -1,4 +1,6 @@
 // GridTrader route C - M4-A BUY fill settlement (strategy_engine.py _apply_buy_fill), see fills.hpp.
+#include "engine/us_fee_timeline.hpp"
+#include "engine/owner_replay.hpp"
 #include "engine/bot_legs.hpp"
 #include "engine/calculator.hpp"
 #include "engine/classic_grid_exec.hpp"
@@ -47,6 +49,7 @@ void set_bot_status(storage::BotConfig& bot, core::BotStatus to) {
 FillResult apply_buy_fill(EngineContext& ctx, storage::BotConfig& bot, std::optional<std::int64_t> tranche_index,
                           const FillDelta& d, storage::OrderRecord& order, const storage::AppSettings& s) {
     require_open_transaction(ctx, "apply_buy_fill");
+    recover_buy_cycle(ctx, bot, order, d.fill_id, d.check_chronology);
     if (bot.custom_etf_id) return etf::apply_etf_bot_buy_fill(ctx, bot, tranche_index, d, order, s);  // M4-C1 basket bot
     if (bot.strategy_type == storage::StrategyType::ClassicGrid) {
         return apply_classic_grid_buy_fill(ctx, bot, tranche_index, d, order, s);
@@ -57,16 +60,14 @@ FillResult apply_buy_fill(EngineContext& ctx, storage::BotConfig& bot, std::opti
     if (d.fee) {
         fee = r2(*d.fee);
     } else {
-        FeeArgs a;
-        a.exclude_order_id = order.id;
-        fee = ctx.calc_fees(core::Action::Buy, d.qty, d.price, order.symbol, a, &s).total_fees;
+        fee = next_fill_fee(ctx, order, d.qty, d.price, gross, s);
     }
     const Money net_outflow = r2(gross + fee);
-    const Money prev_total_cost = notional_2dp(bot.avg_cost, bot.total_shares);
+    bot.pure_cost = r2(held_gross(bot) + gross);
     const Shares new_shares = bot.total_shares + d.qty;
     bot.total_shares = new_shares;
     bot.total_cost_basis = r2(bot.total_cost_basis + net_outflow);
-    bot.avg_cost = per_share_2dp(prev_total_cost + gross, std::max<std::int64_t>(new_shares.count(), 1));
+    bot.avg_cost = per_share_2dp(*bot.pure_cost, std::max<std::int64_t>(new_shares.count(), 1));
     bot.fees_paid_usd = r2(bot.fees_paid_usd + fee);
     reset_bot_rejects(bot);
 

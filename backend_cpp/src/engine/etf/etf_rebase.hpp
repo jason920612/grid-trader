@@ -58,6 +58,7 @@ struct EtfValuation {
     std::string nav_unverified_reason;
     std::int64_t open_orders{0};
     std::int64_t needs_review{0};
+    bool has_unclear_orders{false};
     std::int64_t queued_comps{0};
     bool uses_cost_fallback{false};
     bool valuation_stale{false};

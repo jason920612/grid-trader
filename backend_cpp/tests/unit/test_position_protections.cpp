@@ -500,8 +500,8 @@ TEST_SUITE("position_protections.engine") {
 
         // Broker confirms TP1 cancelled -> next tick immediately releases 100 shares and submits SL1 MKT!
         broker::BrokerTradeStatus st;
-        st.broker_order_id = tp_brk_id;
-        st.status = broker::TradeStatus::Cancelled;
+        st.broker_order_id = tp_brk_id; st.symbol = "META"; st.action = core::Action::Sell; st.has_action = true;
+        st.order_qty = Shares::of(100); st.order_datetime_ms = e.clock.now_utc_ms(); st.status = broker::TradeStatus::Cancelled;
         e.mock->statuses[tp_brk_id] = st;
         (void)engine::sync_broker_orders(*e.ctx);
         (void)engine::evaluate_position_protections(*e.ctx, *e.gw, "META");
@@ -619,8 +619,8 @@ TEST_SUITE("position_protections.engine") {
 
         // Broker confirms cancel -> next eval immediately re-submits lower protective LMT!
         broker::BrokerTradeStatus st;
-        st.broker_order_id = first_brk;
-        st.status = broker::TradeStatus::Cancelled;
+        st.broker_order_id = first_brk; st.symbol = "TSM"; st.action = core::Action::Sell; st.has_action = true;
+        st.order_qty = Shares::of(100); st.order_datetime_ms = e.clock.now_utc_ms(); st.status = broker::TradeStatus::Cancelled;
         e.mock->statuses[first_brk] = st;
         (void)engine::sync_broker_orders(*e.ctx);
         (void)engine::evaluate_position_protections(*e.ctx, *e.gw, "TSM");

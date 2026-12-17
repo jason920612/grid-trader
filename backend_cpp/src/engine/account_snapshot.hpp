@@ -20,6 +20,7 @@ namespace gt::engine {
 
 struct AccountSnapshot {
     std::uint64_t version{0};
+    storage::LedgerStamp ledger_stamp;
     std::int64_t published_utc_ms{0};
     core::BrokerType account{core::BrokerType::Paper};
     core::Market market{core::Market::US};
@@ -28,6 +29,7 @@ struct AccountSnapshot {
     std::vector<storage::OrderRecord> needs_review;
     std::vector<storage::BotConfig> bots;
     std::vector<storage::ManualPosition> manual_positions;
+    std::vector<storage::CustomEtf> custom_etfs;
     std::vector<PositionProtectionPlan> position_protections;
     std::vector<storage::CorruptRow> corrupt_protection_plans;
     bool snapshot_degraded{false};
@@ -38,6 +40,7 @@ struct AccountSnapshot {
     // M4-Fix-2 P1-18: the inputs of main.py is_account_monitored, so GET /api/health never posts to a strand.
     // Read failures fail CLOSED (monitored): kill_flag_persisted=false, queued_compensations=1, broker_connected=true.
     bool kill_flag_persisted{false};          // the SQLite kill_switch flag (a latch without it keeps monitoring)
+    bool kill_flag_unknown{false};            // R8-28: true when SQLite kill_switch_flag() read failed (fail closed!)
     std::size_t queued_compensations{0};      // compensation orders in status "queued"
     bool background_monitored{false};         // V-P1-19: full account_monitored_on_strand(ctx, false) parity
     bool broker_connected{false};             // IBroker::get_status().connected at publish time (fail-closed true on err)

@@ -1,10 +1,12 @@
 // GridTrader route C - M4-A OrderGateway (see order_gateway.hpp).
+#include "engine/us_fee_timeline.hpp"
 #include "engine/order_gateway.hpp"
 
 #include "core/int128.hpp"
 #include "core/text.hpp"
 #include "engine/bot_legs.hpp"
 #include "engine/cash_gate.hpp"
+#include "engine/comp_finalize.hpp"
 #include "engine/etf/etf_bot_basket.hpp"
 #include "engine/fills.hpp"
 #include "engine/order_guards.hpp"
@@ -66,6 +68,7 @@ std::string_view to_string(SubmitKind k) noexcept {
     switch (k) {
         case SubmitKind::Blocked: return "blocked";
         case SubmitKind::Rejected: return "rejected";
+        case SubmitKind::Cancelled: return "cancelled";
         case SubmitKind::Unknown: return "unknown";
         case SubmitKind::Submitted: return "submitted";
         case SubmitKind::Filled: return "filled";
@@ -190,6 +193,8 @@ SubmitOutcome OrderGateway::blocked(SubmitIntent& in, BlockCode code, std::strin
 SubmitOutcome OrderGateway::submit(SubmitIntent in) {
     EngineContext& ctx = ctx_;
     OrderRecord& o = in.draft;
+    const bool immediate_child = in.origin == OrderOrigin::Spot && ctx.profile().tw() &&
+        o.action == core::Action::Sell && o.submitted_et_date.has_value();
     const storage::AppSettings s = ctx.settings();
     const market::MarketSessionInfo sess = ctx.session(&s);
     if (o.id.empty()) o.id = new_order_id();  // M4-Fix-1 P2-4: "ord-" + 96-bit CSPRNG hex
@@ -236,19 +241,16 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
             ReservationExclusions ex = in.ex;
             ex.order_id = o.id;
             if (o.leg_type == LegType::Tranche && o.bot_id) ex.staged_bot_leg = std::make_pair(*o.bot_id, o.leg_index);
-            const BuyReservations other = buy_reservations(ctx, s, ex);
+            UsBuyBook us_book;
+            const BuyReservations other = buy_reservations(ctx, s, ex, false, &us_book);
             FeeArgs fa;
             fa.extra_monthly_volume = other.open_buy_gross;
             fa.order_type = req->order_type;
             fa.tif = to_core_tif(o.tif);
             if (ctx.profile().tw()) fa.actual_lot = tw_lot_for(o.quantity);
             est = ctx.calc_fees(core::Action::Buy, o.quantity, eff_price, o.symbol, fa, &s);
-            // Only TW live monthly-rebate accounts differ from est.net_settlement (statutory 0.1425%); avoid a second
-            // calc_fees SQLite monthly-volume query on the US hot path.
-            Money required_for_gate = est.net_settlement;
-            if (ctx.market() == core::Market::TW && !ctx.profile().paper && !ctx.profile().simulated_cash) {
-                required_for_gate = buy_cash_reserve_net(ctx, o.quantity, eff_price, o.symbol, fa, s);
-            }
+            if (ctx.profile().tw()) est.net_settlement = buy_cash_reserve_net(ctx, o.quantity, eff_price, o.symbol, fa, s);
+            else est.net_settlement = us_book.incremental(est.gross, s);
             CashGateOptions go;
             go.ex = ex;
             go.symbol = o.symbol;
@@ -258,7 +260,7 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
             go.user_initiated = is_user_initiated(in.origin) || in.user_action;  // M5-Fix P1-A: never throttled
             go.precomputed_reservations = other;
             go.reserve_active_bots = o.leg_type == LegType::Spot || o.leg_type == LegType::CustomEtf;
-            gate = evaluate_buy_cash_gate(ctx, required_for_gate, go);
+            gate = evaluate_buy_cash_gate(ctx, est.net_settlement, go);
             if (!gate.allowed) return blocked(in, gate.block_code.value_or(BlockCode::InsufficientCash), gate.reason);
             maybe_emit_buy_cash_recovered(ctx, gate, o.symbol);
         } catch (const GateBlocked& g) {
@@ -314,6 +316,7 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
     ctx.db().atomic([&] {
         ctx.db().save_order(o);
         if (in.lock_leg) lock_leg(ctx, o);
+        if (in.persist_pending) in.persist_pending(o);
     });
     ctx.touch();
     // final non-blocking latch re-check AFTER the DB I/O (closes the wait window)
@@ -327,6 +330,21 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
         res = *auction;
     } else {
         if (ctx.before_place_hook) ctx.before_place_hook(o);
+        const auto current = ctx.session(&s);
+        const bool etf_auction = o.etf_basket_id && ctx.profile().tw() && sess.can_execute_rth_now;
+        if ((immediate_child || etf_auction) && (!current.can_execute_rth_now || o.submitted_et_date != current.et_date_str ||
+            (current.is_preopen_auction && (o.order_type == OrderKind::Mkt || o.mkt_reprice_anchor_price)))) {
+            rollback_unsent_order(ctx, o);
+            return blocked(in, BlockCode::MarketClosed, "市場時段已變更，本日委託未送出。");
+        }
+        if (const auto refusal = closing_auction_block(ctx, o.order_type, o.tif, current, o.mkt_reprice_anchor_price.has_value())) {
+            rollback_unsent_order(ctx, o);
+            return blocked(in, BlockCode::MarketClosed, refusal->message);
+        }
+        if (o.comp_id && o.custom_etf_id && is_bot_leg(o) && !check_processing_compensation(ctx, *o.comp_id)) {
+            rollback_unsent_order(ctx, o);
+            throw EngineError("補償單已停止，未送出委託");
+        }
         try {
             res = ctx.broker().place_order(*req);
         } catch (const std::exception& e) {
@@ -338,6 +356,13 @@ SubmitOutcome OrderGateway::submit(SubmitIntent in) {
             res.message = "送單過程發生異常，委託可能已送達（系統已鎖定防重複送單，約 10 秒內將自動向券商對帳確認，無需人工操作）" +
                           (friendly.empty() ? std::string() : ("：" + friendly));
         }
+    }
+    // R6-RT-P1-03: transport/queue KillSwitch abort (-32026) is provably unsent; roll back cleanly as BlockCode::KillSwitch
+    // so queued compensation orders stay Queued and bots/protections are NEVER faulted as broker rejections!
+    if (res.status == broker::OrderOutcome::Rejected && res.error_code == broker::BrokerErrorCode::KillSwitch) {
+        rollback_unsent_order(ctx, o);
+        return blocked(in, BlockCode::KillSwitch,
+                       res.message.empty() ? "緊急急停已啟動，送單前最終閘門已攔截委託" : res.message);
     }
     return finish(in, res, gate, est);
 }

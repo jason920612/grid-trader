@@ -55,7 +55,8 @@ MON_D = date(2026, 12, 7)
 
 
 @pytest.fixture(autouse=True)
-def _restore_clock_and_calendar():
+def _restore_clock_and_calendar(monkeypatch):
+    monkeypatch.setattr(se_mod, "utc_now_iso", lambda: se_mod._utc_now().isoformat())
     orig = se_mod._utc_now
     yield
     se_mod._utc_now = orig
@@ -734,7 +735,8 @@ def test_p1_13_locked_limit_down_constituent_still_gets_its_stop_refill(tmp_path
     rig.scale(1.2)
     rig.tick()
     stop_amd = next(o for o in rig.db.list_open_orders() if o.symbol == "AMD")
-    rig.live.order_updates[stop_amd.broker_order_id].status = "cancelled"  # e.g. expired: refill needed
+    cancelled = rig.live.order_updates[stop_amd.broker_order_id]  # e.g. expired: refill needed
+    cancelled.status, cancelled.cancel_quantity = "cancelled", cancelled.order_qty - cancelled.filled_qty
     rig.eng.sync_broker_orders()
     real = rig.live.get_quote
     rig.live.get_quote = lambda s: real(s).model_copy(update={"rth_session_ready": s != "AMD"})  # AMD locked, no open

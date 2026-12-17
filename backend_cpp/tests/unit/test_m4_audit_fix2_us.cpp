@@ -284,11 +284,12 @@ TEST_SUITE("m4_audit_fix2.us") {
         CHECK_FALSE(f.rth_session_ready);
         f = broker::us_snapshot_flags(snap({{"close", "100"}, {"session", "Regular"}, {"ts", fresh(0)}}), now);
         CHECK_FALSE(f.rth_session_ready);
-        // ts: missing / unparseable / zero -> stale; > 60 s old -> stale; exactly 60 s -> fresh; ms / s magnitudes
+        // ts: missing / unparseable / zero -> stale AND ts_utc_ms == 0 (never fabricated now!) + not RTH-ready
         f = broker::us_snapshot_flags(snap({{"close", "100"}, {"open", "99"}}), now);
         CHECK_FALSE(f.ts_valid);
         CHECK(f.is_stale);
-        CHECK(f.ts_utc_ms == now);
+        CHECK(f.ts_utc_ms == 0);
+        CHECK_FALSE(f.rth_session_ready);
         f = broker::us_snapshot_flags(snap({{"close", "100"}, {"open", "99"}, {"ts", "garbage"}}), now);
         CHECK(f.is_stale);
         f = broker::us_snapshot_flags(snap({{"close", "100"}, {"open", "99"}, {"ts", 0}}), now);

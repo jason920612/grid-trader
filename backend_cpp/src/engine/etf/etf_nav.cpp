@@ -76,6 +76,15 @@ std::string classify_base_source(const feeds::Quote* q) {
     return "snapshot";
 }
 
+bool usable_nav_quote(EngineContext& ctx, const feeds::Quote& q) {
+    if (!ctx.profile().paper || !q.is_stale) return quote_usable_for_valuation(ctx, q);
+    // Offline paper baskets use catalog prices as their NAV anchors. Keep the
+    // stale flag on the quote and never promote a stale market print.
+    const auto* md = ctx.market_data();
+    return md && !md->enable_live() && q.source == feeds::QuoteSource::Snapshot &&
+           q.origin == feeds::QuoteOrigin::PaperSim && q.price.is_positive() && !q.is_halted && !q.is_simtrade;
+}
+
 bool require_split_verification(EngineContext& ctx) {
     const feeds::MarketDataProvider* md = ctx.market_data();
     return !ctx.profile().paper || (md != nullptr && md->enable_live());
@@ -175,7 +184,7 @@ NavEval evaluate_virtual_nav(EngineContext& ctx, const storage::CustomEtf& etf, 
             }
             continue;
         }
-        if (q == nullptr || !quote_usable_for_valuation(ctx, *q)) {
+        if (q == nullptr || !usable_nav_quote(ctx, *q)) {
             missing_quote.push_back(c.symbol);
             if (!split_adjusted_base(ctx, etf, c.symbol, {}, s).verified) unverified.push_back(c.symbol);
             continue;

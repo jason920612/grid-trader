@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from decimal import Decimal
 from datetime import datetime, timezone
 import time
 from typing import Callable, Literal, Optional
@@ -25,6 +26,16 @@ def quote_market_epoch(q: Quote) -> Optional[float]:
         return None
 
 
+def fresh_us_source(q: Quote) -> bool:
+    stamp = quote_market_epoch(q)
+    return stamp is not None and stamp > 0 and abs(time.time() - stamp) <= 60
+
+
+def fresh_tw_source(q: Quote) -> bool:
+    stamp = quote_market_epoch(q)
+    return stamp is not None and -60 <= time.time() - stamp <= 900
+
+
 def is_quote_valuation_stale(
     q: Quote,
     cache_age_sec: Optional[float] = None,
@@ -34,7 +45,7 @@ def is_quote_valuation_stale(
     Judges staleness by `q.is_stale`, cache age, AND market quote timestamp (`q.timestamp`) so
     off-hours closing quotes from Shioaji and Yahoo agree 100% across all tabs and endpoints!
     """
-    if bool(q.is_stale):
+    if bool(q.is_stale) or (q.source == "shioaji_us" and not fresh_us_source(q)):
         return True
     if cache_age_sec is not None and cache_age_sec > stale_after_sec:
         return True
@@ -77,6 +88,17 @@ class BrokerOrderResult:
     fee_usd: float
     message: str = ""
     error_code: str = ""
+    initial_update: Optional["BrokerOrderUpdate"] = None
+
+
+@dataclass(frozen=True)
+class BrokerDeal:
+    """One execution in shares. Zero denotes a missing price on a tentative TW report."""
+    quantity: Decimal
+    price: Decimal
+    seq: str = ""
+    ts_utc_ms: Optional[int] = None
+    orig_idx: int = 0
 
 
 @dataclass
@@ -95,6 +117,62 @@ class BrokerOrderUpdate:
     exact_filled_qty: Optional[float] = None
     message: str = ""
     status_detail: str = ""
+    exact_avg_fill_price: Optional[Decimal] = None
+    exact_cum_value: Optional[Decimal] = None
+    exact_cum_gross: Optional[Decimal] = None
+    priced_filled_qty: Decimal = Decimal(0)
+    deal_min_price: Optional[Decimal] = None
+    deal_max_price: Optional[Decimal] = None
+    unpriced_deals_present: bool = False
+    avg_price_is_fallback: bool = False
+    unproven_working: bool = False
+    unverified_cancel: bool = False
+    cancel_evidence_conflict: bool = False
+    deal_data_anomaly: bool = False
+    deal_conflict: bool = False
+    price_conflict: bool = False
+    identity_conflict: bool = False
+    price_corroborated: bool = False
+    raw_avg_fill_price: Optional[Decimal] = None
+    trade_date_ymd: str = ""
+    sdk_report: bool = False
+    sdk_deal_avg: Optional[Decimal] = None
+    lot_multiplier: Optional[int] = None
+    deals: tuple[BrokerDeal, ...] = ()
+    # A quarantined average may hide an otherwise definite working status.
+    price_conflict_working: bool = False
+    deal_market_dates: tuple[str, ...] = ()
+    account_identity: tuple[str, str, str] = ("", "", "")
+    cancel_quantity: Optional[Decimal] = None
+    tw_auto_cancel: bool = False
+    wire_order_quantity: Optional[Decimal] = None
+    zero_deals_confirmed: bool = False
+
+    def cancel_conserved(self) -> bool:
+        """Use exact share quantities. Only the TW IOC/FOK wire exception permits a zero total."""
+        if self.status not in ("cancelled", "rejected") and not self.unverified_cancel:
+            return True
+        try:
+            filled = Decimal(str(self.exact_filled_qty if self.exact_filled_qty is not None else self.filled_qty))
+            if not filled.is_finite() or filled < 0 or int(filled) != self.filled_qty:
+                return False
+            if self.status == "rejected":
+                return not (filled or self.has_fractional_fill or self.deals_qty or self.priced_filled_qty or self.deals)
+            if self.tw_auto_cancel and self.status == "cancelled" and self.lot_multiplier is not None:
+                return (self.wire_order_quantity == 0 and self.zero_deals_confirmed
+                        and self.cancel_quantity in (None, 0)
+                        and not (filled or self.has_fractional_fill or self.deals_qty or self.priced_filled_qty
+                                 or self.deals or self.deal_data_anomaly or self.cancel_evidence_conflict))
+            if self.order_qty <= 0 or int(self.order_qty) != self.order_qty or self.cancel_quantity is None:
+                return False
+            cancelled = Decimal(str(self.cancel_quantity))
+            return (cancelled.is_finite() and cancelled >= 0 and filled <= self.order_qty
+                    and all(v == v.quantize(Decimal("1e-8")) for v in (filled, cancelled))
+                    and (self.lot_multiplier is None or (filled % self.lot_multiplier == 0
+                                                         and cancelled % self.lot_multiplier == 0))
+                    and filled + cancelled == self.order_qty)
+        except (ArithmeticError, TypeError, ValueError, OverflowError):
+            return False
 
 
 @dataclass
@@ -115,8 +193,7 @@ class OddLotQuote:
 class QuoteLiveness:
     """Separates "is the broker's market-data stream alive" from "when did THIS symbol last trade".
 
-    A symbol that has not printed for 15+ minutes (locked limit-down, illiquid, disposition call-auction stock) is
-    still a valid basis for protective EXITS as long as the stream is alive and the contract is today's.
+    TW locked-limit exits also require a recent source timestamp and today's contract.
     """
 
     stream_alive: bool = False
@@ -164,6 +241,14 @@ class DispositionInfo:
         return False
 
 
+@dataclass(frozen=True)
+class BrokerSettlement:
+    date: str = ""
+    amount: float = 0.0
+    t_day: Optional[int] = None
+    currency: str = "TWD"
+
+
 @dataclass
 class BrokerAccountBalance:
     currency: str = "USD"
@@ -175,6 +260,8 @@ class BrokerAccountBalance:
     settlement_verified: bool = True
     raw_status: str = ""
     message: str = ""
+    settlement_rows: tuple[BrokerSettlement, ...] = ()
+    buy_settlements_prefunded: bool = False
 
 
 @dataclass

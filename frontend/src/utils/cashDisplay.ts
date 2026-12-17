@@ -1,3 +1,27 @@
+import type { AccountReconciliation, AccountSummary, GlobalLiveSummary } from '../types'
+import { reconciliationPending } from './reconcileStatus.ts'
+
+export function accountProtection(account: Pick<AccountSummary, 'is_monitored_in_background' | 'kill_switch' |
+  'kill_switch_in_memory_only' | 'kill_switch_state' | 'kill_switch_unknown'>) {
+  if (account.kill_switch_in_memory_only || account.kill_switch_state === 'on_memory_only') return '急停中（記憶體鎖定）'
+  if (account.kill_switch || account.kill_switch_state === 'on') return '急停中'
+  if (account.kill_switch_unknown || account.kill_switch_state === 'unknown') return '急停狀態未知'
+  return account.is_monitored_in_background ? '背景保護中' : null
+}
+
+// Single-account amounts are denominated in the account currency despite the _usd suffix.
+export function liveNetWorth(
+  global: Pick<GlobalLiveSummary, 'total_net_worth_usd' | 'total_net_worth_twd'> | null,
+  native: number, isLive: boolean, isTw: boolean, rate: number
+) {
+  const validRate = Number.isFinite(rate) && rate > 0
+  const usd = global ? global.total_net_worth_usd
+    : !isLive ? null : !isTw ? native : validRate ? native / rate : null
+  const twd = !global && isLive && isTw ? native
+    : global?.total_net_worth_twd ?? (usd != null && validRate ? usd * rate : null)
+  return { usd, twd }
+}
+
 export function formatMonitorStatusZh(status?: string | null): string {
   const s = (status ?? '').trim().toLowerCase()
   switch (s) {
@@ -55,12 +79,18 @@ export function resolveEffectiveFreeCash(opts: {
 }
 
 export function resolveVerifiedBrokerNetCash(
-  reconCash?: { status?: string; effective_broker_cash_usd?: number | null } | null
+  reconCash?: { status?: string; effective_broker_cash_usd?: number | null } | null,
+  reconciliation?: AccountReconciliation
 ): number | null {
-  if (!reconCash) return null
-  if (reconCash.status === 'unverified' || reconCash.status === 'unsupported') return null
+  if (!reconCash || reconciliationPending(reconciliation)) return null
+  if (reconCash.status === 'unverified' || reconCash.status === 'unavailable' || reconCash.status === 'unsupported') return null
   const v = reconCash.effective_broker_cash_usd
   return v != null && Number.isFinite(v) ? v : null
+}
+
+export function brokerCashForReview(report?: AccountReconciliation): number | null {
+  if (reconciliationPending(report) || report?.cash?.status === 'unsupported') return null
+  return report?.cash?.effective_broker_cash_usd ?? report?.cash?.broker_total_cash_usd ?? null
 }
 
 export function shouldShowDeficitAckShortcut(opts: {

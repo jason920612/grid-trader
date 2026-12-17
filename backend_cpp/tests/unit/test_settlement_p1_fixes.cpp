@@ -274,6 +274,8 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         resting_tr.broker_order_id = "0e89974d";
         resting_tr.symbol = "0050";
         resting_tr.action = core::Action::Buy;
+        resting_tr.has_action = true;
+        resting_tr.order_datetime_ms = tw.clock.now_utc_ms();
         resting_tr.status = broker::TradeStatus::Submitted;
         resting_tr.order_qty = core::Shares::of(36);
         tw.mock->statuses["0e89974d"] = resting_tr;
@@ -436,6 +438,11 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         // 2) PartiallyFilled with tentative_fill_price=true MUST block; tentative_fill_price=false MUST allow
         auto pf = mk_ord("ord-pf", "b-pf", core::OrderStatus::PartiallyFilled);
         pf.filled_quantity = core::Shares::of(20);
+        pf.fill_price = pf.limit_price;
+        pf.notional_usd = pf.cum_filled_value_usd = money("1700");
+        pf.booked_fee_usd = pf.fee_usd;
+        REQUIRE(tw_s.ledger->record_order_fill({"fill-pf", pf.id, pf.broker_order_id, pf.symbol, "BUY",
+            pf.filled_quantity, pf.filled_quantity, *pf.fill_price, pf.notional_usd, pf.booked_fee_usd, pf.created_at}));
         pf.tentative_fill_price = true;
         tw_s.ctx->db().save_order(pf);
         CHECK_THROWS_AS((void)engine::apply_verified_balance_sync(*tw_s.ctx, *bal, std::nullopt, true, true),
@@ -454,6 +461,8 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         pf_tr.broker_order_id = "b-pf";
         pf_tr.symbol = "0050";
         pf_tr.action = core::Action::Buy;
+        pf_tr.has_action = true;
+        pf_tr.order_datetime_ms = tw_s.clock.now_utc_ms();
         pf_tr.status = broker::TradeStatus::PartiallyFilled;
         pf_tr.order_qty = core::Shares::of(70);
         pf_tr.filled_qty = core::Shares::of(20);
@@ -462,7 +471,7 @@ TEST_CASE("TW T+2 midnight T=1 classification, 01:39 CST overnight bank debit, a
         tw_s.mock->all_trades.push_back(pf_tr);
         const auto ok_pf = engine::sync_broker_balance_to_pools(*tw_s.ctx);
         CHECK(ok_pf["ok"].get<bool>());
-        CHECK(tw_s.ctx->pools().broker_cash_usd == money("86596.00"));
+        CHECK(tw_s.ctx->pools().broker_cash_usd == money("84895.00"));  // 86,596 - (20 x 85 + 1) pending T+2
 
         // 5) CRO-P1-05 + AUD-P1-03: US prefunded live resting Submitted BUY blocks when settlements are unverified
         //    OR within the 90s post-fill propagation window, and SUCCEEDS with verified T+1 payables > 90s old!

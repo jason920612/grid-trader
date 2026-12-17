@@ -38,6 +38,7 @@ SellLeg submit_sell_leg(EngineContext& ctx, OrderGateway& gw, storage::BotConfig
     // P0-5: never more than the FREE shares (reservations, TW same-day lock, broker yd)
     const Shares free = free_bot_sell_shares(ctx, bot, {}, args.comp_id);
     Px limit = round_market_price(ctx, args.limit, bot.symbol, core::Round::Floor, true, core::Action::Sell);
+    if (args.price_floor && args.price_floor->is_positive()) limit = core::max_of(limit, *args.price_floor);
     const Shares qty = first_leg_qty(ctx, min_shares(leg_qty, free));
     d.quantity = qty;
     d.limit_price = limit;
@@ -75,7 +76,7 @@ SellLeg submit_sell_leg(EngineContext& ctx, OrderGateway& gw, storage::BotConfig
             p["bot_id"] = bot.id;
             p["symbol"] = bot.symbol;
             p["quantity"] = qty.count();
-            p["reason"] = bot.symbol + " 處置股賣出前預收券（reserve_stock）失敗，未送出賣單，稍後自動重試：" + rr.message;
+            p["reason"] = bot.symbol + " 處置股賣出前預收券失敗，未送出賣單，稍後自動重試：" + rr.message;
             EngineEvent ev = make_event("disposition_reserve_failed", std::move(p));
             emit_throttled(ctx, "reserve:" + bot.id, ev);
             r.out.kind = SubmitKind::Blocked;
@@ -93,6 +94,7 @@ SellLeg submit_sell_leg(EngineContext& ctx, OrderGateway& gw, storage::BotConfig
     in.exclude_comp_id = args.comp_id;
     if (!args.comp_id.empty()) in.ex.comp_ids.insert(args.comp_id);
     in.lock_leg = args.tier_index.has_value();
+    in.persist_pending = args.persist_pending;
     r.out = gw.submit(std::move(in));
     return r;
 }

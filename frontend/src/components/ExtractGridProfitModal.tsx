@@ -1,12 +1,7 @@
 import { useRef, useState } from 'react'
 import { ArrowDownToLine, CheckCircle2, X } from 'lucide-react'
-import {
-  api,
-  clearPendingOrderKey,
-  getOrCreatePendingOrderKey,
-  isDefiniteRejectionError,
-  markPendingOrderUnknown,
-} from '../api'
+import { api } from '../api'
+import { beginOrderSubmission } from '../utils/orderSubmissionGuard'
 import type { BotItem, BrokerType, CurrencyType } from '../types'
 import { fmtMoney } from '../utils/format'
 
@@ -49,26 +44,23 @@ export function ExtractGridProfitModal({
     }
     const sig = `extract|${accountId}|${bot.id}|${val.toFixed(2)}`
     const summaryLabel = `提取 ${bot.symbol} 網格套利 ${fmtMoney(val, currency)}`
-    const key = getOrCreatePendingOrderKey('bot', accountId, sig, 'cgext', summaryLabel)
+    const submission = beginOrderSubmission('bot', accountId, sig, 'cgext', summaryLabel)
     inFlightRef.current = true
     setSubmitting(true)
     setError('')
     try {
-      const res = await api.extractGridProfit(bot.id, val, key, accountId)
-      clearPendingOrderKey('bot', accountId, sig)
+      const res = await api.extractGridProfit(bot.id, val, submission.key, accountId)
+      submission.clear()
       await onExtracted(
         `已自 ${bot.name} 提取網格套利資金 ${fmtMoney(res.extracted_amount_usd, currency)} 至可安全轉出池！`
       )
       onClose()
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '提取失敗'
-      if (isDefiniteRejectionError(err)) {
-        clearPendingOrderKey('bot', accountId, sig)
-        setError(msg)
-      } else {
-        markPendingOrderUnknown('bot', accountId, sig, summaryLabel, msg, key)
-        setError(`⚠️ 提取結果不明（${msg}），重試將沿用原防重複鍵；建議先重新整理核對錢包餘額`)
-      }
+      const { message } = submission.fail(err,
+        `⚠️ 提取結果不明（${msg}），重試將沿用原防重複鍵。建議先重新整理核對錢包餘額`,
+        `${summaryLabel}結果仍不明，請先重新整理核對錢包餘額，切勿重複提取。`)
+      setError(message)
     } finally {
       inFlightRef.current = false
       setSubmitting(false)

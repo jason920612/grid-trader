@@ -334,7 +334,7 @@ private:
     }
 
     static HttpResponse busy_response() {
-        HttpResponse r = HttpResponse::detail(503, "伺服器忙碌中，請稍後再試");
+        auto r = HttpResponse::json(503, {{"detail", "伺服器忙碌中，請稍後再試"}, {"definitely_unsent", true}});
         r.set("retry-after", "1");
         return r;
     }

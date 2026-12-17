@@ -27,6 +27,8 @@
 
 namespace gt::engine {
 
+core::RejectCategory classify_order_rejection(std::string_view message, std::string_view error_code = {});
+
 class RejectBackoff {
 public:
     struct Entry {

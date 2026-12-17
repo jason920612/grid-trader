@@ -1,4 +1,6 @@
 // GridTrader route C - M4-B compensation queue management (see comp_queue.hpp).
+#include "engine/us_fee_timeline.hpp"
+#include "engine/tw_schedule.hpp"
 #include "engine/comp_queue.hpp"
 
 #include "engine/bot_rules.hpp"
@@ -9,8 +11,44 @@
 #include "engine/order_guards.hpp"
 #include "engine/spot_orders.hpp"
 #include "storage/codec_comp.hpp"
+#include <algorithm>
 
 namespace gt::engine {
+
+std::vector<storage::QueuedCompensationOrder> queued_stock_comps(EngineContext& ctx, const std::string& symbol) {
+    auto queued = ctx.db().list_compensation_orders(std::string("queued"));
+    std::erase_if(queued, [&](const auto& c) {
+        return c.custom_etf_id || c.source == storage::CompSource::CustomEtf || (!symbol.empty() && c.symbol != symbol);
+    });
+    std::sort(queued.begin(), queued.end(),
+              [](const auto& a, const auto& b) { return a.created_at != b.created_at ? a.created_at < b.created_at : a.id < b.id; });
+    return queued;
+}
+
+std::optional<Px> stock_comp_open_price(EngineContext& ctx, const storage::QueuedCompensationOrder& item,
+                                        const feeds::Quote& quote, const market::MarketSessionInfo& session) {
+    if (ctx.profile().tw() && session.is_preopen_auction) {
+        Px ref;
+        try {
+            ref = ctx.broker().get_reference_price(item.symbol).value_or(Px{});
+        } catch (const std::exception&) {
+            ref = Px{};
+        }
+        if (!ref.is_positive() && !ctx.profile().paper) return std::nullopt;
+        const auto price = ref.is_positive() ? ref : (quote.prev_close.is_positive() ? quote.prev_close : quote.price);
+        if (!price.is_positive() || quote.is_halted) return std::nullopt;
+        return price;
+    }
+    // Exits accept exit-grade quotes. Thin US prints only qualify for select RTH buys.
+    const bool buy_thin = item.source == storage::CompSource::Spot || item.cap_mode == storage::CapMode::BestOpen ||
+                          !item.rolled_order_ids.empty();
+    const bool tradable = item.action == core::Action::Sell
+        ? (quote_exit_tradable(ctx, quote, session) && us_exit_trigger_grade(ctx, quote, session))
+        : ((quote_tradable(ctx, quote, true) && us_trigger_grade(ctx, quote, session)) ||
+           (buy_thin && session.is_rth && us_thin_rth_tradable(ctx, quote, session)));
+    if (!tradable) return std::nullopt;
+    return quote.price;
+}
 
 storage::QueuedCompensationOrder enqueue_compensation(EngineContext& ctx, const CompRequest& req) {
     if (!req.quantity.is_positive()) throw EngineError("委託股數必須為大於 0 的整數");
@@ -39,7 +77,8 @@ storage::QueuedCompensationOrder enqueue_compensation(EngineContext& ctx, const 
     fa.tif = to_core_tif(tif);
     Money reserve_net;
     if (req.action == core::Action::Buy) {
-        const BuyReservations pre_res = buy_reservations(ctx, s, {}, true);
+        UsBuyBook us_book;
+        const BuyReservations pre_res = buy_reservations(ctx, s, {}, true, &us_book);
         fa.extra_monthly_volume = pre_res.open_buy_gross;
         reserve_net = buy_cash_reserve_net(ctx, req.quantity, unit, sym, fa, s);
         CashGateOptions go;
@@ -47,7 +86,8 @@ storage::QueuedCompensationOrder enqueue_compensation(EngineContext& ctx, const 
         go.notify_on_block = true;
         go.read_only = true;
         go.precomputed_reservations = pre_res;
-        const CashGateResult g = evaluate_buy_cash_gate(ctx, reserve_net, go);
+        const Money required = ctx.profile().tw() ? reserve_net : us_book.incremental(notional_2dp(unit, req.quantity), s);
+        const CashGateResult g = evaluate_buy_cash_gate(ctx, required, go);
         if (!g.allowed) throw GateBlocked(g.block_code.value_or(BlockCode::InsufficientCash), g.reason);
     }
     const bool manual = req.source == storage::CompSource::Spot || req.leg_type == storage::LegType::ManualBot;
@@ -84,12 +124,12 @@ storage::QueuedCompensationOrder enqueue_compensation(EngineContext& ctx, const 
     if (lmt && req.action == core::Action::Sell) c.min_sell_floor_price = unit;
     if (bot) c.slippage_limit_pct = bot->slippage_limit_pct;
     c.tif = tif;
+    c.scheduled_open_tw = scheduled_open(c, ctx.profile().tw(), ctx.now_ms(), sess.next_rth_exec_tw);
     c.reason = req.reason.empty() ? std::string(manual ? "手動" : "機器人") + (req.action == core::Action::Buy ? "買進" : "賣出") +
-                                        (ctx.profile().tw() ? "預約委託" : "預約開盤補償") + "（" + sess.next_rth_exec_tw + "）"
+                                        (ctx.profile().tw() ? "預約委託" : "預約開盤補償") + "（" + c.scheduled_open_tw + "）"
                                   : "[" + sess.label_zh + "] " + req.reason;
     c.note = req.note;
     c.queued_session = std::string(core::to_string(sess.session));
-    c.scheduled_open_tw = sess.next_rth_exec_tw;
     c.created_at = ctx.now_iso();
     c = ctx.db().save_compensation_order(c, ctx.now_iso());
     ctx.touch();

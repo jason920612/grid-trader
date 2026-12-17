@@ -237,10 +237,12 @@ TEST_CASE("P1-02: overnight Expired DAY BUY earmark isolated in BOTH verified & 
     echo.broker_order_id = "BRK-EXP-1";
     echo.symbol = "SPCX";
     echo.action = Action::Buy;
+    echo.has_action = true;
     echo.status = broker::TradeStatus::Submitted;
     echo.order_qty = Shares::of(60);
     echo.filled_qty = Shares::of(0);
     echo.limit_price = px("49.20");
+    echo.order_datetime_ms = ny("2026-12-14", 11, 0);
     e.mock->all_trades = {echo};
 
     // 1) Verified settlements mode: raw_tot already debited $4,838.77 (= $22,937.67), raw_avail earmarks $2,956.43 (= $19,981.24),
@@ -680,9 +682,11 @@ TEST_CASE("NEW-P1-01 & NEW-P1-02: trade-date future BUY + released expired echo 
         echo.broker_order_id = "BRK-EXP-REL";
         echo.symbol = "SPCX";
         echo.action = Action::Buy;
+        echo.has_action = true;
         echo.status = broker::TradeStatus::Submitted;
         echo.order_qty = Shares::of(60);
         echo.limit_price = px("49.20");
+        echo.order_datetime_ms = ny("2026-12-14", 11, 0);
         e.mock->all_trades = {echo};
 
         // Verified mode: raw_tot=$20,000, raw_avail=$15,994.00 ($4,000 * 1.0015 statutory BP earmark; expired echo
@@ -746,9 +750,11 @@ TEST_CASE("NEW-P1-01 & NEW-P1-02: trade-date future BUY + released expired echo 
         echo.broker_order_id = "BRK-EXP-3K";
         echo.symbol = "SPCX";
         echo.action = Action::Buy;
+        echo.has_action = true;
         echo.status = broker::TradeStatus::Submitted;
         echo.order_qty = Shares::of(60);
         echo.limit_price = px("50.00");
+        echo.order_datetime_ms = ny("2026-12-14", 11, 0);
         e.mock->all_trades = {echo};
 
         // Case A (unposted T-1 sell + HELD expired BUY): raw_tot=$10,000, raw_avail=$11,995.50 -> settled=$15,000.00!

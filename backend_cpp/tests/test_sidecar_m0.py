@@ -2772,5 +2772,209 @@ class LineCapTest(unittest.TestCase):
         self.assertEqual(json.loads(sc.outq.get_nowait().decode("ascii"))["method"], "evt.log")
 
 
+class UsSyntheticDealStrippingTest(unittest.TestCase):
+    def setUp(self):
+        self.broker = sc_mod.ShioajiBroker(StubSidecar())
+
+    def _us_trade(self, status="Filled", dq=40, avg="147.85", deals=()):
+        t = fake_trade(order_id="ord-spcx", deals=deals)
+        t.contract.code = "SPCX"
+        t.order.price = decimal.Decimal("147.85")
+        t.order.quantity = 40
+        t.status.status = status
+        t.status.order_quantity = 40
+        t.status.deal_quantity = dq
+        t.status.avg_price = decimal.Decimal(avg)
+        t.status.cancel_quantity = 0
+        return t
+
+    def test_us_strips_leaked_synthetic_deal_seq1_ts0_alongside_real_fills(self):
+        for syn_ts in (0.0, 0, "0", "-0.0", -0.0):
+            t = self._us_trade(
+                deals=[
+                    FakeDeal("1", decimal.Decimal("147.85"), 40, syn_ts),
+                    FakeDeal("r1", decimal.Decimal("147.85"), 40, 1797517927.433),
+                ]
+            )
+            w = self.broker._trade_to_wire(t, is_us=True)
+            self.assertEqual(w["status"], "Filled")
+            self.assertFalse(w.get("deal_data_anomaly"))
+            self.assertFalse(w.get("deal_conflict"))
+            self.assertFalse(w.get("price_conflict"))
+            self.assertEqual(w["priced_filled_qty"], "40")
+            self.assertEqual([d["seq"] for d in w["trade"]["status"]["deals"]], ["r1"])
+            assert_no_floats(self, w)
+
+        # P1-A: real seq="1" with missing/blank ts (None or "") MUST NOT be stripped as leaked ts=0 synthetic.
+        for missing_ts in (None, ""):
+            t_cum40 = self._us_trade(
+                dq=40,
+                deals=[
+                    FakeDeal("1", decimal.Decimal("147.85"), 10, missing_ts),
+                    FakeDeal("r1", decimal.Decimal("147.85"), 30, 1797517927.433),
+                ],
+            )
+            w_cum40 = self.broker._trade_to_wire(t_cum40, is_us=True)
+            self.assertEqual(w_cum40["status"], "Filled")
+            self.assertFalse(w_cum40.get("deal_data_anomaly"))
+            self.assertEqual([d["seq"] for d in w_cum40["trade"]["status"]["deals"]], ["1", "r1"])
+            t_cum30 = self._us_trade(
+                dq=30,
+                deals=[
+                    FakeDeal("1", decimal.Decimal("147.85"), 30, missing_ts),
+                    FakeDeal("r1", decimal.Decimal("147.85"), 30, 1797517927.433),
+                ],
+            )
+            t_cum30.order.quantity = t_cum30.status.order_quantity = 30
+            w_cum30 = self.broker._trade_to_wire(t_cum30, is_us=True)
+            self.assertEqual(w_cum30["status"], "Unknown")
+            self.assertTrue(w_cum30.get("deal_data_anomaly"))
+
+            # P1-NEW-01: partial-fill capacity (order_qty=100, dq=30/40) must apply the same rule!
+            for pf_deals in (
+                [FakeDeal("1", decimal.Decimal("147.85"), 30, missing_ts), FakeDeal("r1", decimal.Decimal("147.85"), 30, 1797517927.433)],
+                [FakeDeal("1", decimal.Decimal("147.85"), 30, missing_ts), FakeDeal("r1", decimal.Decimal("147.85"), 10, 1797517927.433)],
+            ):
+                t_part_bad = self._us_trade(status="PartFilled", dq=30, deals=pf_deals)
+                t_part_bad.order.quantity = t_part_bad.status.order_quantity = 100
+                w_part_bad = self.broker._trade_to_wire(t_part_bad, is_us=True)
+                self.assertEqual(w_part_bad["status"], "Unknown")
+                self.assertTrue(w_part_bad.get("deal_data_anomaly"))
+                self.assertEqual(w_part_bad["deal_quantity"], 30)
+
+            t_part_ok = self._us_trade(
+                status="PartFilled",
+                dq=40,
+                deals=[
+                    FakeDeal("1", decimal.Decimal("147.85"), 10, missing_ts),
+                    FakeDeal("r1", decimal.Decimal("147.85"), 30, 1797517927.433),
+                ],
+            )
+            t_part_ok.order.quantity = t_part_ok.status.order_quantity = 100
+            w_part_ok = self.broker._trade_to_wire(t_part_ok, is_us=True)
+            self.assertEqual(w_part_ok["status"], "PartFilled")
+            self.assertFalse(w_part_ok.get("deal_data_anomaly"))
+            self.assertEqual(w_part_ok["deal_quantity"], 40)
+            self.assertEqual(w_part_ok["priced_filled_qty"], "40")
+            self.assertEqual([d["seq"] for d in w_part_ok["trade"]["status"]["deals"]], ["1", "r1"])
+
+        # Partial stale synthetic deal + multi-fill real deals summing to explicit deal_quantity.
+        t_multi = self._us_trade(
+            avg="147.875",
+            deals=[
+                FakeDeal("1", decimal.Decimal("147.875"), 10, 0.0),
+                FakeDeal("r1", decimal.Decimal("147.8"), 10, 1797517927.100),
+                FakeDeal("r2", decimal.Decimal("147.9"), 30, "2026-12-17T14:32:07.433Z"),
+            ],
+        )
+        w_multi = self.broker._trade_to_wire(t_multi, is_us=True)
+        self.assertEqual(w_multi["status"], "Filled")
+        self.assertFalse(w_multi.get("deal_data_anomaly"))
+        self.assertFalse(w_multi.get("deal_conflict"))
+        self.assertEqual(w_multi["priced_filled_qty"], "40")
+        self.assertEqual((w_multi["deal_min_price"], w_multi["deal_max_price"]), ("147.8", "147.9"))
+        self.assertEqual([d["seq"] for d in w_multi["trade"]["status"]["deals"]], ["r1", "r2"])
+        assert_no_floats(self, w_multi)
+
+    def test_us_synthetic_strip_negative_boundaries_stay_strict(self):
+        # 1) TW must NEVER strip seq="1", ts=0.0 duplicates.
+        tw = self._us_trade(
+            dq=3,
+            avg="100",
+            deals=[
+                FakeDeal("1", decimal.Decimal("100"), 3, 0.0),
+                FakeDeal("r1", decimal.Decimal("100"), 3, 1797517927.433),
+            ],
+        )
+        tw.order.quantity = 3
+        tw.status.order_quantity = 3
+        w_tw = self.broker._trade_to_wire(tw, is_us=False)
+        self.assertTrue(w_tw["deal_data_anomaly"])
+        self.assertTrue(w_tw["deal_conflict"])
+        self.assertEqual(w_tw["status"], "Unknown")
+
+        # 2) Real duplicate with calendar ts > 0 or small non-zero ts must remain an anomaly.
+        for ts_val in (1797517927.1, 17):
+            dup = self._us_trade(
+                deals=[
+                    FakeDeal("1", decimal.Decimal("147.85"), 40, ts_val),
+                    FakeDeal("r1", decimal.Decimal("147.85"), 40, 1797517927.433),
+                ]
+            )
+            w_dup = self.broker._trade_to_wire(dup, is_us=True)
+            self.assertTrue(w_dup["deal_data_anomaly"])
+            self.assertTrue(w_dup["deal_conflict"])
+            self.assertEqual(w_dup["status"], "Unknown")
+
+        # 3) Real fills do not sum to deal_quantity -> must NOT strip.
+        short = self._us_trade(
+            dq=20,
+            deals=[
+                FakeDeal("1", decimal.Decimal("147.85"), 20, 0.0),
+                FakeDeal("r1", decimal.Decimal("147.85"), 15, 1797517927.433),
+            ],
+        )
+        short.order.quantity = short.status.order_quantity = 20
+        w_short = self.broker._trade_to_wire(short, is_us=True)
+        self.assertTrue(w_short["deal_data_anomaly"])
+        self.assertTrue(w_short["deal_conflict"])
+
+        # 4) Conflicting synthetic price vs avg_price -> must NOT strip.
+        bad_px = self._us_trade(
+            deals=[
+                FakeDeal("1", decimal.Decimal("140.00"), 40, 0.0),
+                FakeDeal("r1", decimal.Decimal("147.85"), 40, 1797517927.433),
+            ]
+        )
+        w_bad_px = self.broker._trade_to_wire(bad_px, is_us=True)
+        self.assertTrue(w_bad_px["deal_data_anomaly"])
+        self.assertTrue(w_bad_px["deal_conflict"])
+
+    def test_us_synthetic_strip_tri_state_and_timestamps(self):
+        # Codex P1-01 / P2-01: contradictory / unpriced / multi-synthetic payloads quarantine as Unknown+anomaly
+        unpriced_syn = self._us_trade(
+            deals=[
+                FakeDeal("1", decimal.Decimal("0"), 40, "-0.0"),
+                FakeDeal("r1", decimal.Decimal("147.85"), 40, "1.797517927433e9"),
+            ]
+        )
+        for bad_t in (
+            unpriced_syn,
+            self._us_trade(
+                deals=[
+                    FakeDeal("1", decimal.Decimal("147.85"), 40, -0.0),
+                    FakeDeal("1", decimal.Decimal("147.85"), 40, "-0.0"),
+                    FakeDeal("r1", decimal.Decimal("147.85"), 40, 1797517927.433),
+                ]
+            ),
+            self._us_trade(
+                status="Cancelled",
+                dq=20,
+                deals=[
+                    FakeDeal("1", decimal.Decimal("147.85"), 20, 0.0),
+                    FakeDeal("r1", decimal.Decimal("147.85"), 15, 1797517927.433),
+                ],
+            ),
+        ):
+            w_bad = self.broker._trade_to_wire(bad_t, is_us=True)
+            self.assertTrue(w_bad["deal_data_anomaly"])
+            self.assertTrue(w_bad["deal_conflict"])
+            self.assertEqual(w_bad["status"], "Unknown")
+
+        # Codex Timestamp Parity: -0.0 / "-0.0" synthetic stripped when real fill uses sci notation or fractional ms!
+        for real_ts in ("1.797517927433e9", "1797517927433.5", 1797517927433.5):
+            t_ok = self._us_trade(
+                deals=[
+                    FakeDeal("1", decimal.Decimal("147.85"), 40, "-0.0"),
+                    FakeDeal("r1", decimal.Decimal("147.85"), 40, real_ts),
+                ]
+            )
+            w_ok = self.broker._trade_to_wire(t_ok, is_us=True)
+            self.assertEqual(w_ok["status"], "Filled")
+            self.assertFalse(w_ok.get("deal_data_anomaly"))
+            self.assertEqual([d["seq"] for d in w_ok["trade"]["status"]["deals"]], ["r1"])
+            assert_no_floats(self, w_ok)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

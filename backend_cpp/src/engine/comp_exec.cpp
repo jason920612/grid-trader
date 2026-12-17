@@ -191,7 +191,7 @@ void settle(Pass& x, QueuedCompensationOrder& item, LegRun& run, Shares planned,
     }
     if (run.kind == SubmitKind::Rejected && !run.sent.is_positive()) {
         const auto cat = run.reject_category.value_or(core::RejectCategory::Other);
-        if (requeue_after_broker_reject(ctx, item, run.message, item.action, cat)) return;  // red-team P1-10
+        if (requeue_after_broker_reject(ctx, item, run.message, item.action, cat, is_protective_t3(item))) return;  // red-team P1-10
         close_row(x, item, CompStatus::Failed, "開盤" + act + "補償遭券商拒單：" + run.message, true);
         return;
     }

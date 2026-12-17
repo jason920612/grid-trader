@@ -49,11 +49,19 @@ bool check_sync_blockers(EngineContext& ctx, bool allow_paper_unhealthy, std::st
     if (has_blocking_post_snap(ctx, !prefunded && pol.allow_safe_buy, open_s.valid, &ps_detail))
         return fail(ps_detail);
     std::size_t blocking_open = 0;
+    std::size_t pending_ack = 0;
     for (const auto& o : open_s.valid) {
         const bool ok_side = o.action == core::Action::Sell ? pol.allow_safe_sell : pol.allow_safe_buy;
-        if (!ok_side || !is_tw_resting_order_safe(o)) ++blocking_open;
+        if (!ok_side || !is_tw_resting_order_safe(ctx, o)) {
+            ++blocking_open;
+            if (is_tw_resting_order_safe(o) && ctx.db().get_kv("pending_ack:" + o.id).has_value()) ++pending_ack;
+        }
     }
     if (blocking_open > 0 || reviews > 0) {
+        if (pending_ack > 0 && pending_ack == blocking_open && reviews == 0) {
+            return fail("尚有 " + std::to_string(pending_ack) +
+                        " 筆委託尚待券商正式確認收單，為防遲來成交雙重入帳暫不覆寫交割戶餘額；系統將於數秒後自動核對恢復");
+        }
         return fail("尚有 " + std::to_string(blocking_open) + " 筆在途掛單與 " + std::to_string(reviews) +
                     " 筆待核對委託，禁止此時覆寫交割戶餘額以免產生假購買力");
     }
@@ -601,6 +609,8 @@ CashReport build_cash_report(EngineContext& ctx, const storage::AppSettings& s, 
     rep.diff = ev.diff;
     rep.adjusted_diff = ev.adjusted;
     rep.local_expected = local_expected;
+    rep.mono_ms = ctx.mono_ms();
+    rep.utc_ms = ctx.now_ms();
     rep.json = base_report(ctx, pools, res.all, tol);
     rep.json["supported"] = true;
     rep.json["status"] = rep.status;

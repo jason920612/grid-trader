@@ -38,6 +38,12 @@ struct LiveQuote {
     bool valuation_stale{false};
 };
 
+struct CashInsufficientNotice {
+    std::string symbol;
+    core::Money required_net;
+    std::string reason;
+};
+
 struct DashboardLive {
     Json broker = Json::object();
     bool paper_broker{true};
@@ -53,6 +59,7 @@ struct DashboardLive {
     bool cash_block_active{false};
     bool reservation_degraded{false};
     std::string cash_block_reason;
+    std::vector<CashInsufficientNotice> cash_insufficient_orders;
     std::optional<core::Money> broker_available;
     std::optional<core::Money> effective_free;  // nullopt = the local free cash
     Json price_overrides = Json::object();

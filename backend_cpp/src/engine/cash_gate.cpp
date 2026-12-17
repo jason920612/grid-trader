@@ -44,17 +44,17 @@ void fail_cache(EngineContext& ctx, const std::optional<broker::BrokerAccountBal
 
 void prune_expired_blocked_requirements(EngineContext& ctx) {
     auto& st = ctx.cash_block();
-    if (st.blocked.empty()) return;
+    if (st.blocked.empty() && st.insufficient.empty()) return;
+    const bool had_acct = !st.blocked.empty() || st.active;
+    const bool had_any = had_acct || !st.insufficient.empty();
     const std::int64_t now_m = ctx.mono_ms();
-    for (auto it = st.blocked.begin(); it != st.blocked.end();) {
-        it = (now_m - it->second.updated_mono_ms) < 120'000 ? std::next(it) : st.blocked.erase(it);
+    for (auto* m : {&st.blocked, &st.insufficient}) {
+        for (auto it = m->begin(); it != m->end();) it = (now_m - it->second.updated_mono_ms) < 120'000 ? std::next(it) : m->erase(it);
     }
-    if (!st.blocked.empty() || !st.active) return;
-    st.active = false;
-    st.last_reason.clear();
+    if (had_acct && st.blocked.empty()) { st.active = false; st.last_reason.clear(); }
+    if (!had_any || !st.blocked.empty() || !st.insufficient.empty()) return;
     Json p = Json::object();
-    p["reason"] = "先前攔截的買進需求已逾時且未再觸發（尚未重新確認" + std::string(ctx.profile().pool_zh()) +
-                  "餘額；下次買進前仍會執行防違約檢查）。";
+    p["reason"] = "先前攔截的買進需求已逾時且未再觸發（尚未重新確認" + std::string(ctx.profile().pool_zh()) + "餘額；下次買進前仍會執行防違約檢查）。";
     const EngineEvent ev = make_event("buy_cash_block_expired", std::move(p));
     const bool push = st.alert_notified;
     st.alert_notified = false;
@@ -65,10 +65,7 @@ void prune_expired_blocked_requirements(EngineContext& ctx) {
 void flush_pending_cash_recovery(EngineContext& ctx) {
     auto& st = ctx.cash_block();
     if (!st.pending_recovery) return;
-    if (st.active) {
-        st.pending_recovery.reset();
-        return;
-    }
+    if (st.active) { st.pending_recovery.reset(); return; }
     const std::int64_t now_m = ctx.mono_ms();
     if (st.last_recovery_alert_mono && now_m - *st.last_recovery_alert_mono < 60'000) return;
     const EngineEvent ev = *st.pending_recovery;
@@ -80,6 +77,45 @@ void flush_pending_cash_recovery(EngineContext& ctx) {
 }
 
 }  // namespace
+
+std::optional<ComputedBalanceEnv> compute_bounds_for_balance(
+    EngineContext& ctx, const storage::AppSettings& s, const broker::BrokerAccountBalance& bal,
+    Money local_free, Money local_expected_total, Money skimmed, const BuyReservations& res,
+    const ReservationExclusions& ex, Money tol, bool using_settlement_fallback, bool read_only,
+    std::optional<Money> precomputed_sell_fills, std::optional<Money> precomputed_buy_fills) {
+    const AccountProfile& prof = ctx.profile();
+    const bool tw_un = !bal.buy_settlements_prefunded && ctx.market() == core::Market::TW && !prof.paper && !prof.simulated_cash;
+    const bool us_pf_on = bal.buy_settlements_prefunded || (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash);
+    Money r_buy = precomputed_buy_fills.value_or(Money{}), r_sell = precomputed_sell_fills.value_or(Money{});
+    std::optional<TwCombinedPayable> tw_p;
+    std::optional<PrefundedSettlementInputs> us_pf;
+    try {
+        if (!precomputed_buy_fills || !precomputed_sell_fills) {
+            const auto rec = recent_unsettled_fill_cashflows(ctx);
+            r_buy = rec.first; r_sell = rec.second;
+        }
+        if (tw_un) tw_p = tw_combined_payable(ctx, bal, r2(mmax(bal.pending_payable, mmax(-r2(bal.pending_settlement), Money{}))));
+        if (us_pf_on) us_pf = prefunded_settlement_inputs(ctx, bal);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    const bool use_us = bal.buy_settlements_prefunded && us_pf.has_value();
+    const auto pf_pay = use_us ? std::optional<Money>(us_pf->payable) : std::nullopt;
+    const auto pf_recv = use_us ? std::optional<Money>(us_pf->receivable) : std::nullopt;
+    const Money pf_t0_recv = use_us ? us_pf->t0_receivable : Money{};
+    const Money unp = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
+    const Money stale_bp = us_verified_stale_expired_buy_earmark(
+        ctx, s, bal, res.broker_open, r2(pf_recv.value_or(Money{}) + pf_t0_recv + unp));
+    LiveBalanceBounds bnd = compute_live_balance_bounds(
+        bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed, use_us ? us_pf->recent_buy_fills : r_buy,
+        r_sell, tw_p, us_pf ? us_pf->unposted_sell : std::nullopt, us_prefunded_bp_earmark_headroom(ctx, s, ex),
+        res.broker_open, pf_pay, stale_bp, pf_recv, pf_t0_recv, use_us ? us_pf->future_payable : Money{},
+        use_us ? us_pf->future_local_buy : Money{}, res.tw_overlap);
+    const Money vpay = pf_pay ? *pf_pay : bnd.effective_payable;
+    auto err = validate_balance_maintenance_or_fallback_hold(
+        ctx, s, bal, local_expected_total, vpay, bnd.effective_payable, unp, ex, res, tol, using_settlement_fallback, read_only);
+    return ComputedBalanceEnv{std::move(bnd), std::move(err)};
+}
 
 bool supports_live_balance_check(EngineContext& ctx) {
     if (ctx.profile().simulated_cash) return false;
@@ -463,6 +499,7 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
         g.reason = std::move(reason);
         g.blocked_only_by_bot_reserve = only_bot_res;
         if (opt.notify_on_block && !only_bot_res) emit_buy_cash_blocked_throttled(ctx, opt.symbol, g.reason, code, req_net);
+        if (!opt.read_only && code == BlockCode::InsufficientCash) maybe_emit_buy_cash_recovered(ctx, g, "");
         return g;
     };
     if (opt.reserve_active_bots && (s.protect_active_bot_reserve || opt.read_only)) {
@@ -557,48 +594,22 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
     const Money tw_fee_hr = ctx.market() == core::Market::TW ? tw_unabsorbed_fee_rebate_headroom(ctx, s, &*bal) : Money{};
     const Money hard_lock_tol = r2(mmax(mmax(tol, floor_min), mul_frac_2dp(local_expected_total, 1, 1000)) + tw_fee_hr);
     std::pair<Money, Money> recent;
-    std::optional<TwCombinedPayable> tw_p;
-    const auto compute_tw_p = [&](const broker::BrokerAccountBalance& b) -> std::optional<TwCombinedPayable> {
-        if (b.buy_settlements_prefunded || ctx.market() != core::Market::TW || prof.paper || prof.simulated_cash) {
-            return std::nullopt;
-        }
-        const Money pay = r2(mmax(b.pending_payable, mmax(-r2(b.pending_settlement), Money{})));
-        return tw_combined_payable(ctx, b, pay);
-    };
-    const auto compute_us_pf = [&](const broker::BrokerAccountBalance& b) -> std::optional<PrefundedSettlementInputs> {
-        if (!b.buy_settlements_prefunded && (ctx.market() != core::Market::US || prof.paper || prof.simulated_cash)) {
-            return std::nullopt;
-        }
-        return prefunded_settlement_inputs(ctx, b);
-    };
-    std::optional<PrefundedSettlementInputs> us_pf;
     try {
         recent = recent_unsettled_fill_cashflows(ctx);
-        tw_p = compute_tw_p(*bal);
-        us_pf = compute_us_pf(*bal);
     } catch (const std::exception&) {
         return unavailable("防違約安全閘門：無法讀取近期成交明細以驗證 " + settle +
                            " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
     }
-    const Money bp_headroom = us_prefunded_bp_earmark_headroom(ctx, s, opt.ex);
-    const Money pf_buy = (bal->buy_settlements_prefunded && us_pf) ? us_pf->recent_buy_fills : recent.first;
-    const std::optional<Money> pf_pay = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->payable) : std::nullopt;
-    const std::optional<Money> pf_recv = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->receivable) : std::nullopt;
-    const Money pf_t0_recv = (bal->buy_settlements_prefunded && us_pf) ? us_pf->t0_receivable : Money{};
-    const Money pf_fut_pay = (bal->buy_settlements_prefunded && us_pf) ? us_pf->future_payable : Money{};
-    const Money pf_fut_loc = (bal->buy_settlements_prefunded && us_pf) ? us_pf->future_local_buy : Money{};
-    const Money unp = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
-    const Money stale_bp = us_verified_stale_expired_buy_earmark(
-        ctx, s, *bal, res.broker_open, r2(pf_recv.value_or(Money{}) + pf_t0_recv + unp));
-    LiveBalanceBounds bnd = compute_live_balance_bounds(
-        *bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed, pf_buy, recent.second, tw_p,
-        us_pf ? us_pf->unposted_sell : std::nullopt, bp_headroom, res.broker_open, pf_pay, stale_bp, pf_recv,
-        pf_t0_recv, pf_fut_pay, pf_fut_loc, res.tw_overlap);
-    const Money vpay = pf_pay ? *pf_pay : bnd.effective_payable;
-    if (const auto err = validate_balance_maintenance_or_fallback_hold(
-            ctx, s, *bal, local_expected_total, vpay, bnd.effective_payable, unp, opt.ex, res, tol, using_settlement_fallback, opt.read_only)) {
-        return unavailable("防違約安全閘門：" + *err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
+    auto env = compute_bounds_for_balance(ctx, s, *bal, local_free, local_expected_total, skimmed, res, opt.ex, tol,
+                                          using_settlement_fallback, opt.read_only, recent.second, recent.first);
+    if (!env) {
+        return unavailable("防違約安全閘門：無法讀取近期成交明細以驗證 " + settle +
+                           " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
     }
+    if (env->maint_err) {
+        return unavailable("防違約安全閘門：" + *env->maint_err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
+    }
+    LiveBalanceBounds bnd = std::move(env->bounds);
     bool deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
     Money prot_eff = r2(mmax(bnd.effective_free - bot_res, Money{}));
     if (!opt.read_only && src == "cached" && (deficit || (prot_eff < eff_required && eff_required <= prot_local))) {
@@ -630,32 +641,16 @@ CashGateResult evaluate_buy_cash_gate(EngineContext& ctx, Money required_net, co
             local_free = r2(mmax(pools.broker_cash_usd - res.all, Money{}));
             prot_local = r2(mmax(local_free - bot_res, Money{}));
             if (res.unpriced_buys > 0) return unpriced(res, prot_local);
-            try {
-                tw_p = compute_tw_p(*bal);
-                us_pf = compute_us_pf(*bal);
-            } catch (const std::exception&) {
+            auto env2 = compute_bounds_for_balance(ctx, s, *bal, local_free, local_expected_total, skimmed, res, opt.ex,
+                                                   tol, using_settlement_fallback, false, recent.second);
+            if (!env2) {
                 return unavailable("防違約安全閘門：重查後無法讀取近期成交明細以驗證 " + settle +
                                    " 應付款，為防止違約交割已暫停買進（待資料庫恢復後自動解除，賣出與停利不受影響）");
             }
-            const Money fresh_bp = us_prefunded_bp_earmark_headroom(ctx, s, opt.ex);
-            const Money f_buy = (bal->buy_settlements_prefunded && us_pf) ? us_pf->recent_buy_fills : recent.first;
-            const std::optional<Money> f_pay = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->payable) : std::nullopt;
-            const std::optional<Money> f_recv = (bal->buy_settlements_prefunded && us_pf) ? std::optional<Money>(us_pf->receivable) : std::nullopt;
-            const Money f_t0_recv = (bal->buy_settlements_prefunded && us_pf) ? us_pf->t0_receivable : Money{};
-            const Money f_fut_pay = (bal->buy_settlements_prefunded && us_pf) ? us_pf->future_payable : Money{};
-            const Money f_fut_loc = (bal->buy_settlements_prefunded && us_pf) ? us_pf->future_local_buy : Money{};
-            const Money unp2 = us_pf && us_pf->unposted_sell ? *us_pf->unposted_sell : Money{};
-            const Money fresh_stale = us_verified_stale_expired_buy_earmark(
-                ctx, s, *bal, res.broker_open, r2(f_recv.value_or(Money{}) + f_t0_recv + unp2));
-            bnd = compute_live_balance_bounds(*bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed,
-                                              f_buy, recent.second, tw_p, us_pf ? us_pf->unposted_sell : std::nullopt,
-                                              fresh_bp, res.broker_open, f_pay, fresh_stale, f_recv, f_t0_recv,
-                                              f_fut_pay, f_fut_loc, res.tw_overlap);
-            const Money vpay2 = f_pay ? *f_pay : bnd.effective_payable;
-            if (const auto err = validate_balance_maintenance_or_fallback_hold(
-                    ctx, s, *bal, local_expected_total, vpay2, bnd.effective_payable, unp2, opt.ex, res, tol, using_settlement_fallback, false)) {
-                return unavailable("防違約安全閘門：" + *err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
+            if (env2->maint_err) {
+                return unavailable("防違約安全閘門：" + *env2->maint_err + "，已暫停買進（待查詢恢復或查核通過後自動解除）");
             }
+            bnd = std::move(env2->bounds);
             deficit = s.block_buy_on_cash_mismatch && bnd.cash_diff < -hard_lock_tol;
             prot_eff = r2(mmax(bnd.effective_free - bot_res, Money{}));
         }
@@ -701,9 +696,15 @@ void emit_buy_cash_blocked_throttled(EngineContext& ctx, const std::string& symb
     const std::string key = sym_key(symbol);
     const std::string code_s(to_string(code));
     const std::int64_t now_m = ctx.mono_ms();
-    st.blocked[key] = CashBlockState::Requirement{r2(mmax(required_net, Money{})), code_s, now_m};
-    st.active = true;
-    st.last_reason = reason;
+    const CashBlockState::Requirement req{r2(mmax(required_net, Money{})), code_s, now_m, reason};
+    // D11-P1-1: Single-order InsufficientCash only emits a non-blocking notice; NEVER freeze global free cash.
+    if (code == BlockCode::InsufficientCash) {
+        st.insufficient[key] = req;
+    } else {
+        st.blocked[key] = req;
+        st.active = true;
+        st.last_reason = reason;
+    }
     st.pending_recovery.reset();
     const std::string alert_key = key + ":" + code_s;
     const auto it = st.last_alert_mono.find(alert_key);
@@ -719,25 +720,36 @@ void emit_buy_cash_blocked_throttled(EngineContext& ctx, const std::string& symb
 
 void maybe_emit_buy_cash_recovered(EngineContext& ctx, const CashGateResult& gate, const std::string& symbol) {
     prune_expired_blocked_requirements(ctx);
-    if (!gate.allowed) {
-        flush_pending_cash_recovery(ctx);
-        return;
-    }
     auto& st = ctx.cash_block();
-    if (!st.active) {
-        flush_pending_cash_recovery(ctx);
-        return;
-    }
+    const bool acct_ok = gate.allowed || gate.block_code == BlockCode::InsufficientCash;
+    if (!acct_ok || !st.has_any()) { flush_pending_cash_recovery(ctx); return; }
     const std::string key(core::text::py_strip(core::text::ascii_upper(symbol)));
-    for (auto it = st.blocked.begin(); it != st.blocked.end();) {
-        const bool satisfied = (!key.empty() && it->first == key) ||
-                               with_pct_2dp(it->second.required_net, gate.buffer_pct) <= gate.effective_free;
-        it = satisfied ? st.blocked.erase(it) : std::next(it);
+    const AccountProfile& prof = ctx.profile();
+    const std::string cur(prof.cur()), ccy_zh(prof.ccy_zh());
+    const auto prune_insuff = [&](auto& m) {
+        for (auto it = m.begin(); it != m.end();) {
+            const bool hit = (!key.empty() && it->first == key) ||
+                             with_pct_2dp(it->second.required_net, gate.buffer_pct) <= gate.effective_free;
+            it = hit ? m.erase(it) : std::next(it);
+        }
+    };
+    // Account-level lock is resolved: drop all st.blocked, demoting still-unaffordable items to non-blocking insufficient.
+    for (auto& [k, req] : st.blocked) {
+        const bool ok_now = (!key.empty() && k == key) || with_pct_2dp(req.required_net, gate.buffer_pct) <= gate.effective_free;
+        if (!ok_now && !st.insufficient.contains(k)) {
+            const std::string rsn = (!gate.reason.empty() && (k == key || st.blocked.size() == 1))
+                ? gate.reason
+                : ("單筆買進金額超出目前可用" + ccy_zh + "（需 " + cur + fmt2(req.required_net) + "，有效可用 " + cur +
+                   fmt2(gate.effective_free) + "）");
+            st.insufficient.emplace(k, CashBlockState::Requirement{req.required_net, "insufficient_cash", req.updated_mono_ms, rsn});
+        }
     }
-    if (!st.blocked.empty()) return;
+    st.blocked.clear();
     st.active = false;
     st.last_reason.clear();
-    const AccountProfile& prof = ctx.profile();
+    if (gate.allowed) prune_insuff(st.insufficient);
+    else if (!key.empty()) st.insufficient.erase(key);
+    if (!st.insufficient.empty()) return;
     Json p = Json::object();
     p["effective_free_cash_usd"] = money_json(gate.effective_free);
     p["reason"] = prof.tw() ? std::string(prof.pool_zh()) + "有效可用台幣已恢復至 NT$" + fmt0(gate.effective_free) +
@@ -760,16 +772,15 @@ void maybe_emit_buy_cash_recovered(EngineContext& ctx, const CashGateResult& gat
 void check_cash_block_recovery_after_pool_change(EngineContext& ctx) {
     prune_expired_blocked_requirements(ctx);
     auto& st = ctx.cash_block();
-    if (!st.active) {
-        flush_pending_cash_recovery(ctx);
-        return;
-    }
+    if (!st.has_any()) { flush_pending_cash_recovery(ctx); return; }
     Money max_req;
-    for (const auto& [k, v] : st.blocked) max_req = mmax(max_req, v.required_net);
+    for (const auto* m : {&st.blocked, &st.insufficient}) {
+        for (const auto& [k, v] : *m) max_req = mmax(max_req, v.required_net);
+    }
     CashGateOptions o;
     o.read_only = true;
     const CashGateResult g = evaluate_buy_cash_gate(ctx, max_req, o);
-    if (g.allowed) maybe_emit_buy_cash_recovered(ctx, g, "");
+    if (g.allowed || g.block_code == BlockCode::InsufficientCash) maybe_emit_buy_cash_recovered(ctx, g, "");
 }
 
 void notify_local_buy_reservation_released(EngineContext& ctx) noexcept {

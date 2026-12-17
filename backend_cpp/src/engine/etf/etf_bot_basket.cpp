@@ -324,6 +324,8 @@ bool permanent_leg_rejection(const storage::OrderRecord& order) {
     policy.action = order.action;
     policy.leg_type = order.leg_type.value_or(storage::LegType::ManualBot);
     policy.leg_index = order.leg_index;
+    policy.is_trailing_stop =
+        (policy.leg_type == storage::LegType::TpTier && policy.leg_index == 3 && order.action == core::Action::Sell);
     return !rejection_retry_delay(policy, *order.reject_category, true);
 }
 
@@ -335,7 +337,8 @@ bool halt_rejected_leg(storage::BotConfig& bot, const storage::OrderRecord& orde
         if (b.basket_id() != order.etf_basket_id || b.action() != order.action) continue;
         for (auto& leg : b.legs()) {
             if (leg.symbol != order.symbol) continue;
-            leg.halt_reason = kHaltRejectPermanent;
+            // V-P1-08: Tier-3 trailing stop must never be halted permanently.
+            leg.halt_reason = b.is_t3() ? kHaltSelling : kHaltRejectPermanent;
             return true;
         }
     }
@@ -353,7 +356,7 @@ void note_leg_failure(EngineContext& ctx, const storage::OrderRecord& order, con
     const bool count_attempt = !b->is_t3() && market::is_counting_rejection(cat);
     for (auto& l : b->legs()) {
         if (l.symbol != order.symbol) continue;
-        if (permanent_leg_rejection(order)) l.halt_reason = kHaltRejectPermanent;
+        if (permanent_leg_rejection(order)) l.halt_reason = b->is_t3() ? kHaltSelling : kHaltRejectPermanent;
         if (count_attempt) ++l.attempts;
         l.last_error = utf8_prefix(lbl + (message.empty() ? "券商拒單" : message), 160);
     }

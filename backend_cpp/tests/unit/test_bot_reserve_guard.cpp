@@ -373,11 +373,13 @@ TEST_CASE("CRO-P1-04 & CRO-P2-02: BestOpen reprice trims against bot reserve ins
     CHECK(g_bot_only.blocked_only_by_bot_reserve);
     CHECK_FALSE(e.ctx->cash_block().active);
 
-    // Genuine cash shortage ($120k > $100k raw) DOES activate global cash_block.
+    // D11-P1-1: Single-order InsufficientCash ($120k > $100k raw) notifies per-order shortage cleanly WITHOUT
+    // poisoning global cash_block_active (the account still has healthy $100k verified free cash).
     const auto g_real = engine::evaluate_buy_cash_gate(*e.ctx, money("120000"), go);
     CHECK_FALSE(g_real.allowed);
     CHECK_FALSE(g_real.blocked_only_by_bot_reserve);
-    CHECK(e.ctx->cash_block().active);
+    CHECK_FALSE(e.ctx->cash_block().active);
+    CHECK(e.ctx->cash_block().insufficient.count("NVDA") == 1);
     e.ctx->cash_block() = engine::CashBlockState{};
 
     // CRO-P1-04: BestOpen cancelled Spot BUY (200 sh @ $99.50) reprices after gap up to $101 ($20.3k > ~$20k protected):

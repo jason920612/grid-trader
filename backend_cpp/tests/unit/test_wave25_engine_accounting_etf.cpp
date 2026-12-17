@@ -452,8 +452,17 @@ TEST_CASE("R23-P1-09 same-quantity formal executions straddle another US order a
         if (scenario == 6) u.exact_cum_gross = money("201");
         if (scenario == 7) e.ledger->delete_kv("fill_us_fee_settings:" + old.id);
         (void)engine::process_single_order_update(*e.ctx, u);
+        if (scenario == 1) {
+            // A partly dated report confirms the price but moves no fee. The missing time then reprices the month.
+            CHECK(e.current(a).status == OrderStatus::Filled);
+            CHECK_FALSE(e.current(a).tentative_fill_price);
+            CHECK(e.current(b).booked_fee_usd == money("0.02"));
+            CHECK(e.cash() == before);
+            u.deals.front().ts_utc_ms = now + 3000;
+            (void)engine::process_single_order_update(*e.ctx, u);
+        }
         const auto rows = e.ledger->list_order_fills(a.id);
-        if (scenario == 1 || scenario == 3 || scenario >= 5) {
+        if (scenario == 3 || scenario >= 5) {
             CHECK(e.current(a).status == OrderStatus::NeedsReview);
             REQUIRE(rows.size() == 1);
             CHECK(rows.front().created_at == old.created_at);

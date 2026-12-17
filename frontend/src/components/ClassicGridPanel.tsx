@@ -844,21 +844,23 @@ export function ClassicGridPanel({
           min={0}
           max={100}
           value={sliderPct}
+          disabled={cashBlockActive || freeCash <= 0}
           onChange={(e) => {
             const p = Number(e.target.value)
             if (freeCash > 0) setBudgetStr(String(Math.floor((freeCash * p) / 100)))
           }}
-          className="h-1.5 w-full cursor-pointer accent-[#F96A24]"
+          className="h-1.5 w-full cursor-pointer accent-[#F96A24] disabled:cursor-not-allowed disabled:opacity-45"
         />
         <div className="grid grid-cols-5 gap-1 text-center font-mono-num text-[10px]">
           {[0, 25, 50, 75, 100].map((pct) => (
             <button
               key={pct}
               type="button"
+              disabled={cashBlockActive || freeCash <= 0}
               onClick={() => {
                 if (freeCash > 0) setBudgetStr(String(Math.floor((freeCash * pct) / 100)))
               }}
-              className="rounded bg-[#16181D] py-0.5 text-[#848E9C] hover:bg-[#22252C] hover:text-white"
+              className="rounded bg-[#16181D] py-0.5 text-[#848E9C] hover:bg-[#22252C] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
             >
               {pct}%
             </button>

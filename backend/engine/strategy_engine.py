@@ -216,6 +216,8 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
         self._pending_cash_recovery_event: Optional[dict[str, Any]] = None
         # sym_key -> (required_net_usd, block_code, updated_monotonic_ts)
         self._blocked_buy_requirements: dict[str, tuple[float, str, float]] = {}
+        # sym_key -> (required_net_usd, block_code, updated_monotonic_ts, reason) for per-order InsufficientCash
+        self._insufficient_buy_requirements: dict[str, tuple[float, str, float, str]] = {}
         self._cash_block_active: bool = False
         self._cash_block_alert_notified: bool = False
         self._last_cash_block_reason: str = ""
@@ -1206,6 +1208,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                 self._cash_block_alert_notified = False
                 self._last_cash_block_reason = ""
                 self._blocked_buy_requirements.clear()
+                self._insufficient_buy_requirements.clear()
                 self._last_cash_block_alert_mono.clear()
                 self._last_cash_recovery_alert_mono = 0.0
                 self._pending_cash_recovery_event = None
@@ -1374,6 +1377,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                 self._cash_block_alert_notified = False
                 self._last_cash_block_reason = ""
                 self._blocked_buy_requirements.clear()
+                self._insufficient_buy_requirements.clear()
                 self._last_cash_block_alert_mono.clear()
                 self._last_cash_recovery_alert_mono = 0.0
                 self._pending_cash_recovery_event = None
@@ -3129,6 +3133,10 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
         hard_lock_tol = max(tol, 25.0, round(local_exp * 0.001, 2))
         return diff_usd < -hard_lock_tol
 
+    def _has_cash_block_state(self) -> bool:
+        """Any account-level block or per-order insufficient-cash notice (C++ `CashBlockState::has_any`)."""
+        return bool(self._cash_block_active or self._blocked_buy_requirements or self._insufficient_buy_requirements)
+
     def _prune_expired_blocked_requirements(self, ttl_sec: float = 120.0) -> None:
         """R2 P2-C / R3 P3-2 / R4 P3-1: Expire stale blocked BUY requirements not refreshed within 2 minutes.
         - Emits a neutral `buy_cash_block_expired` event (NEVER `buy_cash_recovered`, since funds/API were NOT
@@ -3140,7 +3148,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
         emit_ev: Optional[dict[str, Any]] = None
         push_tg = False
         with self._bal_cache_lock:
-            if not self._blocked_buy_requirements:
+            if not self._blocked_buy_requirements and not self._insufficient_buy_requirements:
                 return
             fresh: dict[str, tuple[float, str, float]] = {
                 k: v
@@ -3148,9 +3156,15 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                 if (now_m - v[2]) < ttl_sec
             }
             self._blocked_buy_requirements = fresh
-            if not fresh and self._cash_block_active:
+            self._insufficient_buy_requirements = {
+                k: v
+                for k, v in self._insufficient_buy_requirements.items()
+                if (now_m - v[2]) < ttl_sec
+            }
+            if not fresh:
                 self._cash_block_active = False
                 self._last_cash_block_reason = ""
+            if not self._has_cash_block_state():
                 emit_ev = {
                     "event": "buy_cash_block_expired",
                     "reason": f"先前攔截的買進需求已逾時且未再觸發（尚未重新確認{self._pool_zh()}餘額；下次買進前仍會執行防違約檢查）。",
@@ -3202,9 +3216,12 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
         }
         should_notify = False
         with self._bal_cache_lock:
-            self._blocked_buy_requirements[sym_key] = (req_amt, block_code, now_m)
-            self._cash_block_active = True
-            self._last_cash_block_reason = reason
+            if block_code == "insufficient_cash":
+                self._insufficient_buy_requirements[sym_key] = (req_amt, block_code, now_m, reason)
+            else:
+                self._blocked_buy_requirements[sym_key] = (req_amt, block_code, now_m)
+                self._cash_block_active = True
+                self._last_cash_block_reason = reason
             # New block cancels any deferred recovery notice
             self._pending_cash_recovery_event = None
             key = f"{sym_key}:{block_code}"
@@ -3227,7 +3244,8 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
         If recovery is temporarily throttled (60s), preserve block throttle and queue recovery for flush!
         """
         self._prune_expired_blocked_requirements()
-        if not gate.get("allowed"):
+        acct_ok = bool(gate.get("allowed")) or gate.get("block_code") == "insufficient_cash"
+        if not acct_ok:
             self._flush_pending_cash_recovery()
             return
         eff_free = float(gate.get("effective_free_cash_usd") or 0.0)
@@ -3237,23 +3255,29 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
         emit_ev: Optional[dict[str, Any]] = None
         should_flush = False
         with self._bal_cache_lock:
-            if not self._cash_block_active:
+            if not self._has_cash_block_state():
                 should_flush = True
             else:
-                remaining_blocked: dict[str, tuple[float, str, float]] = {}
-                for k, (req_amt, b_code, ts_m) in list(self._blocked_buy_requirements.items()):
-                    eff_need = round(req_amt * (1.0 + buf_pct / 100.0), 2)
+                def settled(key: str, req_amt: float) -> bool:
                     # R2 P2-C: Any successful BUY for this symbol clears its blocked requirement (even if price dropped!)
-                    if sym_key and k == sym_key:
-                        continue
-                    if eff_need <= eff_free + 1e-6:
-                        continue
-                    remaining_blocked[k] = (req_amt, b_code, ts_m)
+                    return bool(sym_key and key == sym_key) or (
+                        round(req_amt * (1.0 + buf_pct / 100.0), 2) <= eff_free + 1e-6
+                    )
 
-                self._blocked_buy_requirements = remaining_blocked
-                if not remaining_blocked:
-                    self._cash_block_active = False
-                    self._last_cash_block_reason = ""
+                # P1-F: The account-level lock is resolved. Orders still out of reach become per-order notices.
+                cur, ccy_zh = self._cur(), "台幣" if self.currency == "TWD" else "美元"
+                for k, (req_amt, _, ts_m) in self._blocked_buy_requirements.items():
+                    if not settled(k, req_amt):
+                        rsn = f"單筆買進金額超出目前可用{ccy_zh}（需 {cur}{req_amt:,.2f}，有效可用 {cur}{eff_free:,.2f}）"
+                        self._insufficient_buy_requirements.setdefault(k, (req_amt, "insufficient_cash", ts_m, rsn))
+                if gate.get("allowed"):
+                    self._insufficient_buy_requirements = {
+                        k: v for k, v in self._insufficient_buy_requirements.items() if not settled(k, v[0])
+                    }
+                self._blocked_buy_requirements = {}
+                self._cash_block_active = False
+                self._last_cash_block_reason = ""
+                if not self._insufficient_buy_requirements:
                     ev = {
                         "event": "buy_cash_recovered",
                         "effective_free_cash_usd": eff_free,
@@ -3287,8 +3311,11 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
         """P3-4 / R2 P2-C / R3 P3-2: Re-evaluate active block banner after pool/sync/reconcile changes."""
         self._prune_expired_blocked_requirements()
         with self._bal_cache_lock:
-            is_active = bool(self._cash_block_active)
-            max_req = max((amt for amt, _, _ in self._blocked_buy_requirements.values()), default=0.0)
+            is_active = self._has_cash_block_state()
+            max_req = max(
+                (v[0] for m in (self._blocked_buy_requirements, self._insufficient_buy_requirements) for v in m.values()),
+                default=0.0,
+            )
         if not is_active:
             self._flush_pending_cash_recovery()
             return
@@ -3298,7 +3325,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
             notify_on_block=False,
             read_only=True,
         )
-        if rec_gate.get("allowed"):
+        if rec_gate.get("allowed") or rec_gate.get("block_code") == "insufficient_cash":
             self._maybe_emit_buy_cash_recovered(rec_gate)
 
     def _calc_max_buyable_shares(
@@ -3702,7 +3729,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                     self._emit_buy_cash_blocked_throttled(
                         symbol, reason, "insufficient_cash", required_net_usd=req_net
                     )
-            return {
+            res = {
                 "allowed": allowed,
                 "block_code": "" if allowed else "insufficient_cash",
                 "reason": reason,
@@ -3717,6 +3744,9 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                 "active_bots_reserve_usd": bot_res,
                 "balance_source": "local_only",
             }
+            if not allowed and not read_only:
+                self._maybe_emit_buy_cash_recovered(res, symbol="")
+            return res
 
         if (
             not bal.settlement_verified
@@ -3851,7 +3881,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                 self._emit_buy_cash_blocked_throttled(
                     symbol, reason, "insufficient_cash", required_net_usd=req_net
                 )
-        return {
+        res = {
             "allowed": allowed,
             "block_code": "" if allowed else "insufficient_cash",
             "reason": reason,
@@ -3866,6 +3896,9 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
             "active_bots_reserve_usd": bot_res,
             "balance_source": bal_src,
         }
+        if not allowed and not read_only:
+            self._maybe_emit_buy_cash_recovered(res, symbol="")
+        return res
 
     def _get_reserved_bot_sell_shares(
         self,
@@ -9604,7 +9637,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
             if overall_mismatch:
                 self._emit("account_mismatch", self._last_reconciliation)
             if (
-                self._cash_block_active
+                self._has_cash_block_state()
                 and cash_report.get("supported")
                 and cash_report.get("status") != "unverified"
             ):
@@ -14132,7 +14165,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                 order.note = note_full
                 order.updated_at = now_after
                 self.db.save_order(order)
-                if act == "BUY" and self._cash_block_active:
+                if act == "BUY" and self._has_cash_block_state():
                     rec_g = self._evaluate_buy_cash_gate(
                         0.0, force_refresh_broker=False, notify_on_block=False, read_only=True
                     )
@@ -14177,7 +14210,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                     delta_gross_usd=fees.gross_order_value_usd,
                     delta_fee_usd=fees.total_fees_usd,
                 )
-            if act == "BUY" and self._cash_block_active:
+            if act == "BUY" and self._has_cash_block_state():
                 rec_g = self._evaluate_buy_cash_gate(
                     0.0, force_refresh_broker=False, notify_on_block=False, read_only=True
                 )
@@ -18293,7 +18326,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
             raise ValueError("未能送出任何成分股委託，請檢查可用資金、可賣股數與券商連線狀態")
 
         # R2 P2-C: Clear ETF ticker's blocked requirement after any successful BUY basket submission!
-        if action in ("BUY", "REBALANCE") and (filled_cnt + submitted_cnt) > 0 and self._cash_block_active:
+        if action in ("BUY", "REBALANCE") and (filled_cnt + submitted_cnt) > 0 and self._has_cash_block_state():
             etf_rec_gate = self._evaluate_buy_cash_gate(
                 0.0, force_refresh_broker=False, notify_on_block=False, read_only=True
             )
@@ -18595,7 +18628,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
             fail_until_m = self._live_balance_fail_until_mono
             # R3 P3-2: 100% read-only view under lock — NEVER mutate `_blocked_buy_requirements` from dashboard!
             has_fresh_blocks = any(
-                (now_snap_m - v[2]) < 120.0
+                v[1] != "insufficient_cash" and (now_snap_m - v[2]) < 120.0
                 for v in self._blocked_buy_requirements.values()
             )
             snap_cash_block_active = bool(
@@ -18603,6 +18636,11 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                 and (has_fresh_blocks or not self._blocked_buy_requirements)
             )
             snap_cash_block_reason = self._last_cash_block_reason if snap_cash_block_active else ""
+            snap_cash_insufficient_orders = [
+                {"symbol": k, "required_net_usd": round(v[0], 2), "reason": v[3]}
+                for k, v in sorted(self._insufficient_buy_requirements.items())
+                if (now_snap_m - v[2]) < 120.0
+            ]
 
         if not self._is_paper_broker() and not self._uses_simulated_cash():
             snap_bal_obj: Optional[BrokerAccountBalance] = None
@@ -18716,6 +18754,7 @@ class StrategyEngine(P0GuardsMixin, P1IntentsMixin, CustomETFBotMixin, PriceCorr
                 "effective_free_cash_usd": snap_eff_free,
                 "cash_block_active": snap_cash_block_active,
                 "cash_block_reason": snap_cash_block_reason,
+                "cash_insufficient_orders": snap_cash_insufficient_orders,
             },
             "settings": safe_settings,
             "pools": pools.model_dump(),

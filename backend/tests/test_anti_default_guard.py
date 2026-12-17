@@ -243,10 +243,12 @@ def test_external_withdrawal_blocks_all_buy_paths_never_blocks_sell_and_auto_rec
     assert b_cur.is_paused is False
     assert b_cur.tranches[0].status == "waiting"
 
-    # Dashboard snapshot exposes active anti-default block!
+    # D11-P1-1: Single-order InsufficientCash MUST NOT set global cash_block_active or zero free cash;
+    # instead it exposes non-blocking per-order notice while keeping verified $2,000 spendable!
     snap = eng.get_dashboard_snapshot()
-    assert snap["anti_default_guard"]["cash_block_active"] is True
+    assert snap["anti_default_guard"]["cash_block_active"] is False
     assert snap["anti_default_guard"]["effective_free_cash_usd"] == 2_000.0
+    assert len(snap["anti_default_guard"]["cash_insufficient_orders"]) == 1
     assert any(ev.get("event") == "buy_blocked_insufficient_cash" for ev in notifications)
 
     # 2) Spot BUY preview & placement blocked for $5,000 (50 shares @ $100)
@@ -1002,25 +1004,27 @@ def test_p2_2_p3_4_no_false_recovery_alert_and_clears_after_deposit_or_pool_patc
     notifs: list[dict[str, Any]] = []
     eng.on_notify_events = lambda evs: notifs.extend(evs)
 
-    # Trigger block for $5,000 BUY
+    # Single-order $5,000 BUY records non-blocking insufficient notice (does not freeze global account buying)
     with pytest.raises(ValueError):
         eng.place_spot_order(
             SpotOrderRequest(symbol="SMH", action="BUY", order_type="LMT", quantity=50, limit_price=100.0)
         )
-    assert eng._cash_block_active is True
+    assert eng._cash_block_active is False
+    assert "SMH" in eng._insufficient_buy_requirements
 
     # Reconcile at $500 (matched!) MUST NOT falsely claim recovered!
     recon = eng.reconcile_positions()
     assert recon["status"] == "matched"
-    assert eng._cash_block_active is True
+    assert "SMH" in eng._insufficient_buy_requirements
     assert not any(e.get("event") == "buy_cash_recovered" for e in notifs)
 
-    # Deposit + update pool to $6,000 -> immediately clears block banner & emits genuine recovery!
+    # Deposit + update pool to $6,000 -> immediately clears insufficient notice & emits genuine recovery!
     from backend.models import PoolPatchRequest
 
     broker.balance = BrokerAccountBalance(currency="USD", available_cash_usd=6_000.0, total_cash_usd=6_000.0)
     eng.patch_pools(PoolPatchRequest(broker_cash_usd=6_000.0))
     assert eng._cash_block_active is False
+    assert eng._insufficient_buy_requirements == {}
     assert any(e.get("event") == "buy_cash_recovered" for e in notifs)
 
 
@@ -1540,21 +1544,23 @@ def test_r2_p2_c_p2_d_p3_2_banner_expiry_fail_cache_on_comps_and_expired_buy_tit
     assert broker.balance_query_count == 1  # Still 1!
 
     # R2 P2-C: Stale blocked requirement expires after 120s TTL
-    eng._blocked_buy_requirements = {"MEGA": (50_000.0, "insufficient_cash", 0.0)}
+    eng._blocked_buy_requirements = {"MEGA": (50_000.0, "balance_unavailable", 0.0)}
     eng._cash_block_active = True
     eng._prune_expired_blocked_requirements(ttl_sec=120.0)
     assert eng._cash_block_active is False
 
-    # R2 P2-C: Lower-price successful BUY for same symbol clears block even when buy_amt < blocked_amt
+    # R2 P2-C: Single-order insufficient_cash tracks per-symbol without global cash_block_active; smaller BUY clears it
     broker.balance_raises = False
     broker.balance = BrokerAccountBalance(currency="USD", available_cash_usd=10_000.0, total_cash_usd=10_000.0)
     eng._live_balance_fail_until_mono = 0.0
     eng._emit_buy_cash_blocked_throttled("SMH", "test block", "insufficient_cash", required_net_usd=15_000.0)
-    assert eng._cash_block_active is True
+    assert eng._cash_block_active is False
+    assert "SMH" in eng._insufficient_buy_requirements
     eng.place_spot_order(
         SpotOrderRequest(symbol="SMH", action="BUY", order_type="LMT", quantity=5, limit_price=100.0)
     )
     assert eng._cash_block_active is False
+    assert "SMH" not in eng._insufficient_buy_requirements
 
     # R2 P3-2: Telegram expired BUY vs SELL titles
     buy_exp_msg = format_event_telegram_html(
@@ -1926,7 +1932,7 @@ def test_r3_p2_4_p3_1_p3_2_unverified_fail_cache_dashboard_parity_and_expiry_rec
     notifs2: list[dict[str, Any]] = []
     eng2.on_notify_events = lambda evs: notifs2.extend(evs)
     with eng2._bal_cache_lock:
-        eng2._blocked_buy_requirements = {"STALE": (50_000.0, "insufficient_cash", 0.0)}
+        eng2._blocked_buy_requirements = {"STALE": (50_000.0, "balance_unavailable", 0.0)}
         eng2._cash_block_active = True
         eng2._cash_block_alert_notified = True
         eng2._last_cash_block_reason = "stale block"
@@ -2215,3 +2221,56 @@ def test_r5_p3_reconciliation_summary_and_telegram_show_adjusted_diff_usd(tmp_pa
     tg_html = main_mod._format_reconcile_mismatch_telegram_html("shioaji_live", "永豐實盤", recon)
     assert "-5.00" in tg_html
     assert "-8,005.00" not in tg_html
+
+
+def test_p1_f_recovered_low_balance_clears_global_block_and_demotes_large_order(tmp_path: Path):
+    """P1-F: After BalanceUnavailable ($5k demand), recovering with $2k effective free cash MUST
+    clear global `cash_block_active=False` and demote SMH $5k into non-blocking `cash_insufficient_orders`.
+    """
+    db, broker, fake_api, eng = _make_real_shioaji_engine(tmp_path, local_cash=10_000.0, auto_sync=False)
+    fake_api.balance_exc = RuntimeError("timeout")
+    g_outage = eng._evaluate_buy_cash_gate(5_000.0, symbol="SMH", notify_on_block=True)
+    assert g_outage["allowed"] is False and g_outage["block_code"] == "balance_unavailable"
+    snap1 = eng.get_dashboard_snapshot()
+    assert snap1["anti_default_guard"]["cash_block_active"] is True
+    assert snap1["anti_default_guard"]["effective_free_cash_usd"] == 0.0
+
+    # Broker recovers with $2k available ($10k total); $5k buy still cannot afford, yet $2k is live & spendable!
+    fake_api.balance_exc = None
+    fake_api.balance_payload = {"currency": "USD", "available_balance": 2_000.0, "total_balance": 10_000.0}
+    fake_api.settlements_payload = []
+    eng._invalidate_live_balance_cache()
+    eng._check_cash_block_recovery_after_pool_change()
+
+    snap2 = eng.get_dashboard_snapshot()
+    assert snap2["anti_default_guard"]["cash_block_active"] is False
+    assert snap2["anti_default_guard"]["effective_free_cash_usd"] == 2_000.0
+    insuff = snap2["anti_default_guard"]["cash_insufficient_orders"]
+    assert len(insuff) == 1 and insuff[0]["symbol"] == "SMH"
+    g_small = eng._evaluate_buy_cash_gate(500.0, symbol="QQQ")
+    assert g_small["allowed"] is True
+
+
+def test_h03_direct_retry_demotes_global_block_without_recovery_helper(tmp_path: Path):
+    """H-03: Direct BUY evaluation hitting InsufficientCash after broker balance recovers to $2k
+    MUST clear prior global cash_block_active=True without waiting for _check_cash_block_recovery_after_pool_change.
+    """
+    db, broker, fake_api, eng = _make_real_shioaji_engine(tmp_path, local_cash=10_000.0, auto_sync=False)
+    fake_api.balance_exc = RuntimeError("timeout")
+    g_outage = eng._evaluate_buy_cash_gate(5_000.0, symbol="SMH", notify_on_block=True)
+    assert g_outage["allowed"] is False and g_outage["block_code"] == "balance_unavailable"
+    assert eng.get_dashboard_snapshot()["anti_default_guard"]["cash_block_active"] is True
+
+    fake_api.balance_exc = None
+    fake_api.balance_payload = {"currency": "USD", "available_balance": 2_000.0, "total_balance": 10_000.0}
+    fake_api.settlements_payload = []
+    eng._invalidate_live_balance_cache()
+
+    g_retry = eng._evaluate_buy_cash_gate(5_000.0, symbol="SMH", notify_on_block=True)
+    assert g_retry["allowed"] is False and g_retry["block_code"] == "insufficient_cash"
+    snap = eng.get_dashboard_snapshot()
+    assert snap["anti_default_guard"]["cash_block_active"] is False
+    assert snap["anti_default_guard"]["effective_free_cash_usd"] == 2_000.0
+    insuff = snap["anti_default_guard"]["cash_insufficient_orders"]
+    assert len(insuff) == 1 and insuff[0]["symbol"] == "SMH"
+    assert eng._evaluate_buy_cash_gate(500.0, symbol="QQQ")["allowed"] is True

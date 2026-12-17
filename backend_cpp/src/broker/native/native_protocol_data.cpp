@@ -34,7 +34,7 @@ std::string norm_code(const std::string& raw, const std::string& region) {
 }
 
 bool allowed_exchange_for(const std::string& region, const std::string& ex) noexcept {
-    if (region == "TW") return ex == "TSE" || ex == "OTC";
+    if (region == "TW") return ex == "TSE" || ex == "OTC" || ex == "OES";
     if (region == "US") {
         return ex == "NASDAQ" || ex == "NYSE" || ex == "BATS" || ex == "TXSE" || ex == "ARCA" || ex == "AMEX" || ex == "IEX";
     }
@@ -296,38 +296,39 @@ RpcResult handle_contract_fetch(NativeSessionState& st, const RequestFence& fenc
     // P0-04: validate EVERY staged entry (type, region, exchange, uniqueness) BEFORE replacing known-good cache!
     const std::string today_tw = core::to_iso(core::to_taipei(clock.now_utc_ms()).local.date);
     std::map<std::pair<std::string, std::string>, CachedContract> staged;
+    std::set<std::pair<std::string, std::string>> conflicted;
+    std::int64_t skipped_invalid = 0, skipped_duplicate = 0;
     for (const FeedJson& item : list) {
-        if (!item.is_object()) {
-            return tl::unexpected(make_unsent_error("contract.fetch", -32000, "malformed non-object row in contracts"));
-        }
+        if (!item.is_object()) { ++skipped_invalid; continue; }
         const std::string code = norm_code(wire_str(field(item, "code")), *region);
         const std::string ex = core::text::ascii_upper(wire_str(field(item, "exchange")));
         const std::string st_s = core::text::ascii_upper(wire_str(field(item, "security_type")));
         const std::string reg_s = core::text::ascii_upper(wire_str(field(item, "region")));
-        if (code.empty() || !allowed_exchange_for(*region, ex) || st_s != "STK" ||
-            (!reg_s.empty() && reg_s != *region)) {
-            return tl::unexpected(
-                make_unsent_error("contract.fetch", -32000, "invalid contract row identity in bulk fetch"));
+        if (code.empty() || !allowed_exchange_for(*region, ex) || st_s != "STK" || (!reg_s.empty() && reg_s != *region)) {
+            ++skipped_invalid; continue;
         }
-        const auto [it, inserted] = staged.emplace(std::make_pair(*region, code),
-                                                   CachedContract{*region, code, ex, "STK", today_tw, item});
-        if (!inserted) {
-            return tl::unexpected(
-                make_unsent_error("contract.fetch", -32000, "duplicate contract code in bulk fetch: " + code));
+        const auto key = std::make_pair(*region, code);
+        if (conflicted.contains(key)) { ++skipped_invalid; continue; }
+        if (const auto ex_it = staged.find(key); ex_it != staged.end()) {
+            if (ex_it->second.exchange == ex) { ++skipped_duplicate; }
+            else { staged.erase(ex_it); conflicted.insert(key); skipped_invalid += 2; }
+            continue;
         }
+        staged.emplace(key, CachedContract{*region, code, ex, "STK", today_tw, item});
     }
+    if (staged.empty())
+        return tl::unexpected(make_unsent_error("contract.fetch", -32000, "no valid STK contracts in bulk fetch"));
     const std::int64_t total = static_cast<std::int64_t>(staged.size());
     if (!fence.aborted()) {
         const std::lock_guard<std::mutex> lock(st.mu);
         if (st.active_snap == fence.snap) {
-            for (auto it = st.contracts.begin(); it != st.contracts.end();) {
-                if (it->first.first == *region) it = st.contracts.erase(it);
-                else ++it;
-            }
+            for (auto it = st.contracts.begin(); it != st.contracts.end();)
+                it = (it->first.first == *region) ? st.contracts.erase(it) : std::next(it);
             for (auto& [k, v] : staged) st.contracts[k] = std::move(v);
         }
     }
-    return FeedJson{{"ok", true}, {"status", "Fetched"}, {"region", *region}, {"total", total}};
+    return FeedJson{{"ok", true}, {"status", "Fetched"}, {"region", *region}, {"total", total},
+                    {"skipped_invalid", skipped_invalid}, {"skipped_duplicate", skipped_duplicate}};
 }
 
 RpcResult handle_contract_get(NativeSessionState& st, const RequestFence& fence, const core::IClock& clock,

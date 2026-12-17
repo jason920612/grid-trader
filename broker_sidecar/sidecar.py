@@ -1797,6 +1797,78 @@ class ShioajiBroker:
         return str(utc_ms) if utc_ms is not None else s
 
     @classmethod
+    def _is_zero_deal_ts(cls, ts_raw):
+        """Explicit epoch zero (0, 0.0, "0", "-0.0"). A missing or blank timestamp is unknown, not zero."""
+        frac = cls._parse_nonneg_frac(ts_raw)
+        return frac is not None and frac[0] == 0
+
+    @classmethod
+    def _deal_decimal(cls, raw):
+        """Non-negative decimal that fits the adapter's 8 places in 64 bits, else None."""
+        value = cls._parse_nonneg_frac(raw)
+        if value and (value[1] > 8 or value[0] * 10 ** (8 - value[1]) > 9223372036854775807):
+            return None
+        return value
+
+    @classmethod
+    def _strip_us_synthetic_deals(cls, deals, deal_qty):
+        """Shioaji 1.8.1 US polls can leak a synthetic aggregate row (seq "1", ts 0) next to the real dated fills.
+
+        "clean":    the deals without that row. The dated fills alone match deal_quantity and the row's price.
+        "conflict": the rows contradict each other or deal_quantity. Quarantine them, never sum them.
+        "none":     nothing to normalize, ordinary validation applies.
+        Mirrors strip_us_synthetic_deals in backend_cpp/src/broker/shioaji_deal_evidence.hpp.
+        """
+        synthetic, synthetic_rows = None, 0
+        fills = {}  # complete dated rows, one per sequence
+        seen, listed = set(), (0, 0)  # quantity of all real rows, counting a resent sequence once
+        complete, undated, cleaned = True, False, []
+        for item in deals:
+            row = item if isinstance(item, dict) else {}
+            seq, seqno = (str(v).strip() if v is not None else "" for v in (row.get("seq"), row.get("seqno")))
+            seq = "" if seq and seqno and seq != seqno else seq or seqno
+            qty, px = cls._deal_decimal(row.get("quantity")), cls._deal_decimal(row.get("price"))
+            usable = seq and qty and qty[0] and px and px[0] and not row.get("invalid_numeric_fields")
+            if not usable:
+                complete = False
+            if seq == "1" and cls._is_zero_deal_ts(row.get("ts")):
+                synthetic, synthetic_rows = (qty, px), synthetic_rows + 1
+                continue
+            ts = cls._norm_deal_ts_ms(row.get("ts")) or ""
+            dated = ts.isdigit() and int(ts) >= 1_000_000_000_000
+            if not dated:
+                undated = True
+            if qty and (not seq or seq not in seen):
+                listed = cls._add_frac(listed, qty)
+                seen.add(seq)
+            if not usable or not dated:
+                complete = False
+                continue
+            fill = (qty, px, ts)
+            if fills.setdefault(seq, fill) != fill:
+                complete = False
+            cleaned.append(item)
+        if not synthetic_rows:
+            # One execution may be listed twice, with and without its time: the total must not exceed deal_quantity.
+            oversum = fills and undated and deal_qty and deal_qty[0] and cls._cmp_frac(listed, deal_qty) > 0
+            return ("conflict" if oversum else "none", None)
+        if synthetic_rows == len(deals):
+            return ("none", None)
+        if (synthetic_rows > 1 or not complete or deal_qty is None or cls._cmp_frac(listed, deal_qty) != 0 or
+                cls._cmp_frac(synthetic[0], deal_qty) > 0):
+            return ("conflict", None)
+        qty, px = synthetic
+        if cls._cmp_frac(qty, deal_qty) == 0:  # A full row repeats the average.
+            gross = (0, 0)
+            for fill_qty, fill_px, _ in fills.values():
+                gross = cls._add_frac(gross, (fill_qty[0] * fill_px[0], fill_qty[1] + fill_px[1]))
+            priced = cls._average_matches(px, gross, deal_qty, True)
+        else:  # A stale partial one must at least lie within the fills' range.
+            gaps = [cls._cmp_frac(px, fill_px) for _, fill_px, _ in fills.values()]
+            priced = min(gaps) <= 0 <= max(gaps)
+        return ("clean", cleaned) if priced else ("conflict", None)
+
+    @classmethod
     def _enforce_cancel_evidence_on_wire(cls, wire, is_us):
         """P1-05B + C01 + M15 + R11-11: mirror native/C++ cancel & deal-conflict verification on default Python sidecar."""
         if not isinstance(wire, dict):
@@ -1848,8 +1920,20 @@ class ShioajiBroker:
         explicit_dq = cls._parse_nonneg_frac(raw_dq) if deal_qty_present else None
 
         # R11-11: inspect deals[] EVEN when explicit deal_quantity is present (mirrors C++ shioaji_deals.cpp!).
-        deals = st_obj.get("deals") if st_obj.get("deals") is not None else wire.get("deals")
+        st_deals, wire_deals = st_obj.get("deals"), wire.get("deals")
+        deals = st_deals if st_deals is not None else wire_deals
         deals_present = isinstance(deals, list)
+        if is_us and deals_present and wire_deals in (None, deals):
+            synth_status, cleaned = cls._strip_us_synthetic_deals(deals, explicit_dq)
+            if synth_status == "clean":
+                deals = cleaned
+                for source, rows in ((st_obj, st_deals), (wire, wire_deals)):
+                    if rows is not None:
+                        source["deals"] = list(cleaned)
+            elif synth_status == "conflict":
+                for source in (st_obj, wire):
+                    source["deal_data_anomaly"] = source["deal_conflict"] = True
+                deals = []  # No row of a contradictory list is counted.
         deals_ok = wire.get("deals") is None or isinstance(wire["deals"], list)
         deals_sum = (0, 0)
         has_unseq_deal = False
@@ -1872,9 +1956,7 @@ class ShioajiBroker:
                     deals_ok = False
                 dseq = dseq or seqno
                 px_raw = item.get("price")
-                px_frac = cls._parse_nonneg_frac(px_raw) if px_raw is not None else None
-                if px_frac and (px_frac[1] > 8 or px_frac[0] * 10 ** (8 - px_frac[1]) > 9223372036854775807):
-                    px_frac = None
+                px_frac = cls._deal_decimal(px_raw)
                 if item.get("invalid_numeric_fields") or (px_raw is not None and px_frac is None):
                     st_obj["invalid_numeric_fields"] = True
                     deals_ok = False

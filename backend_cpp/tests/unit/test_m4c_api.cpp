@@ -433,18 +433,22 @@ TEST_SUITE("m4c.api") {
             REQUIRE(ctx.runtime().last_reconciliation["cash"]["local_reserved_buy_usd"].get<double>() ==
                     doctest::Approx(5725.58).epsilon(0.01));
 
-            // Latch cash_block & bot backoff while only $76.90 is free
+            // Latch non-blocking InsufficientCash notice, account CashMismatch block & bot backoff while only $76.90 is free
             engine::emit_buy_cash_blocked_throttled(ctx, "SPCX", "自由可用美元不足", engine::BlockCode::InsufficientCash,
+                                                    m4a::money("1000.00"));
+            engine::emit_buy_cash_blocked_throttled(ctx, "SPCX", "帳戶資金差額待核對", engine::BlockCode::CashMismatch,
                                                     m4a::money("1000.00"));
             engine::note_cash_block_backoff(ctx, "bot-wait", 1);
             REQUIRE(ctx.cash_block().active);
+            REQUIRE(ctx.cash_block().insufficient.count("SPCX") == 1);
             REQUIRE(engine::cash_block_backoff_active(ctx, "bot-wait", 1));
             const std::uint64_t epoch_before = ctx.balance().cash_epoch;
 
-            // Cancel queued BUY comp -> cash_block must auto-clear, backoff cleared, cash_epoch bumped,
+            // Cancel queued BUY comp -> BOTH global CashMismatch block AND InsufficientCash notice auto-clear, backoff cleared, cash_epoch bumped,
             // and dashboard DTO must immediately show 0 reservation in both summary AND reconciliation.cash!
             (void)engine::cancel_compensation_order(ctx, c.id);
             CHECK_FALSE(ctx.cash_block().active);
+            CHECK(ctx.cash_block().insufficient.empty());
             CHECK_FALSE(engine::cash_block_backoff_active(ctx, "bot-wait", 1));
             CHECK(ctx.balance().cash_epoch > epoch_before);
 

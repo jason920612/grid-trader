@@ -499,10 +499,13 @@ Json manual_order_on_strand(engine::EngineContext& e, engine::OrderGateway& gw, 
         engine::T0Owner owner; owner.bot_id = bot->id;
         const core::Shares t0_lock = e.profile().tw() ? engine::t0_locked(e, owner) : core::Shares{};
         if (e.profile().tw() && t0_lock.is_positive() && want > free_sell) {
-            // Wave 2 (A3) + CRO-P1-02: if 0 sellable today, queue T+0 remainder now under primary key;
+            // Wave 2 (A3) + CRO-P1-02: if 0 sellable today, queue T+0 remainder now under key|t1;
             // if free_sell > 0, send today's sell FIRST and queue t1_rem only after today's leg succeeds.
             t1_rem = want - free_sell;
-            if (!free_sell.is_positive()) return queue_manual_bot_order(e, *bot, core::Action::Sell, t1_rem.count(), key, true);
+            if (!free_sell.is_positive()) {
+                return queue_manual_bot_order(e, *bot, core::Action::Sell, t1_rem.count(),
+                                              key.empty() ? key : key + "|t1", true);
+            }
         }
         if (!free_sell.is_positive()) {
             throw engine::EngineError("目前所有持股皆有在途賣單（或撤單尚待券商確認），請待既有賣單撤銷確認後再操作，避免超賣！");

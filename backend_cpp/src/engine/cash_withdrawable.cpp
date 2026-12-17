@@ -71,7 +71,7 @@ bool has_in_flight_buy_activity(EngineContext& ctx, std::string& reason_out, boo
     }
     std::size_t open_buys = 0;
     for (const auto& o : open_s.valid) {
-        if (o.action == core::Action::Buy && (!allow_safe_buy || !is_tw_resting_order_safe(o))) ++open_buys;
+        if (o.action == core::Action::Buy && (!allow_safe_buy || !is_tw_resting_order_safe(ctx, o))) ++open_buys;
     }
     if (open_buys > 0) {
         reason_out = "尚有 " + std::to_string(open_buys) +
@@ -360,7 +360,7 @@ Json compute_safe_withdrawable(EngineContext& ctx, bool force_refresh) {
     const Money safe_after_bots = r2(max_money(safe_w - bot_reserve, Money{}));
     const std::string& lst = ctx.last_cash_report().status;
     if (lst == "unverified" || lst == "unavailable" || lst == "unsupported") ctx.runtime().last_reconcile_mono.reset();
-    if (ctx.cash_block().active) check_cash_block_recovery_after_pool_change(ctx);
+    if (ctx.cash_block().has_any()) check_cash_block_recovery_after_pool_change(ctx);
     out["broker_verified"] = true;
     if (using_fallback) out["settlement_fallback"] = true;
     out["safe_withdrawable_usd"] = money_json(safe_w);

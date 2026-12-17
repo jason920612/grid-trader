@@ -203,7 +203,7 @@ LegResult execute_comp_leg(EngineContext& ctx, OrderGateway& gw, QueuedCompensat
         switch (out.kind) {
             case SubmitKind::Blocked: {
                 // Even a blocked second TW sub-leg must not fund the basket's purchases.
-                if (!first || out.block_code != BlockCode::InvalidOrder)
+                if (!first)
                     cancel_rebalance_buys(ctx, item, core::CompStatus::ExpiredUnfilled);
                 if (!first) return r;
                 const BlockCode code = out.block_code.value_or(BlockCode::InvalidOrder);
@@ -519,7 +519,7 @@ std::vector<EngineEvent> process_custom_etf_compensations(EngineContext& ctx, Or
                     continue;
                 }
             }
-            if (res.reject_category && requeue_after_broker_reject(ctx, item, res.reason, item.action, *res.reject_category)) {
+            if (res.reject_category && requeue_after_broker_reject(ctx, item, res.reason, item.action, *res.reject_category, is_protective_t3(item))) {
                 continue;
             }
             close_row(ctx, item, core::CompStatus::Failed, "自組 ETF 開盤補償遭券商拒單：" + res.reason);

@@ -579,6 +579,10 @@ bool is_tw_resting_order_safe(const storage::OrderRecord& o) {
            (o.status == core::OrderStatus::PartiallyFilled && !o.tentative_fill_price);
 }
 
+bool is_tw_resting_order_safe(EngineContext& ctx, const storage::OrderRecord& o) {
+    return is_tw_resting_order_safe(o) && !ctx.db().get_kv("pending_ack:" + o.id).has_value();
+}
+
 bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting,
                             const std::vector<storage::OrderRecord>& open_orders, std::string* out_detail) {
     const auto& ps = ctx.balance().post_snap;
@@ -588,7 +592,7 @@ bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting,
     std::size_t n = 0;
     for (const auto& [oid, meta] : ps) {
         const auto it = std::find_if(open_orders.begin(), open_orders.end(), [&](const auto& o) { return o.id == oid; });
-        if (allow_tw_resting && !meta.closed_pending_drop && it != open_orders.end() && is_tw_resting_order_safe(*it)) continue;
+        if (allow_tw_resting && !meta.closed_pending_drop && it != open_orders.end() && is_tw_resting_order_safe(ctx, *it)) continue;
         ++n;
         if (!meta.closed_pending_drop) has_open = true;
         if (it != open_orders.end() && !it->symbol.empty()) syms.insert(it->symbol);

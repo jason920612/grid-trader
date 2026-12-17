@@ -518,7 +518,7 @@ Json execute_queued_spot(EngineContext& ctx, OrderGateway& gw, const std::string
     } else if (!cats.empty()) {
         const auto cat = core::parse_enum<core::RejectCategory>(cats.front().get<std::string>()).value_or(core::RejectCategory::Other);
         const auto message = result.value("message", std::string("券商拒單"));
-        if (!requeue_after_broker_reject(ctx, *c, message, c->action, cat)) {
+        if (!requeue_after_broker_reject(ctx, *c, message, c->action, cat, is_protective_t3(*c))) {
             set_comp_status(*c, core::CompStatus::Failed);
             c->resolution_note = message;
             c->resolved_at = ctx.now_iso();

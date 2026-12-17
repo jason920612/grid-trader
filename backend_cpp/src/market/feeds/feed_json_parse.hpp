@@ -33,6 +33,8 @@ FeedJson parse_feed_json(std::string_view text, int max_depth = 64);
 
 // Decimal text of a JSON value: integer -> digits, exact-float string -> as is, numeric string -> stripped text.
 std::optional<std::string> number_text(const FeedJson& v);
+// "[+-]?digits[.digits][e[+-]digits]" -> plain "[-]digits[.digits]" without exponent ("-0.0" -> "0").
+std::optional<std::string> plain_decimal(std::string_view s);
 
 // Python float(text) is finite (accepts the same plain / scientific spellings; "nan", "inf" -> false).
 bool py_float_is_finite(std::string_view text);

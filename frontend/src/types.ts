@@ -798,6 +798,11 @@ export interface AntiDefaultGuardStatus {
   effective_free_cash_usd: number
   cash_block_active: boolean
   cash_block_reason: string
+  cash_insufficient_orders?: Array<{
+    symbol: string
+    required_net_usd: number
+    reason: string
+  }>
 }
 
 export interface DashboardSnapshot {

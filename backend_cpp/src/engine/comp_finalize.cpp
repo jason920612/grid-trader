@@ -232,14 +232,14 @@ EngineEvent emit_compensation_failed(EngineContext& ctx, const QueuedCompensatio
 std::optional<std::int64_t> rejection_retry_delay(const QueuedCompensationOrder& item, core::RejectCategory category,
                                                    bool protective) {
     using C = core::RejectCategory;
-    if (item.retry_count >= 3 || (item.intent_max_days > 0 && item.intent_days_used >= item.intent_max_days))
-        return std::nullopt;
+    if (item.intent_max_days > 0 && item.intent_days_used >= item.intent_max_days) return std::nullopt;
+    const bool prot_t3 = protective && is_protective_t3(item);
+    // D04-P1-1: Tier-3 trailing stop protective exits MUST NOT stop at retry_count >= 3; keep retrying up to intent_max_days.
+    if (!prot_t3 && item.retry_count >= 3) return std::nullopt;
     const bool transient = category == C::SystemMaintenance || category == C::RateLimited ||
         category == C::MarketClosed || category == C::OutOfPriceBand;
-    // Existing explicit T3 protective exits also retry an unclassified rejection.
-    if (!transient && !(protective && category == C::Other && item.source == storage::CompSource::Bot &&
-        item.action == core::Action::Sell && (item.is_trailing_stop ||
-        (item.leg_type == storage::LegType::TpTier && item.leg_index == 3)))) return std::nullopt;
+    // Explicit T3 protective exits also retry an unclassified rejection.
+    if (!transient && !(prot_t3 && category == C::Other)) return std::nullopt;
     return market::comp_requeue_delay_sec(category, item.action);
 }
 
@@ -266,7 +266,7 @@ std::optional<EngineEvent> finalize_executed_with_shortfall(EngineContext& ctx, 
             const auto cat = o.reject_category.value_or(classify_order_rejection(o.note));
             const auto rejected = min_shares(rem, remaining(o));
             if (!rejected.is_positive()) continue;
-            const auto delay = rejection_retry_delay(item, cat);
+            const auto delay = rejection_retry_delay(item, cat, is_protective_t3(item));
             rejection += "｜拒單 " + fmt_qty(rejected) + " 股（" + std::string(market::reject_label_zh(cat, ctx.market())) + "）";
             if (!delay || o.user_cancel_requested || o.cancel_attempts || ctx.kill().latched() || ctx.kill().is_active()) {
                 // A later, unattempted slice must not revive a stopped intent.
@@ -396,7 +396,7 @@ bool finalize_with_existing_order(EngineContext& ctx, QueuedCompensationOrder& i
     }
     if (existing.status == OrderStatus::Rejected &&
         requeue_after_broker_reject(ctx, item, existing.note, item.action,
-            existing.reject_category.value_or(classify_order_rejection(existing.note)))) return false;
+            existing.reject_category.value_or(classify_order_rejection(existing.note)), is_protective_t3(item))) return false;
     fail_row(ctx, item, "已有對應委託 " + ref + "（終態：" + std::string(core::to_string(existing.status)) + "），不再重複送單", true);
     return false;
 }
@@ -646,13 +646,14 @@ std::vector<EngineEvent> reconcile_unknown_comps(EngineContext& ctx) {
         const core::RejectCategory cat = linked.back().reject_category.value_or(
             broker_rej.empty() ? core::RejectCategory::Other : classify_order_rejection(broker_rej));
         const std::string label(market::reject_label_zh(cat, ctx.market()));
-        const auto retry_delay = rejection_retry_delay(item, cat);
+        const bool prot = is_protective_t3(item);
+        const auto retry_delay = rejection_retry_delay(item, cat, prot);
         const std::string retry_id = item.id + "-retry";
         const bool can_retry = retry_delay && !is_pprot &&
             !ctx.db().get_compensation_order(retry_id) &&
             retry_owner_active(ctx, item, false) && std::all_of(linked.begin(), linked.end(), [&](const auto& o) {
                 return !o.cancel_attempts && !o.manual_fill_reversed && o.action == item.action && o.symbol == item.symbol &&
-                       rejection_retry_delay(item, o.reject_category.value_or(classify_order_rejection(o.note))).has_value();
+                       rejection_retry_delay(item, o.reject_category.value_or(classify_order_rejection(o.note)), prot).has_value();
             });
         const std::string now = ctx.now_iso();
         if (can_retry) {

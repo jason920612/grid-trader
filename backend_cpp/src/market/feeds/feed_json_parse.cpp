@@ -68,7 +68,8 @@ private:
 
 bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
 
-// "[+-]?digits[.digits][e[+-]digits]" -> plain "[-]digits[.digits]" (no exponent).  nullopt on anything else.
+}  // namespace
+
 std::optional<std::string> plain_decimal(std::string_view s) {
     if (s.empty() || s.size() > 64) return std::nullopt;
     std::size_t i = 0;
@@ -113,6 +114,8 @@ std::optional<std::string> plain_decimal(std::string_view s) {
     if (ip == "0" && fp.empty()) return std::string("0");
     return sign + ip + (fp.empty() ? std::string() : "." + fp);
 }
+
+namespace {
 
 std::optional<double> to_double(std::string_view text) {
     const auto plain = plain_decimal(text);

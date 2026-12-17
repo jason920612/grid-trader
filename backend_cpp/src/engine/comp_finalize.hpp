@@ -45,6 +45,10 @@ RestoreOutcome restore_or_finalize(EngineContext& ctx, storage::QueuedCompensati
 RestoreOutcome requeue_waiting(EngineContext& ctx, storage::QueuedCompensationOrder& item, const std::string& note, std::int64_t delay_sec,
                                const std::optional<std::string>& wait_code = std::nullopt);
 std::optional<EngineEvent> notify_waiting_throttled(EngineContext& ctx, const storage::QueuedCompensationOrder& item, const std::string& why);
+[[nodiscard]] inline bool is_protective_t3(const storage::QueuedCompensationOrder& item) noexcept {
+    return item.source == storage::CompSource::Bot && item.action == core::Action::Sell &&
+           (item.is_trailing_stop || (item.leg_type == storage::LegType::TpTier && item.leg_index == 3));
+}
 std::optional<std::int64_t> rejection_retry_delay(const storage::QueuedCompensationOrder& item,
                                                    core::RejectCategory category, bool protective = false);
 bool rejection_cooling_down(EngineContext& ctx, const storage::QueuedCompensationOrder& item);

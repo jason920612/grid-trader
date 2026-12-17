@@ -1722,6 +1722,29 @@ export default function App() {
           </div>
         </div>
       )}
+      {!dashboard.anti_default_guard?.cash_block_active &&
+        (dashboard.anti_default_guard?.cash_insufficient_orders?.length ?? 0) > 0 && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/35 bg-sky-950/45 px-3.5 py-2 text-xs text-sky-100"
+        >
+          <span className="min-w-0 flex-1">
+            💡 <strong>單筆買進金額超出目前可用餘額：</strong>
+            {orderNotice(
+              dashboard.anti_default_guard?.cash_insufficient_orders?.[0]?.reason,
+              undefined,
+              `部分標的委託需求高於目前可用${currentIsTw ? '台幣' : '美元'}。`
+            )}
+            （不影響較小金額買單、經典網格與賣出；
+            {(dashboard.compensation_queue?.some(
+              (c) => c.action === 'BUY' && (c.status === 'queued' || c.status === 'resting_limit')
+            ) ?? false)
+              ? '已排隊補單將於資金恢復後自動重試，單筆手動買進需重新送出'
+              : '機器人監控訊號將在資金恢復後重新評估，單筆手動買進需補齊資金後重新下單'}
+            ）
+          </span>
+        </div>
+      )}
 
       {legacyCredsWarning && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-950/50 px-3.5 py-1.5 text-[11px] text-amber-200">

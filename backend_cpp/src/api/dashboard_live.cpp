@@ -6,6 +6,7 @@
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
 #include "engine/bot_rules.hpp"
+#include "engine/cash_gate.hpp"
 #include "engine/etf/etf_bot_basket.hpp"
 #include "engine/etf/etf_nav.hpp"
 #include "engine/etf/etf_rebase.hpp"
@@ -352,10 +353,14 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
         L.cash_block_active = true;
         L.cash_block_reason = "無法確認買進圈存，暫停顯示可用資金。請稍後重新整理並核對在途委託。";
     };
+    std::optional<engine::BuyReservations> res_opt;
     try {
-        const auto res = with_bounded_db([&] { return engine::buy_reservations(ctx, s, {}, true); });
-        L.staged_buy_reserved = res.all;
-        L.unconfirmed_buy_reserved = res.unconfirmed;
+        res_opt = with_bounded_db([&] { return engine::buy_reservations(ctx, s, {}, true); });
+        L.staged_buy_reserved = res_opt->all;
+        L.unconfirmed_buy_reserved = res_opt->unconfirmed;
+    } catch (const storage::SqliteError& se) {
+        if (deadline_mono_ms && se.busy()) throw;
+        fail_reservation(se);
     } catch (const std::exception& e) {
         fail_reservation(e);
     }
@@ -366,19 +371,27 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
     L.kill_latched = ctx.kill().latched();
     if (!L.reservation_degraded) {
         const auto& cb = ctx.cash_block();
+        const std::int64_t now_m = ctx.mono_ms();
         bool fresh = false;
-        for (const auto& [k, v] : cb.blocked) fresh = fresh || (ctx.mono_ms() - v.updated_mono_ms) < 120'000;
+        for (const auto& [k, v] : cb.blocked) {
+            if (v.block_code != "insufficient_cash" && (now_m - v.updated_mono_ms) < 120'000) fresh = true;
+        }
         L.cash_block_active = cb.active && (fresh || cb.blocked.empty());
         L.cash_block_reason = L.cash_block_active ? cb.last_reason : std::string();
+        for (const auto& [k, v] : cb.insufficient) {
+            if ((now_m - v.updated_mono_ms) < 120'000) {
+                L.cash_insufficient_orders.push_back({k, v.required_net, v.reason});
+            }
+        }
     }
     if (!ctx.profile().paper && !ctx.profile().simulated_cash) {
-        const Json& cash = ctx.last_cash_report().json;
-        if (!L.reservation_degraded && cash.is_object() && cash.value("supported", false) &&
-            cash.contains("broker_available_cash_usd") && !cash["broker_available_cash_usd"].is_null()) {
-            L.broker_available = Money::from_raw(codec::number_to_raw(cash["broker_available_cash_usd"], Money::kDecimals, {}, "avail"));
-        } else if (L.reservation_degraded || (s.strict_live_balance_check && L.supports_live_balance_check)) {
-            L.effective_free = Money{};
-        }
+        const engine::BuyReservations empty_res;
+        const auto& res_ref = res_opt ? *res_opt : empty_res;
+        const auto bal_snap = with_bounded_db([&] {
+            return engine::evaluate_dashboard_live_balance(ctx, snap, s, res_ref, L.supports_live_balance_check, L.reservation_degraded);
+        });
+        L.broker_available = bal_snap.broker_available;
+        L.effective_free = bal_snap.effective_free;
     }
     if (md != nullptr) {
         for (const auto& [sym, px] : md->overrides()) L.price_overrides[sym] = num(px);

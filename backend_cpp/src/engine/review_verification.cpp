@@ -127,18 +127,6 @@ std::string verify_review_at_broker(EngineContext& ctx, const storage::OrderReco
     const bool price_sync = !increased && live->filled_qty.is_positive() && official &&
         (o.tentative_fill_price || conflicting_booked_price(o, *live) ||
          (gross && *gross != o.notional_usd));
-    // Let the verified operator booking take its normal reversible snapshot. An automatic
-    // cumulative booking here would erase the very ordering ambiguity being reviewed.
-    if (increased && pending == kUsFillTimestamps && req.action == ReviewAction::MarkFilled) {
-        if (working || live->unverified_cancel || !broker::is_terminal(live->status) ||
-            (!input_id.empty() && input_id != id) || req.filled_quantity.value_or(o.quantity) != live->filled_qty ||
-            live->exact_filled_qty.value_or(Ratio::from_units(live->filled_qty.count())) != Ratio::from_units(live->filled_qty.count()) ||
-            (!live->price_is_tentative && !live->avg_price_is_fallback && live->avg_fill_price.value_or(Px{}).is_positive() &&
-             req.fill_price != live->avg_fill_price) ||
-            ctx.db().get_kv("identity_conflict:" + o.id) || ctx.db().get_kv("price_conflict:" + o.id))
-            refuse_conflict();
-        return {};
-    }
     if (increased || price_sync) {
         if (o.broker_order_id.empty()) {
             if (has_conflicting_broker_id_owner(ctx, id, o.id, o.effective_et_date.value_or(o.submitted_et_date.value_or(""))))

@@ -57,7 +57,8 @@ inline RestingSyncPolicy resting_sync_policy(EngineContext& ctx, const broker::B
         if (ctx.market() != core::Market::US) return {true, false};
         for (const auto& o : ctx.db().list_open_orders_safe().valid) {
             if (o.action == core::Action::Buy &&
-                (o.status != core::OrderStatus::Submitted || o.filled_quantity.count() != 0)) return {true, false};
+                (o.status != core::OrderStatus::Submitted || o.filled_quantity.count() != 0 ||
+                 ctx.db().get_kv("pending_ack:" + o.id).has_value())) return {true, false};
         }
     }
     for (const auto& r : ctx.db().list_recent_order_fills(core::format_iso_utc(ctx.now_ms() - 90'000))) {

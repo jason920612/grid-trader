@@ -71,9 +71,11 @@ void stop_rejected_basket_leg(EngineContext& ctx, const QueuedCompensationOrder&
     if (!bot || bot->custom_etf_id != item.custom_etf_id) return;
     const auto basket = etf::find_basket(*bot, item.leg_type, item.leg_index);
     if (!basket || basket->basket_id() != item.etf_basket_id) return;
+    // V-P1-08: Tier-3 trailing stop protective exits must never receive a non-resumable permanent halt reason.
+    const std::string hreason = is_protective_t3(item) ? std::string(etf::kHaltSelling)
+        : (item.retry_count >= 3 ? std::string(etf::kHaltRejectCap) : std::string(etf::kHaltRejectPermanent));
     for (auto& leg : basket->legs()) {
-        if (leg.symbol == item.symbol)
-            leg.halt_reason = item.retry_count >= 3 ? etf::kHaltRejectCap : etf::kHaltRejectPermanent;
+        if (leg.symbol == item.symbol) leg.halt_reason = hreason;
     }
     etf::refresh_basket_status(ctx, *bot);
     ctx.db().save_bot(*bot, ctx.now_iso());
@@ -92,7 +94,7 @@ std::optional<EngineEvent> reconcile_executed_rejection(EngineContext& ctx, cons
 
     const auto now = ctx.now_iso();
     const auto category = *o.reject_category;
-    const auto delay = rejection_retry_delay(*parent, category);
+    const auto delay = rejection_retry_delay(*parent, category, is_protective_t3(*parent));
     const auto label = std::string(market::reject_label_zh(category, ctx.market()));
     auto qty = min_shares(o.quantity, parent->quantity);
     const auto linked = orders_for_comp(ctx, parent->id);

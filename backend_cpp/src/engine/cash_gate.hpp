@@ -125,6 +125,24 @@ LiveBalanceBounds compute_live_balance_bounds(const broker::BrokerAccountBalance
                                               Money prefunded_future_payable = Money{},
                                               Money prefunded_future_local_buy = Money{}, TwFeeOverlap tw_overlap = {});
 
+struct DashboardBalanceSnapshot {
+    std::optional<Money> broker_available;
+    std::optional<Money> effective_free;
+};
+struct ComputedBalanceEnv {
+    LiveBalanceBounds bounds;
+    std::optional<std::string> maint_err;
+};
+std::optional<ComputedBalanceEnv> compute_bounds_for_balance(
+    EngineContext& ctx, const storage::AppSettings& s, const broker::BrokerAccountBalance& bal,
+    Money local_free, Money local_expected_total, Money skimmed, const BuyReservations& res,
+    const ReservationExclusions& ex, Money tol, bool using_settlement_fallback, bool read_only,
+    std::optional<Money> precomputed_sell_fills = std::nullopt,
+    std::optional<Money> precomputed_buy_fills = std::nullopt);
+DashboardBalanceSnapshot evaluate_dashboard_live_balance(
+    EngineContext& ctx, const storage::PortfolioSnapshot& snap, const storage::AppSettings& s,
+    const BuyReservations& res, bool supports_live_balance, bool reservation_degraded);
+
 // (unsettled BUY net, unsettled SELL net) from order_fills on the exact settlement calendars (paper: 0 / 0).
 std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std::int64_t buy_extra_business_days = 0,
                                                         std::int64_t buy_extra_calendar_days = 0);

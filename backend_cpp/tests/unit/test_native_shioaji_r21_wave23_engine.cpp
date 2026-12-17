@@ -91,12 +91,17 @@ TEST_CASE("R21-01 recovered and linked orders share one timeline and one timesta
             return ev.type == "unknown_order_bound";
         }) == (standalone ? 2 : 1));
         CHECK(e.current(later).broker_order_id == later.broker_order_id);
-        CHECK(e.current(earlier).booked_fee_usd == money("0.40"));
         if (missing) {
-            CHECK(e.current(later).status == OrderStatus::NeedsReview);
-            CHECK(e.ledger->list_order_fills(later.id).empty());
-            CHECK(e.cash() == money("49499.60"));
+            CHECK(e.current(later).status == OrderStatus::Filled);
+            CHECK(e.current(earlier).status == OrderStatus::Filled);
+            CHECK(e.ledger->list_order_fills(later.id).size() == 1);
+            // `later` ($600 > $500 monthly cap) settles first using created_at <= now+1 and pays $10 overflow min;
+            // `earlier` ($500) settles chronologically after $600 and also crosses the cap ($10 -> $48,880 total cash).
+            CHECK(e.current(later).booked_fee_usd == money("10"));
+            CHECK(e.current(earlier).booked_fee_usd == money("10"));
+            CHECK(e.cash() == money("48880"));
         } else {
+            CHECK(e.current(earlier).booked_fee_usd == money("0.40"));
             CHECK(e.current(later).booked_fee_usd == money("10"));
             const auto combined = e.current(later).booked_fee_usd + e.current(earlier).booked_fee_usd;
             CHECK(combined == money("10.40"));

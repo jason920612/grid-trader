@@ -88,39 +88,9 @@ std::optional<core::Ratio> strict_nonneg_ratio_local(const FeedJson& v) {
 
 std::string norm_deal_ts_key_local(const FeedJson& tv, bool is_tw) {
     if (tv.is_null() || tv.is_boolean()) return {};
-    auto normalize_epoch = [](std::uint64_t whole, std::uint64_t frac_ms) -> std::string {
-        if (whole >= 100'000'000ULL && whole < 10'000'000'000ULL) return std::to_string(whole * 1'000ULL + frac_ms);
-        if (whole >= 10'000'000'000'000ULL && whole < 10'000'000'000'000'000ULL) return std::to_string(whole / 1'000ULL);
-        if (whole >= 10'000'000'000'000'000ULL) return std::to_string(whole / 1'000'000ULL);
-        return std::to_string(whole);
-    };
-    // R12-09: parse epoch magnitude directly in uint64_t (never multiply ms/us/ns by 1e8 Ratio scale -> avoids overflow!)
-    if (tv.is_number_integer()) {
-        const std::int64_t i = tv.get<std::int64_t>();
-        return i >= 0 ? normalize_epoch(static_cast<std::uint64_t>(i), 0) : tv.dump();
-    }
-    if (tv.is_number_unsigned()) return normalize_epoch(tv.get<std::uint64_t>(), 0);
-    const std::string raw = tv.is_string() ? std::string(core::text::py_strip(tv.get_ref<const std::string&>())) : tv.dump();
-    if (raw.empty() || raw.front() == '-' || raw.front() == '+') return raw;
-    if (const auto utc = iso_deal_utc_ms(raw, is_tw)) return std::to_string(*utc);
-    const auto dot = raw.find('.');
-    const std::string_view whole_s = dot == std::string::npos ? std::string_view(raw) : std::string_view(raw).substr(0, dot);
-    const std::string_view frac_s = dot == std::string::npos ? std::string_view{} : std::string_view(raw).substr(dot + 1);
-    if (whole_s.empty() || (dot != std::string::npos && frac_s.empty())) return raw;
-    std::uint64_t whole = 0;
-    for (char c : whole_s) {
-        if (c < '0' || c > '9') return raw;
-        const std::uint64_t d = static_cast<std::uint64_t>(c - '0');
-        if (whole > (std::numeric_limits<std::uint64_t>::max() - d) / 10ULL) return raw;
-        whole = whole * 10ULL + d;
-    }
-    std::uint64_t frac_ms = 0;
-    for (std::size_t i = 0; i < frac_s.size(); ++i) {
-        if (frac_s[i] < '0' || frac_s[i] > '9') return raw;
-        if (i < 3) frac_ms = frac_ms * 10ULL + static_cast<std::uint64_t>(frac_s[i] - '0');
-    }
-    for (std::size_t i = frac_s.size(); i < 3; ++i) frac_ms *= 10ULL;
-    return normalize_epoch(whole, frac_ms);
+    if (is_zero_deal_ts(tv)) return "0";
+    if (const auto ms = parse_deal_ts_ms(tv, is_tw)) return std::to_string(*ms);
+    return tv.is_string() ? std::string(core::text::py_strip(tv.get_ref<const std::string&>())) : tv.dump();
 }
 
 std::int64_t lot_mult_from_order_local(const FeedJson& order, bool is_us) {
@@ -152,7 +122,9 @@ std::optional<core::Ratio> optional_deal_qty(const FeedJson& status, bool is_tw 
     };
     std::vector<NormDeal> norm_deals;
     std::map<std::string, std::size_t> seen_seqs;
-    for (const FeedJson& d : deals) {
+    const auto synth = strip_us_synthetic_deals(deals, raw_dq, !is_tw);
+    if (synth.status == UsSynthStatus::Conflict) return std::nullopt;
+    for (const FeedJson& d : synth.status == UsSynthStatus::Cleaned ? synth.deals : deals) {
         if (!d.is_object()) return std::nullopt;
         const auto q = strict_nonneg_ratio_local(field(d, "quantity"));
         if (!q || !q->is_positive()) return std::nullopt;
@@ -576,6 +548,8 @@ FeedJson normalize_trade_wire(const FeedJson& raw_trade, const std::string& alia
         status["id"] = oid;
     }
 
+    const auto synth = strip_us_synthetic_deals(field(status, "deals"), strict_exact_qty_ratio(field(status, "deal_quantity")), is_us);
+    if (synth.status == UsSynthStatus::Cleaned) status["deals"] = synth.deals;
     FeedJson out = FeedJson::object();
     out["order_id"] = oid;
     out["seqno"] = wire_str(field(order, "seqno"));
@@ -586,6 +560,11 @@ FeedJson normalize_trade_wire(const FeedJson& raw_trade, const std::string& alia
     out["order_quantity"] = field(order, "quantity");
     out["deal_quantity"] = field(status, "deal_quantity");
     out["cancel_quantity"] = field(status, "cancel_quantity");
+    if (synth.status == UsSynthStatus::Conflict) {
+        status["raw_status"] = wire_str(field(status, "status"));
+        for (const char* flag : {"deal_data_anomaly", "deal_conflict", "unproven_working"}) out[flag] = status[flag] = true;
+        out["status"] = status["status"] = "Unknown";
+    }
     std::optional<core::Ratio> low, high;
     for (const auto& d : field(status, "deals")) {
         const auto price = strict_exact_qty_ratio(field(d, "price"));
@@ -614,16 +593,16 @@ FeedJson normalize_trade_wire(const FeedJson& raw_trade, const std::string& alia
 bool retain_poll_deals(FeedJson& row, const FeedJson& previous, bool is_tw, core::Ratio dealt) {
     const FeedJson& old = field(field(previous, "status"), "deals");
     if (!old.is_array() || old.empty()) return true;
+    if (!field(row, "status").is_object()) return false;
     FeedJson& status = row["status"];
     FeedJson& current = status["deals"];
+    if (!current.is_null() && !current.is_array()) return false;
     if (current.is_null() || current.empty()) {
         current = old;
     } else {
         // Validate repeated sequences with the same parser as a single poll, including
         // conflicting prices and quantities. Keep earlier detail if a resend omits it.
-        const auto sequence = [](const FeedJson& item) {
-            return std::string(core::text::py_strip(wire_str(field(item, "seq"))));
-        };
+        const auto sequence = [](const FeedJson& item) { return deal_sequence(item).value_or(""); };
         FeedJson combined = status;
         std::map<std::string, std::size_t> by_seq;
         std::map<std::string, std::size_t> unsequenced;
@@ -652,6 +631,9 @@ bool retain_poll_deals(FeedJson& row, const FeedJson& previous, bool is_tw, core
         }
         const auto total = optional_deal_qty(combined, is_tw);
         if (!total || *total != dealt) return false;
+        auto synth = strip_us_synthetic_deals(current, dealt, !is_tw);
+        if (synth.status == UsSynthStatus::Conflict) return false;
+        if (synth.status == UsSynthStatus::Cleaned) current = std::move(synth.deals);
     }
     const auto merged = optional_deal_qty(status, is_tw);
     return merged && *merged == dealt;
@@ -754,14 +736,15 @@ void enforce_cancel_evidence_on_wire(FeedJson& norm, const FeedJson& raw, bool i
     const bool regressed = tracked != nullptr && (!obs_d || *obs_d < prev_d || !obs_c || *obs_c < prev_c);
     if (sum_bad || regressed) {
         norm["trade"]["status"]["raw_status"] = wire_str(field(norm, "status"));
-        if (!qty_bad && !obs_d && obs_c && !prev_c.is_positive() &&
-            !has_cancel_context(norm, status, tracked ? tracked->last_status : std::string{})) {
+        const bool cancelling = has_cancel_context(norm, status, tracked ? tracked->last_status : std::string{});
+        const bool over_filled = obs_d && obs_q && *obs_d > *obs_q && !field(status, "deals").empty();
+        const bool deals_anomaly = !qty_bad && (!obs_d || over_filled) && obs_c && !prev_c.is_positive() &&
+                                   (!cancelling || norm.value("deal_data_anomaly", false));
+        if (deals_anomaly) {
             norm["trade"]["status"]["deal_data_anomaly"] = norm["deal_data_anomaly"] = true;
             norm["trade"]["status"]["deal_conflict"] = norm["deal_conflict"] = true;
-        } else {
-            norm["trade"]["status"]["unverified_cancel"] = true;
-            norm["unverified_cancel"] = true;
         }
+        if (!deals_anomaly || cancelling) norm["trade"]["status"]["unverified_cancel"] = norm["unverified_cancel"] = true;
         norm["status"] = "Unknown";
         norm["trade"]["status"]["status"] = "Unknown";
         return;

@@ -64,8 +64,10 @@ void halt_etf_leg(EngineContext& ctx, const std::string& bot_id, storage::LegTyp
     auto fresh = ctx.db().get_bot(bot_id);
     const auto fb = fresh ? find_basket(*fresh, kind, index) : std::nullopt;
     if (!fb) return;
+    // V-P1-08: Tier-3 trailing stop must never receive a non-resumable permanent halt reason.
+    const std::string eff = (fb->is_t3() && !is_resumable_halt(reason)) ? std::string(kHaltSelling) : reason;
     for (auto& l : fb->legs()) {
-        if (l.symbol == symbol) l.halt_reason = reason;
+        if (l.symbol == symbol) l.halt_reason = eff;
     }
     refresh_basket_status(ctx, *fresh);
     ctx.db().save_bot(*fresh, ctx.now_iso());
@@ -89,7 +91,7 @@ std::optional<EtfMarket> check_open_basket(EngineContext& ctx, const storage::Bo
     if (sell && ctx.profile().tw() && mkt->session.is_preopen_auction) {
         // P1-13: 08:30 exit baskets are judged on today's reference prices (no print exists yet)
         if (!etf_preopen_refs_ready(ctx, *mkt)) return std::nullopt;
-        if (item.is_trailing_stop && etf_reference_nav_above_line(ctx, bot, &*mkt)) return std::nullopt;
+        if (is_protective_t3(item) && etf_reference_nav_above_line(ctx, bot, &*mkt)) return std::nullopt;
         return mkt;
     }
     // V-P1-14: NEVER evaluate or submit TW ETF buy baskets during 08:30-09:00 pre-open trial auction (wait for 09:00 RTH).
@@ -193,7 +195,7 @@ std::optional<EtfMarket> check_open_basket(EngineContext& ctx, const storage::Bo
         ctx.touch();
         return mkt;
     }
-    if (item.is_trailing_stop) {
+    if (is_protective_t3(item)) {
         // V-07: if ANY order or fill already exists for this basket, NEVER unfire_basket (would orphan live broker orders!)
         bool any_started = std::any_of(b.legs().begin(), b.legs().end(),
                                        [](const auto& l) { return l.filled_shares.is_positive(); });
@@ -297,7 +299,7 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
         if (!ref_today.is_positive() && !ctx.profile().paper) return std::nullopt;
         px = ref_today.is_positive() ? ref_today : (quote->prev_close.is_positive() ? quote->prev_close : quote->price);
         if (!px.is_positive()) return std::nullopt;
-        if (item.is_trailing_stop) {
+        if (is_protective_t3(item)) {
             if (etf_reference_nav_above_line(ctx, *bot, nullptr)) return std::nullopt;
             const auto [ld, lu] = tw_price_limits(ctx, item.symbol);
             (void)lu;
@@ -313,7 +315,7 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
     const Px ref = item.original_trigger_price;
     std::optional<Px> bound;
     if (ref.is_positive() && !sell) bound = px_scale_pct(ref, item.max_chase_pct, true);
-    if (ref.is_positive() && sell && !item.is_trailing_stop) bound = px_scale_pct(ref, item.max_drop_pct, false);
+    if (ref.is_positive() && sell && !is_protective_t3(item)) bound = px_scale_pct(ref, item.max_drop_pct, false);
     if (!claim_active_compensation(ctx, item.id)) return std::nullopt;
     item.status = core::CompStatus::Processing;
     item.cash_deferred = false;  // V-P1-02: mirror DB claim clear in memory
@@ -426,18 +428,21 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
                 storage::OrderRecord o;
                 o.bot_id = bot->id; o.leg_type = item.leg_type; o.leg_index = item.leg_index;
                 o.etf_basket_id = item.etf_basket_id; o.symbol = item.symbol; o.action = item.action;
+                const core::RejectCategory cat = row.reject_category.value_or(market::classify_rejection(row.message));
+                if (!row.block_code) o.status = core::OrderStatus::Rejected;
+                o.reject_category = cat;
                 note_leg_failure(ctx, o, row.message);
                 // The shared finalizer already applied broker rejection policy and stamped the delay once.
                 if (row.block_code) {
                     ++rem_item.retry_count;
                     defer(ctx, rem_item, "剩餘拆單暫未送出：" + row.message,
-                          backoff_seconds(rem_item.retry_count, rem_item.is_trailing_stop));
+                          backoff_seconds(rem_item.retry_count, is_protective_t3(rem_item)));
                 }
             } else {
                 if (out_abort_basket && row.outcome == "offline") *out_abort_basket = true;
                 defer(ctx, rem_item,
                       "剩餘拆單暫未送出：" + (row.message.empty() ? std::string("部分送出") : row.message) + "，稍後重試",
-                      backoff_seconds(std::max<std::int64_t>(rem_item.retry_count, 1), rem_item.is_trailing_stop));
+                      backoff_seconds(std::max<std::int64_t>(rem_item.retry_count, 1), is_protective_t3(rem_item)));
             }
         }
     } else if (row.outcome == "kill") {
@@ -461,15 +466,18 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
         storage::OrderRecord o;
         o.bot_id = bot->id; o.leg_type = item.leg_type; o.leg_index = item.leg_index;
         o.etf_basket_id = item.etf_basket_id; o.symbol = item.symbol; o.action = item.action;
+        const core::RejectCategory cat = row.reject_category.value_or(market::classify_rejection(row.message));
+        if (!row.block_code) o.status = core::OrderStatus::Rejected;
+        o.reject_category = cat;
         note_leg_failure(ctx, o, row.message);
         const std::int64_t attempts = leg_attempts_of(ctx, bot->id, item.leg_type, item.leg_index, item.symbol);
-        const core::RejectCategory cat = row.reject_category.value_or(market::classify_rejection(row.message));
-        const bool protective_exit = item.is_trailing_stop || (item.leg_type == storage::LegType::TpTier && item.leg_index == 3);
+        const bool protective_exit = is_protective_t3(item);
         const bool counting = market::is_counting_rejection(cat);
         const auto retry = rejection_retry_delay(item, cat, protective_exit);
         const bool permanent = row.block_code ? (!protective_exit && counting && attempts >= kMaxEtfLegAttempts) : !retry;
         if (permanent) {
-            const std::string hreason = attempts >= kMaxEtfLegAttempts ? kHaltRejectCap : kHaltRejectPermanent;
+            const std::string hreason = protective_exit ? std::string(kHaltSelling)
+                : (attempts >= kMaxEtfLegAttempts ? std::string(kHaltRejectCap) : std::string(kHaltRejectPermanent));
             halt_etf_leg(ctx, bot->id, item.leg_type, item.leg_index, item.symbol, hreason);
             close_etf_comp(ctx, item, core::CompStatus::Failed,
                            "自組ETF 成分股 " + item.symbol + " 補單中止（" + hreason + "）：" + row.message);
@@ -493,7 +501,7 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
                 Json ap = Json::object();
                 ap["bot_id"] = bot->id;
                 ap["symbol"] = item.symbol;
-                ap["reason"] = "自組ETF 移動停利 " + item.symbol + " 暫時遭拒（" + row.message + "），已保留原委託限制，將依重試上限處理";
+                ap["reason"] = "自組ETF 移動停利 " + item.symbol + " 暫時遭拒（" + row.message + "），已保留原委託限制，將持續自動重試";
                 if (auto tev = emit_throttled(ctx, "etf_t3_reject:" + bot->id + ":" + item.symbol,
                                               make_event("trailing_stop_unfilled_alert", std::move(ap)), 300'000, true)) {
                     events.push_back(std::move(*tev));
@@ -514,7 +522,7 @@ std::optional<EngineEvent> run_etf_comp(EngineContext& ctx, OrderGateway& gw, st
         defer(ctx, item,
               "第 " + std::to_string(std::max<std::int64_t>(item.retry_count, 1)) + " 次未成功：" +
                   (row.message.empty() ? std::string("部分送出") : row.message) + "，當日將自動重試",
-              backoff_seconds(std::max<std::int64_t>(item.retry_count, 1), item.is_trailing_stop));
+              backoff_seconds(std::max<std::int64_t>(item.retry_count, 1), is_protective_t3(item)));
     }
     refresh_etf_bot(ctx, bot->id);
     if (!row.sent.is_positive()) return std::nullopt;

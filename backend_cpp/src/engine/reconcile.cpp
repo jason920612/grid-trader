@@ -135,7 +135,7 @@ Json reconcile_positions_unrecorded(EngineContext& ctx) {
     out["message"] = std::string(overall ? "券商對帳有差異，請核對成交與餘額。" : (unverified ? "對帳尚未完成。" : "券商對帳一致。")) +
                      summary;
     if (overall) ctx.emit(make_event("account_mismatch", out));
-    if (ctx.cash_block().active && cash.supported && cash.status != "unverified") check_cash_block_recovery_after_pool_change(ctx);
+    if (ctx.cash_block().has_any() && cash.supported && cash.status != "unverified") check_cash_block_recovery_after_pool_change(ctx);
     return out;
 }
 

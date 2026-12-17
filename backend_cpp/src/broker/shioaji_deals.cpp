@@ -22,31 +22,6 @@
 namespace gt::broker {
 namespace {
 
-std::optional<std::int64_t> parse_deal_ts_ms(const FeedJson& v, bool is_tw) {
-    if (v.is_null() || v.is_boolean()) return std::nullopt;
-    if (v.is_number_integer() || v.is_number_unsigned()) {
-        const auto raw_opt = wire_int(v);
-        if (!raw_opt || *raw_opt <= 0) return std::nullopt;
-        const std::int64_t raw = *raw_opt;
-        if (raw >= 1'000'000'000'000'000'000LL) return raw / 1'000'000LL;  // ns
-        if (raw >= 1'000'000'000'000'000LL) return raw / 1'000LL;          // us
-        if (raw >= 1'000'000'000'000LL) return raw;                        // ms
-        if (raw >= 1'000'000'000LL && raw <= 4'102'444'800LL) return raw * 1'000LL;  // s
-        return std::nullopt;
-    }
-    if (v.is_string()) {
-        const std::string s(core::text::py_strip(v.get_ref<const std::string&>()));
-        if (s.empty()) return std::nullopt;
-        if (auto utc = iso_deal_utc_ms(s, is_tw)) return utc;
-        // Handle plain epoch string if broker serialized int as string.
-        if (const auto raw = wire_int(v); raw && *raw > 0) {
-            return parse_deal_ts_ms(FeedJson(*raw), is_tw);
-        }
-    }
-    return std::nullopt;
-}
-
-
 std::string parse_trade_date_ymd_fallback(std::string_view raw) {
     const std::string_view s = core::text::py_strip(raw);
     if (s.size() == 10 && s[4] == '-' && s[7] == '-' && core::parse_iso_date(s).has_value()) return std::string(s);
@@ -233,8 +208,11 @@ void parse_trade_deals_and_status(const FeedJson& w, const FeedJson& status, con
     if (!deals.is_null() && !deals.is_array()) {
         deal_corrupt = true;
     } else if (deals.is_array()) {
+        // A conflict leaves `synth.deals` empty: no row of a contradictory list is counted.
+        const auto synth = strip_us_synthetic_deals(deals, previous_dq, is_us);
+        if (synth.status == UsSynthStatus::Conflict) deal_corrupt = true;
         std::size_t idx = 0;
-        for (const FeedJson& d : deals) {
+        for (const FeedJson& d : synth.status == UsSynthStatus::None ? deals : synth.deals) {
             const std::size_t orig_idx = idx++;
             if (!d.is_object()) {
                 deal_corrupt = true;

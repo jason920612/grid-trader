@@ -451,6 +451,13 @@ Json dashboard(storage::DataStore& store, BrokerType aid, std::int64_t now_utc_m
     guard["effective_free_cash_usd"] = money(live != nullptr && live->effective_free ? *live->effective_free : free_cash);
     guard["cash_block_active"] = live != nullptr && live->cash_block_active;
     guard["cash_block_reason"] = live != nullptr ? live->cash_block_reason : std::string();
+    Json notices = Json::array();
+    if (live != nullptr) {
+        for (const auto& n : live->cash_insufficient_orders) {
+            notices.push_back({{"symbol", n.symbol}, {"required_net_usd", money(n.required_net)}, {"reason", n.reason}});
+        }
+    }
+    guard["cash_insufficient_orders"] = std::move(notices);
     out["anti_default_guard"] = std::move(guard);
     out["settings"] = masked_settings(s, latched);
     out["pools"] = storage::codec::encode_pools(p);

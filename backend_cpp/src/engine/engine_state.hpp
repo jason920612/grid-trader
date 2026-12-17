@@ -93,14 +93,18 @@ struct CashBlockState {
         Money required_net;
         std::string block_code;
         std::int64_t updated_mono_ms{0};
+        std::string reason;
     };
-    std::map<std::string, Requirement> blocked;  // symbol key -> requirement
-    bool active{false};
+    std::map<std::string, Requirement> blocked;       // account-level blocks (BalanceUnavailable / CashMismatch)
+    std::map<std::string, Requirement> insufficient;  // per-order InsufficientCash notices (non-blocking globally)
+    bool active{false};                               // true ONLY for account-level blocks
     bool alert_notified{false};
     std::string last_reason;
     std::map<std::string, std::int64_t> last_alert_mono;  // "SYM:code"
     std::optional<std::int64_t> last_recovery_alert_mono;
     std::optional<EngineEvent> pending_recovery;
+
+    [[nodiscard]] bool has_any() const noexcept { return active || !blocked.empty() || !insufficient.empty(); }
 };
 
 // The cash half of the last reconciliation (_last_reconciliation["cash"]).
@@ -111,6 +115,8 @@ struct CashReport {
     std::optional<Money> adjusted_diff;
     Money local_expected;
     Money tolerance = Money::from_units(1);
+    std::int64_t mono_ms{0};
+    std::int64_t utc_ms{0};
     Json json = Json::object();
 };
 

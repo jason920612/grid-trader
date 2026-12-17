@@ -124,6 +124,11 @@ SubmitOutcome OrderGateway::finish(SubmitIntent& in, const broker::BrokerOrderRe
             set_status(o, core::OrderStatus::Unknown);
             o.broker_order_id = broker_id;
             retain_initial();
+            if (res.initial_trade && res.initial_trade->status == broker::TradeStatus::Unknown &&
+                (res.initial_trade->status_detail == broker::kPendingSubmit ||
+                 res.initial_trade->status_detail == broker::kInactivePending)) {
+                ctx.db().set_kv("pending_ack:" + o.id, res.initial_trade->status_detail, o.created_at);
+            }
             ctx.db().save_order(o);
             leg_after(ctx, o, SubmitKind::Unknown);
         });
@@ -180,6 +185,11 @@ SubmitOutcome OrderGateway::finish(SubmitIntent& in, const broker::BrokerOrderRe
             set_status(o, core::OrderStatus::Submitted);
             o.broker_order_id = broker_id;
             retain_initial();
+            if (res.initial_trade && res.initial_trade->status == broker::TradeStatus::Unknown &&
+                (res.initial_trade->status_detail == broker::kPendingSubmit ||
+                 res.initial_trade->status_detail == broker::kInactivePending)) {
+                ctx.db().set_kv("pending_ack:" + o.id, res.initial_trade->status_detail, o.created_at);
+            }
             ctx.db().save_order(o);
             leg_after(ctx, o, SubmitKind::Submitted);
         });

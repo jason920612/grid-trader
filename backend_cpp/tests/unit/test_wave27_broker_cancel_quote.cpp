@@ -569,5 +569,211 @@ TEST_CASE("R26-S1-P2-01 price change never replaces an independent snapshot refe
         CHECK(q->prev_close == px("100"));
     }
 }
+
+TEST_CASE("US Shioaji 1.8.1 leaked seq=1 ts=0 synthetic deal strips cleanly while preserving negative guards") {
+    Rig h(false);
+    Rig tw(true);
+    const broker::native::AccountSelector us_acct{"H", "9A95", "0123456", "", true};
+    const broker::native::AccountSelector tw_acct{"S", "9A95", "0123456", "", true};
+    auto make_us_raw = [](FeedJson deals, const char* id = "R27", const char* avg = "147.85", const char* dq = "40") {
+        auto row = native_broker_fixture::trade(false, id, "Filled", 40, 0);
+        row["order"]["quantity"] = row["status"]["order_quantity"] = 40;
+        row["order"]["price"] = "147.95";
+        row["status"]["avg_price"] = avg;
+        row["status"]["deal_quantity"] = dq;
+        row["status"]["deals"] = std::move(deals);
+        return row;
+    };
+    auto wrap_wire = [](FeedJson raw) {
+        const std::string oid = raw.at("order").at("id").get<std::string>();
+        return FeedJson{
+            {"order_id", oid},
+            {"seqno", raw.at("order").at("seqno")},
+            {"status", raw.at("status").at("status")},
+            {"deal_quantity", raw.at("status").at("deal_quantity")},
+            {"trade", std::move(raw)},
+        };
+    };
+    auto norm_and_verify = [&](const FeedJson& raw, bool is_us) {
+        FeedJson nw = broker::native::normalize_trade_wire(raw, {}, is_us);
+        broker::native::enforce_cancel_evidence_on_wire(nw, raw, is_us, is_us ? us_acct : tw_acct, nullptr, true);
+        return nw;
+    };
+
+    // Positive A: leaked seq="1" ts=0.0 placeholder alongside dated fractional-epoch fill -> clean Filled.
+    auto clean_raw = make_us_raw(FeedJson::array({
+        {{"seq", "1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", 0.0}},
+        {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "1797517927.433"}}}));
+    h.io->trades = FeedJson::array({wrap_wire(clean_raw)});
+    const auto st = h.poll();
+    CHECK(st.status == TradeStatus::Filled);
+    CHECK_FALSE(st.deal_data_anomaly);
+    CHECK_FALSE(st.deal_conflict);
+    CHECK_FALSE(st.price_conflict);
+    CHECK(st.filled_qty == Shares::of(40));
+    CHECK(st.exact_avg_fill_price == m4a::ratio("147.85"));
+    REQUIRE(st.deals.size() == 1U);
+    CHECK(st.deals[0].seq == "r1");
+    CHECK(st.deals[0].ts_utc_ms == std::optional<std::int64_t>{1797517927433LL});
+
+    const auto nw = norm_and_verify(clean_raw, true);
+    CHECK(nw.at("status") == "Filled");
+    CHECK_FALSE(nw.value("deal_data_anomaly", false));
+    CHECK_FALSE(nw.value("deal_conflict", false));
+    REQUIRE(nw.at("trade").at("status").at("deals").size() == 1U);
+    CHECK(nw.at("trade").at("status").at("deals")[0].at("seq") == "r1");
+
+    // Positive B: stale partial synthetic + multi-fill real deals summing to explicit deal_quantity.
+    auto multi_raw = make_us_raw(FeedJson::array({
+        {{"seq", "1"}, {"price", "147.875"}, {"quantity", "10"}, {"ts", "0"}},
+        {{"seq", "r1"}, {"price", "147.8"}, {"quantity", "10"}, {"ts", "1797517927.100"}},
+        {{"seq", "r2"}, {"price", "147.9"}, {"quantity", "30"}, {"ts", "2026-12-17T14:32:07.433Z"}}}),
+        "R27M", "147.875", "40");
+    h.io->trades = FeedJson::array({wrap_wire(multi_raw)});
+    const auto st_multi = h.api->sync_open_orders({"R27M"}, true).at("R27M");
+    CHECK(st_multi.status == TradeStatus::Filled);
+    CHECK_FALSE(st_multi.deal_data_anomaly);
+    CHECK_FALSE(st_multi.deal_conflict);
+    CHECK(st_multi.filled_qty == Shares::of(40));
+    CHECK(st_multi.exact_avg_fill_price == m4a::ratio("147.875"));
+    CHECK(norm_and_verify(multi_raw, true).at("status") == "Filled");
+
+    // Negative 1: TW must NEVER strip seq="1" ts=0.0 duplicates.
+    auto tw_raw = native_broker_fixture::trade(true, "R27", "Filled", 3, 0);
+    tw_raw["order"]["quantity"] = tw_raw["status"]["order_quantity"] = 3;
+    tw_raw["order"]["price"] = tw_raw["status"]["avg_price"] = "100";
+    tw_raw["status"]["deals"] = FeedJson::array({
+        {{"seq", "1"}, {"price", "100"}, {"quantity", 3}, {"ts", 0.0}},
+        {{"seq", "r1"}, {"price", "100"}, {"quantity", 3}, {"ts", "1797517927.433"}}});
+    tw.io->trades = FeedJson::array({wrap_wire(tw_raw)});
+    const auto tw_st = tw.poll();
+    CHECK(tw_st.status == TradeStatus::Unknown);
+    CHECK(tw_st.deal_data_anomaly);
+    CHECK(tw_st.deal_conflict);
+    const auto tw_nw = norm_and_verify(tw_raw, false);
+    CHECK(tw_nw.at("status") == "Unknown");
+    CHECK(tw_nw.value("deal_data_anomaly", false));
+    CHECK(tw_nw.value("deal_conflict", false));
+    REQUIRE(tw_nw.at("trade").at("status").at("deals").size() == 2U);
+
+    // Negative 2-4: non-zero ts, mismatched synthetic price, or incomplete real sum stays Unknown + anomaly.
+    auto short_raw = make_us_raw(FeedJson::array({
+        {{"seq", "1"}, {"price", "147.85"}, {"quantity", "20"}, {"ts", 0.0}},
+        {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "15"}, {"ts", "1797517927.433"}}}),
+        "R27B4", "147.85", "20");
+    short_raw["order"]["quantity"] = short_raw["status"]["order_quantity"] = 20;
+    for (const auto& bad : {
+             make_us_raw(FeedJson::array({
+                 {{"seq", "1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "1797517927.100"}},
+                 {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "1797517927.433"}}}), "R27B1"),
+             make_us_raw(FeedJson::array({
+                 {{"seq", "1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", 17}},
+                 {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "1797517927.433"}}}), "R27B2"),
+             make_us_raw(FeedJson::array({
+                 {{"seq", "1"}, {"price", "140.00"}, {"quantity", "40"}, {"ts", 0.0}},
+                 {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "1797517927.433"}}}), "R27B3"),
+             short_raw}) {
+        const std::string bid = bad.at("order").at("id").get<std::string>();
+        h.io->trades = FeedJson::array({wrap_wire(bad)});
+        const auto bad_st = h.api->sync_open_orders({bid}, true).at(bid);
+        CHECK(bad_st.status == TradeStatus::Unknown);
+        CHECK(bad_st.deal_data_anomaly);
+        const auto bad_nw = norm_and_verify(bad, true);
+        CHECK(bad_nw.at("status") == "Unknown");
+        CHECK(bad_nw.value("deal_data_anomaly", false));
+        REQUIRE(bad_nw.at("trade").at("status").at("deals").size() == 2U);
+    }
+
+    // Codex P1-01 + P2-01 + Timestamp parity: missing deal_quantity, unpriced/multi synthetic, Cancelled mismatch
+    auto missing_dq = make_us_raw(FeedJson::array({
+        {{"seq", "1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "-0.0"}},
+        {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "1.797517927433e9"}}}), "R27M2");
+    missing_dq["status"]["deal_quantity"] = nullptr;
+    auto two_syn = make_us_raw(FeedJson::array({
+        {{"seq", "1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", -0.0}},
+        {{"seq", "1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "-0.0"}},
+        {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "1797517927433.5"}}}), "R27M3");
+    auto zero_syn = make_us_raw(FeedJson::array({
+        {{"seq", "1"}, {"price", "0"}, {"quantity", "40"}, {"ts", 0}},
+        {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "1797517927433.5"}}}), "R27Z");
+    auto cancelled_mismatch = make_us_raw(FeedJson::array({
+        {{"seq", "1"}, {"price", "147.85"}, {"quantity", "20"}, {"ts", 0}},
+        {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "15"}, {"ts", 1797517927.433}}}), "R27C", "147.85", "20");
+    cancelled_mismatch["order"]["quantity"] = cancelled_mismatch["status"]["order_quantity"] = 20;
+    cancelled_mismatch["status"]["status"] = "Cancelled";
+    cancelled_mismatch["status"]["cancel_quantity"] = 0;
+    for (const auto& bad : {missing_dq, two_syn, zero_syn, cancelled_mismatch}) {
+        const std::string bid = bad.at("order").at("id").get<std::string>();
+        h.io->trades = FeedJson::array({wrap_wire(bad)});
+        const auto st2 = h.api->sync_open_orders({bid}, true).at(bid);
+        CHECK(st2.status == TradeStatus::Unknown);
+        CHECK(st2.deal_data_anomaly);
+        const auto nw2 = norm_and_verify(bad, true);
+        CHECK(nw2.at("status") == "Unknown");
+        CHECK(nw2.value("deal_data_anomaly", false));
+        if (bid == "R27C") CHECK(nw2.value("unverified_cancel", false));
+    }
+
+    // Valid sci / fractional-ms timestamps alongside "-0.0" synthetic strip cleanly!
+    for (const FeedJson& ts_val : {FeedJson("1.797517927433e9"), FeedJson("1797517927433.5")}) {
+        auto ok_sci = make_us_raw(FeedJson::array({
+            {{"seq", "1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", "-0.0"}},
+            {{"seq", "r1"}, {"price", "147.85"}, {"quantity", "40"}, {"ts", ts_val}}}), "R27S");
+        h.io->trades = FeedJson::array({wrap_wire(ok_sci)});
+        const auto st_sci = h.api->sync_open_orders({"R27S"}, true).at("R27S");
+        CHECK(st_sci.status == TradeStatus::Filled);
+        CHECK_FALSE(st_sci.deal_data_anomaly);
+        REQUIRE(st_sci.deals.size() == 1U);
+        CHECK(st_sci.deals[0].ts_utc_ms == std::optional<std::int64_t>{1797517927433LL});
+    }
+}
+
+TEST_CASE("D05-P3-1 & D12-P1-2 & P2-A: same-seqno backfill, contract.fetch OES + exchange conflict isolation") {
+    // D05-P3-1: retain_poll_deals merges differing seqno AND backfills null price/ts on the SAME seqno!
+    FeedJson prev = native_broker_fixture::trade(false, "OID-P3", "PartFilled", 2, 0);
+    prev["status"]["deals"] = FeedJson::array({{{"seqno", "d-seqno-1"}, {"price", "100"}, {"quantity", "2"}, {"ts", "2026-12-17T15:00:00Z"}}});
+    FeedJson poll = native_broker_fixture::trade(false, "OID-P3", "Filled", 5, 0);
+    poll["status"]["deals"] = FeedJson::array({{{"seqno", "d-seqno-2"}, {"price", "101"}, {"quantity", "3"}, {"ts", "2026-12-17T15:00:01Z"}}});
+    CHECK(broker::native::retain_poll_deals(poll, prev, false, core::Ratio::from_units(5)));
+    CHECK(poll.at("status").at("deals").size() == 2U);
+
+    FeedJson p_null = native_broker_fixture::trade(false, "OID-P3B", "PartFilled", 2, 0);
+    p_null["status"]["deals"] = FeedJson::array({{{"seqno", "s-same"}, {"price", nullptr}, {"quantity", "2"}, {"ts", nullptr}}});
+    FeedJson p_back = native_broker_fixture::trade(false, "OID-P3B", "Filled", 2, 0);
+    p_back["status"]["deals"] = FeedJson::array({{{"seqno", "s-same"}, {"price", "100"}, {"quantity", "2"}, {"ts", "2026-12-17T15:00:00Z"}}});
+    CHECK(broker::native::retain_poll_deals(p_back, p_null, false, core::Ratio::from_units(2)));
+    REQUIRE(p_back.at("status").at("deals").size() == 1U);
+    CHECK(p_back.at("status").at("deals")[0].at("price") == "100");
+    CHECK(p_back.at("status").at("deals")[0].at("ts") == "2026-12-17T15:00:00Z");
+
+    gt::native_test::MockShioajiV181Server srv;
+    FeedJson payload;
+    srv.set_handler([&](const gt::native_test::RecordedRequest&) { return gt::native_test::MockResponse(200, payload.dump()); });
+    auto snap = std::make_shared<broker::native::SessionSnapshot>();
+    snap->endpoint = broker::native::NativeEndpoint{{}, srv.base_url(), "Bearer k:s", false};
+    snap->instance_id = srv.instance_id();
+    broker::native::NativeSessionState st;
+    st.active_snap = snap;
+    core::ManualClock clk(m4a::tpe("2026-12-18", 9, 0), 1000);
+    broker::native::RequestFence fence{snap, clk.now_mono_ms() + 10'000, nullptr, nullptr, nullptr};
+
+    // P2-A + D12-P1-2: matching duplicate passes, conflicting exchanges (TSE vs OES on 2330) are excluded cleanly.
+    payload = {{"contracts", FeedJson::array({
+        nullptr, {{"code", "TXF"}, {"exchange", "TAIFEX"}, {"security_type", "FUT"}, {"region", "TW"}},
+        {{"code", "2330"}, {"exchange", "TSE"}, {"security_type", "STK"}, {"region", "TW"}},
+        {{"code", "6589"}, {"exchange", "OES"}, {"security_type", "STK"}, {"region", "TW"}},
+        {{"code", "6589"}, {"exchange", "OES"}, {"security_type", "STK"}, {"region", "TW"}},
+        {{"code", "2330"}, {"exchange", "OES"}, {"security_type", "STK"}, {"region", "TW"}}})}};
+    const auto ok = broker::native::handle_contract_fetch(st, fence, clk, FeedJson{{"region", "TW"}}, {});
+    REQUIRE(ok.has_value());
+    CHECK(ok->at("total") == 1);
+    CHECK(ok->at("skipped_invalid") == 4);
+    CHECK(ok->at("skipped_duplicate") == 1);
+    CHECK(st.contracts.count({"TW", "6589"}) == 1U);
+    CHECK(st.contracts.count({"TW", "2330"}) == 0U);
+    payload = {{"contracts", FeedJson::array({{{"code", "2330"}, {"exchange", "TSE"}, {"security_type", "STK"}, {"region", "TW"}},
+                                             {{"code", "2330"}, {"exchange", "OES"}, {"security_type", "STK"}, {"region", "TW"}}})}};
+    CHECK_FALSE(broker::native::handle_contract_fetch(st, fence, clk, FeedJson{{"region", "TW"}}, {}).has_value());
+}
 }  // TEST_SUITE
 }  // namespace wave27

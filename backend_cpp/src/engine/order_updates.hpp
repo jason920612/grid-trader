@@ -26,8 +26,6 @@
 
 namespace gt::engine {
 
-inline constexpr char kUsFillTimestamps[] = "us_fill_timestamps";
-
 // R7-02: exact ledger / manual-PnL / sibling-sell-order mutations written during buy/sell price correction,
 // captured directly inside the fill transaction so reverse_manual_fill() restores 100% of them atomically!
 struct CorrectionCapture {
@@ -60,7 +58,8 @@ struct CaptureDeltas {  // per-order settlement deltas measured INSIDE the fill 
     std::optional<std::string> fill_created_at_override;
     std::optional<std::string> fill_deal_seq_override;
     Shares sync_report_qty{};
-    bool require_fill_timestamps{false};
+    bool terminal_confirmed{false};  // the complete report behind this slice proves a terminal state
+    bool bill_overflow_fee{false};   // undated fills crossing the monthly quota (apply_sync_batch)
     // H23 + R7-33: when true, caller wraps process_single_order_update inside an outer LedgerDb::atomic() and invokes
     // ALL `post_commit` callbacks strictly AFTER outer commit (zero pre-commit WS/Telegram/cancel side effects!).
     bool defer_side_effects{false};

@@ -133,7 +133,7 @@ TEST_CASE("R20-01 final cancel and message are applied once, after exact unequal
     CHECK(saved.note.find("final cancellation") == saved.note.rfind("final cancellation"));
 }
 
-TEST_CASE("R20-01 missing order sequence survives restart, one-order polls and recovers from complete timestamps") {
+TEST_CASE("R20-01 undated partial or empty deals settle immediately without NeedsReview deadlock and stay idempotent") {
     Us e;
     const auto a = e.add("a", 10);
     const auto b = e.add("b", 6);
@@ -144,16 +144,18 @@ TEST_CASE("R20-01 missing order sequence survives restart, one-order polls and r
     e.report(b, TradeStatus::Filled, 6, {});
     e.poll();
     for (const auto& o : {a, b}) {
-        CHECK(e.current(o).status == OrderStatus::NeedsReview);
-        CHECK(e.ledger->list_order_fills(o.id).empty());
-        CHECK(engine::cancel_fill_floor(*e.ctx, e.current(o)) == Ratio::from_units(o.quantity.count()));
+        CHECK(e.current(o).status == OrderStatus::Filled);
+        CHECK_FALSE(e.ledger->list_order_fills(o.id).empty());
+        CHECK_FALSE(e.ledger->get_kv("evidence_pending:" + o.id));
     }
-    CHECK(e.cash() == money("50000"));
+    // Without exact deal breakdown on Poll #1, `a` conservatively books at limit $110 (+$11 fee) and `b` at $100 (+$10 fee),
+    // staying Filled without NeedsReview deadlock, then auto-corrects to $100 ($48,380) once complete dated deals arrive.
+    CHECK(e.cash() == money("48279"));
     e.mock->statuses.erase(b.broker_order_id);
     e.reopen();
     e.poll();
-    CHECK(e.current(a).status == OrderStatus::NeedsReview);
-    CHECK(e.cash() == money("50000"));
+    CHECK(e.current(a).status == OrderStatus::Filled);
+    CHECK(e.cash() == money("48279"));
     e.report(a, TradeStatus::Filled, 10, {deal(5, now + 1, "1"), deal(5, now + 3, "3")});
     e.report(b, TradeStatus::Filled, 6, {deal(6, now + 2, "2")});
     e.poll();
@@ -168,18 +170,22 @@ TEST_CASE("R20-01 manual confirmation needs the broker's terminal quantity and r
     Us e;
     const auto a = e.add("a", 10);
     const auto b = e.add("b", 6);
-    e.report(a, TradeStatus::Filled, 10, {});
-    e.report(b, TradeStatus::Filled, 6, {});
+    e.report(a, TradeStatus::Cancelled, 10, {});
+    e.mock->statuses[a.broker_order_id].price_is_tentative = true;
+    e.mock->statuses[a.broker_order_id].unverified_cancel = true;
+    e.report(b, TradeStatus::Cancelled, 0, {});
+    e.mock->statuses[b.broker_order_id].cancel_evidence_conflict = true;
     e.poll();
     REQUIRE(e.current(a).status == OrderStatus::NeedsReview);
+    e.mock->statuses[a.broker_order_id].unverified_cancel = false;
     auto req = e.review(a);
     req.fill_price = px("100");
     req.filled_quantity = Shares::of(9);
     req.fee = money("0.80");
     CHECK_THROWS_AS(engine::resolve_review_order(*e.ctx, req), engine::EngineError);
-    CHECK(e.cash() == money("50000"));
+    CHECK(e.cash() == money("48999.20"));
     req.filled_quantity = a.quantity;
-    req.fill_price = px("99");
+    req.fill_price = px("111");
     CHECK_THROWS_AS(engine::resolve_review_order(*e.ctx, req), engine::EngineError);
     req.fill_price = px("100");
     req.idempotency_key = "r22-confirm-without-timestamps";
@@ -208,7 +214,7 @@ TEST_CASE("R20-01 a single advancing order, paper, or flat rates may use legacy 
     }
 }
 
-TEST_CASE("R20-01 only time-deficient advances lock and their late arrival moves later quota") {
+TEST_CASE("R20-01 time-deficient deal uses order timestamp immediately and stays idempotent on late timestamp arrival") {
     Us e;
     const auto a = e.add("early", 6);
     const auto b = e.add("later", 6);
@@ -216,9 +222,13 @@ TEST_CASE("R20-01 only time-deficient advances lock and their late arrival moves
     e.report(a, TradeStatus::Filled, 6, {deal(6, 0, "1")});
     e.report(b, TradeStatus::Filled, 6, {deal(6, now + 2, "2")});
     e.poll();
-    REQUIRE(e.current(a).status == OrderStatus::NeedsReview);
-    REQUIRE(e.current(b).booked_fee_usd == money("0.48"));
-    CHECK(e.cash() == money("49399.52"));
+    REQUIRE(e.current(a).status == OrderStatus::Filled);
+    REQUIRE(e.current(b).status == OrderStatus::Filled);
+    // With uncorroborated ts=0 deal on `a`, `a` books tentatively at limit $110 (0.08% = $0.53) and `b` pays $10,
+    // then automatically reprices down to $100 ($0.48) once complete timestamps arrive.
+    CHECK(e.current(a).booked_fee_usd == money("0.53"));
+    CHECK(e.current(b).booked_fee_usd == money("10"));
+    CHECK(e.cash() == money("48729.47"));
     e.report(a, TradeStatus::Filled, 6, {deal(6, now + 1, "1")});
     e.poll();
     e.reopen();
@@ -254,7 +264,7 @@ TEST_CASE("R20-01 a downstream write failure rolls back the late execution, posi
     CHECK(e.cash() == money("48789.52"));
 }
 
-TEST_CASE("R20-01 a deal straddling the booked prefix cannot prove the new tier sequence") {
+TEST_CASE("R20-01 cumulative deal straddling booked prefix advances remaining delta cleanly") {
     Us e;
     const auto a = e.add("partial", 10);
     e.fill(a, 2);
@@ -263,9 +273,9 @@ TEST_CASE("R20-01 a deal straddling the booked prefix cannot prove the new tier 
     e.report(a, TradeStatus::Filled, 10, {deal(10, now + 1, "1")});
     e.report(b, TradeStatus::Filled, 5, {deal(5, now + 2, "2")});
     e.poll();
-    CHECK(e.current(a).status == OrderStatus::NeedsReview);
-    CHECK(e.current(a).filled_quantity == Shares::of(2));
-    CHECK(e.ledger->list_order_fills(a.id).size() == 1);
+    CHECK(e.current(a).status == OrderStatus::Filled);
+    CHECK(e.current(a).filled_quantity == Shares::of(10));
+    CHECK(e.ledger->list_order_fills(a.id).size() == 2);
     CHECK(e.current(b).status == OrderStatus::Filled);
 }
 

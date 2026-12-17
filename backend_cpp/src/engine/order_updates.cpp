@@ -112,6 +112,7 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
     }
     const auto upd_exact = upd.exact_filled_qty.value_or(Ratio::from_units(upd.filled_qty.count()));
     const bool timed_slice = capture && capture->fill_created_at_override && capture->sync_report_qty.is_positive();
+    const bool overflow_billed = capture && capture->bill_overflow_fee;
     const auto reported = timed_slice ? Ratio::from_units(capture->sync_report_qty.count()) : upd_exact;
     if (!manual && incomplete_deal_coverage(upd) && ((!upd.deal_data_anomaly && !upd.deal_conflict) || upd.unpriced_deals_present))
         order.pricing_requires_deals = true;
@@ -135,7 +136,7 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
         (upd.exact_filled_qty && *upd.exact_filled_qty > Ratio::from_units(order.quantity.count()));
     if (qty_over_order) {
         if (order.status == OrderStatus::NeedsReview) {
-            if (pending != kUsFillTimestamps || cancelling) ctx.db().set_kv(evidence_key, "qty_over_order", now);
+            ctx.db().set_kv(evidence_key, "qty_over_order", now);
             return std::nullopt;
         }
         const std::string reason =
@@ -202,7 +203,7 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
     std::optional<EngineEvent> price_corr;
     const bool official_avg_confirmed = !conflicting && !upd.price_is_tentative && !upd.avg_price_is_fallback && upd_priced;
     const bool corroborated = upd.price_corroborated && official_avg_confirmed && !qty_regressed &&
-        (!latched_unverified_cancel_only || broker::is_terminal(upd.status)) &&
+        (!latched_unverified_cancel_only || broker::is_terminal(upd.status) || (capture && capture->terminal_confirmed)) &&
         !upd.unverified_cancel && !upd.unproven_working && !order.last_fractional_qty && !order.manual_fill_reversed &&
         (broker::is_terminal(upd.status) || is_affirmatively_working_trade(upd)) &&
         broker_trade_affirmatively_owns_order(ctx, order, upd, true) && proven_fill_price(upd, order.pricing_requires_deals);
@@ -216,15 +217,10 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
         const std::string reason = "本機成交明細與帳本不符，未變更帳款。請核對逐筆成交。";
         return quarantine_to_review(ctx, order, now, reason, reason, evidence_key, now, capture);
     }
-    if (!manual && !timed_slice && !prof.tw() && delta.is_positive() &&
-        ((capture && capture->require_fill_timestamps) || pending == kUsFillTimestamps)) {
-        const std::string reason = "同批美股成交缺少完整時間，無法確認月累計費率順序。保留圈存至明細補齊或人工核對。";
-        return quarantine_to_review(ctx, order, now, reason, reason, "evidence_pending:" + order.id, kUsFillTimestamps, capture);
-    }
     if (basket_leg && !manual && is_affirmatively_working_trade(upd) && !qty_regressed &&
         broker_trade_affirmatively_owns_order(ctx, order, upd, !prof.paper))
         ctx.db().set_kv("etf_working:" + order.id, Json::array({upd.broker_order_id, upd.filled_qty.count()}).dump(), now);
-    if (pending && pending != kUsFillTimestamps && !manual && !qty_regressed && !conflicting && !upd.unverified_cancel &&
+    if (pending && !manual && !qty_regressed && !conflicting && !upd.unverified_cancel &&
         (official_avg_confirmed || (!new_filled.is_positive() && !price_latched)) &&
         (is_affirmatively_working_trade(upd) || broker::is_terminal(upd.status)) &&
         (prof.paper || broker_trade_affirmatively_owns_order(ctx, order, upd, true))) {
@@ -316,13 +312,15 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
                 order.pricing_requires_deals = order.tentative_fill_price = false;
                 ctx.db().save_order(order); ctx.db().delete_kv("confirmed_fill_prefix:" + order.id); ctx.db().delete_kv("confirmed_fill_prefix_cum:" + order.id);
             }
-            if (has_higher_quality_exact && upd.exact_cum_gross && (!upd.deals.empty() || ctx.db().list_order_fills(order.id).size() <= 1U))
+            // Undated deals settle the price, but polling continues until their timestamps arrive.
+            if (has_higher_quality_exact && upd.exact_cum_gross &&
+                (upd.deals.empty() ? ctx.db().list_order_fills(order.id).size() <= 1U : all_dated(upd.deals)))
                 ctx.db().delete_kv("deals_gross_pending:" + order.id);
         }
     }
-    if (!order.tentative_fill_price && official_avg_confirmed && !qty_regressed) {
+    if (!order.tentative_fill_price && official_avg_confirmed && !qty_regressed && !delta.is_positive()) {
         ctx.db().delete_kv("price_conflict:" + order.id);
-        if (corroborated && !delta.is_positive()) ctx.db().delete_kv("deals_gross_pending:" + order.id);
+        if (corroborated) ctx.db().delete_kv("deals_gross_pending:" + order.id);
     }
     if (price_corr && !delta.is_positive() && !(capture && capture->defer_side_effects)) { ctx.touch(); ctx.emit(*price_corr); }
     if (order.filled_quantity >= order.quantity) {
@@ -337,7 +335,7 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
             (operator_targeted || prof.paper || broker_trade_affirmatively_owns_order(ctx, order, upd, true))) {
             ctx.db().atomic([&] {
                 set_status(order, OrderStatus::Filled);
-                ctx.db().delete_kv("unverified_cancel:" + order.id); ctx.db().delete_kv("identity_conflict:" + order.id);
+                clear_order_locks(ctx, order.id);
                 order.note += " | 券商 API 重新確認委託已全數成交，自動解除待核對狀態";
                 ctx.db().save_order(order); set_bot_leg_status(ctx, order, LegStatus::Filled);
                 settle_t1();
@@ -365,18 +363,7 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
         const bool was_cp = order.status == OrderStatus::CancelPending;
         const bool was_unclear = order.status == OrderStatus::NeedsReview || order.status == OrderStatus::Unknown ||
                                  order.status == OrderStatus::PendingSubmit;
-        bool fill_kill_active = false;
-        if (!full && !cancelled_rem) {
-            fill_kill_active = ctx.kill().latched();
-            if (!fill_kill_active) {
-                try {
-                    fill_kill_active = ctx.kill().is_active();
-                } catch (const std::exception&) {
-                    fill_kill_active = true;
-                }
-            }
-        }
-        const bool fill_user_or_kill_cancel = !full && !cancelled_rem && (fill_kill_active || order.user_cancel_requested);
+        const bool fill_user_or_kill_cancel = !full && !cancelled_rem && (order.user_cancel_requested || kill_engaged(ctx));
         const bool fill_engine_cancel =
             !full && !cancelled_rem &&
             (order.cancel_attempts > 0 || order.closure_cancel_date.has_value() || order.mkt_reprice_requested);
@@ -475,8 +462,10 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
                 ? capture->fill_deal_seq_override
                 : (single_deal ? std::optional<std::string>(single_deal->seq) : std::nullopt);
             const auto before = us_fee_before_insert(ctx, created, deal_seq, order.id);
+            auto fee_used = before.used_before;
+            if (overflow_billed && fee_used) fee_used = max_money(*fee_used, s.monthly_fee_cap_usd);
             const Money delta_fee = manual_fee_override ? r2(*manual_fee_override) - order.booked_fee_usd
-                : next_fill_fee(ctx, order, delta, delta_px, delta_gross, s, {}, before.used_before);
+                : next_fill_fee(ctx, order, delta, delta_px, delta_gross, s, {}, fee_used);
             storage::OrderFill f{new_id("fill-", 10), order.id, order.broker_order_id, order.symbol,
                                  std::string(core::to_string(order.action)), delta, new_filled, delta_px, delta_gross, delta_fee, created,
                                  {}, {}, {}, deal_seq};
@@ -492,7 +481,8 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
             order.tentative_fill_price = !official_avg_confirmed;
             if (official_avg_confirmed) {
                 order.pricing_requires_deals = false;
-                ctx.db().delete_kv("price_conflict:" + order.id);
+                // Only the final slice of a report releases the lock, so an aborted one stays locked.
+                if (!timed_slice || new_filled >= capture->sync_report_qty) ctx.db().delete_kv("price_conflict:" + order.id);
             }
             if (order.tentative_fill_price && !pre_fill_tentative && prev_filled.is_positive()) {
                 ctx.db().set_kv("confirmed_fill_prefix:" + order.id, std::to_string(prev_filled.count()), now);
@@ -504,14 +494,12 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
             // P1-06 + R8-02 + AG-R9-P2-2: if prior chunk was ALREADY exact, delta_gross = exact_cum - exact_prev is exact!
             const bool multi_chunk_deals_ok =
                 !prev_filled.is_positive() || prev_exact || (!upd.deals.empty() && prev_deals_pref.has_value());
-            if (official_avg_confirmed && ((upd.exact_cum_gross && direct_gross && multi_chunk_deals_ok) ||
+            if (official_avg_confirmed && !overflow_billed && ((upd.exact_cum_gross && direct_gross && multi_chunk_deals_ok) ||
                 corroborated || prof.paper || manual_fee_override.has_value())) {
                 ctx.db().delete_kv("deals_gross_pending:" + order.id);
             } else {
                 ctx.db().set_kv("deals_gross_pending:" + order.id, now, now);
             }
-            if (timed_slice && pending == kUsFillTimestamps && new_filled == capture->sync_report_qty && official_avg_confirmed)
-                ctx.db().delete_kv("evidence_pending:" + order.id);
             const bool keep_review_on_partial = !full && !cancelled_rem &&
                 (latched_unverified_cancel || ctx.db().get_kv("evidence_pending:" + order.id) || !is_affirmatively_working_trade(upd));
             // R9-12: full-qty unpriced cancel/reject with tentative limit price stays NeedsReview until confirmed price arrives!
@@ -528,10 +516,11 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
             if (order.status == OrderStatus::NeedsReview && (upd.unverified_cancel || latched_unverified_cancel_only))
                 order.review_kind = "cancel_unverified";
             if ((full && !full_unpriced_cancel) || (cancelled_rem && !upd.unverified_cancel)) {
-                ctx.db().delete_kv("unverified_cancel:" + order.id);
-                ctx.db().delete_kv("identity_conflict:" + order.id);
+                clear_order_locks(ctx, order.id);
             } else if (upd.unverified_cancel) {
                 ctx.db().set_kv("unverified_cancel:" + order.id, now, now);
+            } else if (is_affirmatively_working_trade(upd)) {
+                ctx.db().delete_kv("pending_ack:" + order.id);
             }
             if (keep_cp && !keep_review_on_partial) {
                 if (fill_user_or_kill_cancel) order.user_cancel_requested = true;
@@ -689,7 +678,7 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
                 ctx.db().delete_kv("price_conflict:" + order.id);
                 ctx.db().delete_kv("deals_gross_pending:" + order.id);
             }
-            ctx.db().delete_kv("unverified_cancel:" + order.id); ctx.db().delete_kv("identity_conflict:" + order.id);
+            clear_order_locks(ctx, order.id);
             if (!upd.message.empty()) order.note += " | 券商回報：" + upd.message;
             if (roll_unproven) end_unproven_intent(order);
             else if (cancelled && unrequested && !order.user_cancel_requested && session_over) ctx.db().set_kv("pprot_eod_proven:" + order.id, now, now);
@@ -734,7 +723,10 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
         if (order.leg_type == LegType::Spot || !order.bot_id) (void)reconcile_position_protections(ctx, order.symbol);
         return ev;
     }
-    if (upd.status == TradeStatus::Unknown && upd.status_detail == broker::kInactivePending) {
+    if (upd.status == TradeStatus::Unknown &&
+        (upd.status_detail == broker::kInactivePending ||
+         (upd.status_detail == broker::kPendingSubmit && !upd.unverified_cancel))) {
+        ctx.db().set_kv("pending_ack:" + order.id, upd.status_detail, now);
         return price_corr;  // P0-1 + P1-6: not yet acknowledged -> keep reserved & locked, preserve price_corr
     }
     if (upd.status == TradeStatus::Unknown) {
@@ -753,36 +745,11 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
         !order.broker_order_id.empty() && !order.last_fractional_qty.has_value() && !order.manual_fill_reversed &&
         !upd.has_fractional_fill && upd.filled_qty <= order.filled_quantity &&
         (operator_targeted || prof.paper || broker_trade_affirmatively_owns_order(ctx, order, upd, true))) {
-        bool kill_active = ctx.kill().latched();
-        if (!kill_active) {
-            try { kill_active = ctx.kill().is_active(); } catch (const std::exception&) { kill_active = true; }
-        }
-        const bool user_or_kill_cancel = kill_active || order.user_cancel_requested;
-        const bool engine_cancel = order.cancel_attempts > 0 || order.closure_cancel_date.has_value() || order.mkt_reprice_requested;
-        const bool must_cancel = user_or_kill_cancel || engine_cancel;
-        const OrderStatus next_st = must_cancel ? OrderStatus::CancelPending
-                                                : (order.filled_quantity.is_positive() ? OrderStatus::PartiallyFilled : OrderStatus::Submitted);
-        const std::string prev_st(core::to_string(order.status));
-        ctx.db().atomic([&] {
-            set_status(order, next_st); ctx.db().delete_kv("identity_conflict:" + order.id);
-            if (must_cancel) {
-                if (user_or_kill_cancel) order.user_cancel_requested = true;
-                order.next_cancel_retry_at = preserved_cancel_retry_iso(ctx, order, now);
-                order.note += " | 券商 API 重新確認委託仍在掛單中，已立即切回撤單中自動補撤";
-            } else {
-                order.note += " | 券商 API 重新確認委託仍在掛單中，已自動恢復狀態";
-            }
-            ctx.db().save_order(order);
-            settle_t1();
-            set_bot_leg_status(ctx, order, must_cancel ? LegStatus::CancelPending : LegStatus::Submitted, order.broker_order_id);
-        });
-        ctx.touch();
-        Json p = Json::object(); p["order"] = order_json(order); p["previous_status"] = prev_st;
-        p["reason"] = "券商 API 已重新確認委託 " + order.symbol + " (" + order.broker_order_id + ") 仍在掛單中，已自動解除異常鎖定";
-        EngineEvent ev = make_event("order_reconciled", std::move(p)); ctx.emit(ev);
-        if (order.leg_type == LegType::Spot || !order.bot_id) (void)reconcile_position_protections(ctx, order.symbol);
-        return ev;
+        return resume_working_order(ctx, order, now, s.kill_switch);
     }
+    if (ctx.db().get_kv("pending_ack:" + order.id) && is_affirmatively_working_trade(upd) &&
+        (operator_targeted || prof.paper || broker_trade_affirmatively_owns_order(ctx, order, upd, true)))
+        ctx.db().delete_kv("pending_ack:" + order.id);
     return price_corr;
 }
 

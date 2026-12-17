@@ -58,6 +58,7 @@ struct RestingSyncPolicy {
 RestingSyncPolicy resting_sync_policy(EngineContext& ctx, const broker::BrokerAccountBalance& bal);
 bool tw_resting_sync_allowed(const EngineContext& ctx, const broker::BrokerAccountBalance& bal);
 bool is_tw_resting_order_safe(const storage::OrderRecord& o);
+bool is_tw_resting_order_safe(EngineContext& ctx, const storage::OrderRecord& o);
 bool has_blocking_post_snap(EngineContext& ctx, bool allow_tw_resting, const std::vector<storage::OrderRecord>& open_orders,
                             std::string* out_detail = nullptr);
 bool recheck_tw_resting_orders_after_balance(EngineContext& ctx, const broker::BrokerAccountBalance& bal,

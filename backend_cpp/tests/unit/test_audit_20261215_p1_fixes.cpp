@@ -12,7 +12,11 @@
 #include "engine/cash_sync.hpp"
 #include "engine/etf/etf_bot_triggers.hpp"
 #include "engine/etf/etf_crud.hpp"
+#include "engine/close_out.hpp"
+#include "engine/order_gateway.hpp"
 #include "engine/order_guards.hpp"
+#include "engine/order_updates.hpp"
+#include "engine/working_evidence.hpp"
 #include "engine/previews.hpp"
 #include "engine/spot_orders.hpp"
 #include "engine/tw_resting.hpp"
@@ -408,6 +412,156 @@ TEST_SUITE("audit.20261215.p1") {
             const auto evs = engine::etf::evaluate_etf_bot(*us.ctx, *us.gw, made.bot.id);
             CHECK_FALSE(evs.empty());
             CHECK(us.mock->placed.size() >= 2U);  // both constituents bought!
+        }
+    }
+
+    TEST_CASE("Issue-1: US deal_anomaly NeedsReview auto-recovers cleanly to Filled once clean report arrives") {
+        m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-17", 14, 32), false);
+        e.set_cash(money("22937.67"));
+
+        storage::OrderRecord o;
+        o.id = "ord-spcx";
+        o.broker_order_id = "0591f686";
+        o.broker_type = BrokerType::ShioajiLive;
+        o.symbol = "SPCX";
+        o.action = Action::Buy;
+        o.order_type = storage::OrderKind::Lmt;
+        o.tif = storage::TifType::Day;
+        o.leg_type = storage::LegType::Spot;
+        o.quantity = Shares::of(40);
+        o.limit_price = px("147.85");
+        o.status = OrderStatus::NeedsReview;
+        o.review_kind = "deal_anomaly";
+        o.note = "deal_anomaly";
+        o.submitted_et_date = "2026-12-17";
+        o.effective_et_date = "2026-12-17";
+        o.created_at = e.ctx->now_iso();
+        o.updated_at = o.created_at;
+        e.ledger->save_order(o);
+        e.ledger->set_kv("cancel_observed_qty:ord-spcx", "40", o.created_at);
+        e.ledger->set_kv("deals_gross_pending:ord-spcx", "1", o.created_at);
+        e.ledger->set_kv("evidence_pending:ord-spcx", "deal_anomaly", o.created_at);
+
+        broker::BrokerTradeStatus clean;
+        clean.broker_order_id = "0591f686";
+        clean.symbol = "SPCX";
+        clean.action = Action::Buy;
+        clean.has_action = true;
+        clean.order_qty = Shares::of(40);
+        clean.order_datetime_ms = e.clock.now_utc_ms();
+        clean.status = broker::TradeStatus::Filled;
+        clean.filled_qty = Shares::of(40);
+        clean.avg_fill_price = px("147.85");
+        clean.exact_avg_fill_price = ratio("147.85");
+        clean.deals = {broker::BrokerDeal{Shares::of(40), px("147.85"), ratio("147.85"), "r1",
+                                          e.clock.now_utc_ms(), 0, ratio("40")}};
+
+        const auto ev = engine::process_single_order_update(*e.ctx, clean, Money{});
+        const auto cured = e.ledger->get_order_by_id("ord-spcx").value();
+        CHECK(cured.status == OrderStatus::Filled);
+        CHECK(cured.review_kind.empty());
+        CHECK(cured.filled_quantity == Shares::of(40));
+        CHECK(cured.fill_price == px("147.85"));
+        CHECK(e.ledger->list_order_fills("ord-spcx").size() == 1U);
+        CHECK_FALSE(e.ledger->get_kv("deals_gross_pending:ord-spcx").has_value());
+        CHECK_FALSE(e.ledger->get_kv("evidence_pending:ord-spcx").has_value());
+        const auto pos = e.ledger->get_manual_position("SPCX");
+        REQUIRE(pos.has_value());
+        CHECK(pos->shares == Shares::of(40));
+        REQUIRE(ev.has_value());
+        CHECK(ev->type == "order_filled");
+    }
+
+    TEST_CASE("Issue-2: PendingSubmit initial_trade stays Submitted without NeedsReview storm and closes safely") {
+        // 1) Initial PendingSubmit on submit keeps Submitted, avoids order_needs_review, then recovers cleanly
+        {
+            m4a::Env e(BrokerType::ShioajiTwLive, tpe("2026-12-17", 10, 0), false);
+            e.settings.strict_live_balance_check = false;
+            e.set_cash(money("100000"));
+            put_quote(e, live_quote("2330", "100.00", core::Market::TW, true, e.clock.now_utc_ms()));
+
+            auto ack = m4a::result(broker::OrderOutcome::Submitted, "BRK-PEND");
+            auto& init = ack.initial_trade.emplace();
+            init.broker_order_id = "BRK-PEND";
+            init.symbol = "2330";
+            init.action = Action::Buy;
+            init.has_action = true;
+            init.order_qty = Shares::of(100);
+            init.order_datetime_ms = e.clock.now_utc_ms();
+            init.status = broker::TradeStatus::Unknown;
+            init.status_detail = broker::kPendingSubmit;
+            e.mock->results.push_back(ack);
+
+            engine::SubmitIntent in;
+            in.draft = m4a::draft("2330", Action::Buy, 100, "100.00");
+            in.draft.broker_type = BrokerType::ShioajiTwLive;
+            in.draft.tif = storage::TifType::Rod;
+            in.draft.leg_type = storage::LegType::Spot;
+            in.draft.idempotency_key = "idem-pend-submit-1";
+
+            const auto out = e.gw->submit(in);
+            CHECK(out.kind == engine::SubmitKind::Submitted);
+            CHECK(out.order.status == OrderStatus::Submitted);
+            for (const auto& ev : out.events) {
+                CHECK(ev.type != "order_needs_review");
+                CHECK(ev.type != "order_unknown");
+            }
+            const auto saved = e.ledger->get_order_by_id(out.order.id).value();
+            CHECK(saved.status == OrderStatus::Submitted);
+            CHECK_FALSE(engine::is_affirmatively_working_trade(init));
+
+            // Follow-up PendingSubmit status poll preserves Submitted cleanly without quarantine
+            CHECK_FALSE(engine::process_single_order_update(*e.ctx, init, Money{}).has_value());
+            CHECK(e.ledger->get_order_by_id(out.order.id)->status == OrderStatus::Submitted);
+
+            // Clean Submitted confirmation succeeds, then Filled settles it
+            auto working = init;
+            working.status = broker::TradeStatus::Submitted;
+            working.status_detail.clear();
+            (void)engine::process_single_order_update(*e.ctx, working, Money{});
+            CHECK(engine::is_affirmatively_working_trade(working));
+            CHECK(e.ledger->get_order_by_id(out.order.id)->status == OrderStatus::Submitted);
+
+            working.status = broker::TradeStatus::Filled;
+            working.filled_qty = Shares::of(100);
+            working.avg_fill_price = px("100.00");
+            working.exact_avg_fill_price = ratio("100.00");
+            working.deals = {broker::BrokerDeal{Shares::of(100), px("100.00"), ratio("100.00"), "d1",
+                                                e.clock.now_utc_ms(), 0, ratio("100")}};
+            (void)engine::process_single_order_update(*e.ctx, working, Money{});
+            CHECK(e.ledger->get_order_by_id(out.order.id)->status == OrderStatus::Filled);
+        }
+
+        // 2) If still stuck in PendingSubmit after market close, closeout must escalate to NeedsReview (never Expire!)
+        {
+            m4a::Env e(BrokerType::ShioajiTwLive, tpe("2026-12-17", 14, 0), false);
+            storage::OrderRecord o = m4a::draft("2330", Action::Buy, 100, "100.00");
+            o.id = "ord-pend-closeout";
+            o.broker_order_id = "BRK-PEND2";
+            o.broker_type = BrokerType::ShioajiTwLive;
+            o.tif = storage::TifType::Rod;
+            o.status = OrderStatus::Submitted;
+            o.submitted_et_date = "2026-12-17";
+            o.effective_et_date = "2026-12-17";
+            o.created_at = "2026-12-17T02:00:00Z";  // 10:00 TPE
+            o.updated_at = o.created_at;
+            e.ledger->save_order(o);
+
+            broker::BrokerTradeStatus pend;
+            pend.broker_order_id = "BRK-PEND2";
+            pend.symbol = "2330";
+            pend.action = Action::Buy;
+            pend.has_action = true;
+            pend.order_qty = Shares::of(100);
+            pend.order_datetime_ms = tpe("2026-12-17", 10, 0);
+            pend.status = broker::TradeStatus::Unknown;
+            pend.status_detail = broker::kPendingSubmit;
+            e.mock->statuses["BRK-PEND2"] = pend;
+
+            const auto evs = engine::run_session_closeout(*e.ctx);
+            CHECK_FALSE(evs.empty());
+            const auto after = e.ledger->get_order_by_id("ord-pend-closeout").value();
+            CHECK(after.status == OrderStatus::NeedsReview);
         }
     }
 }

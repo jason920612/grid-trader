@@ -142,9 +142,7 @@ std::optional<EngineEvent> quarantine_to_review(EngineContext& ctx, storage::Ord
         order.review_kind = "cancel_unverified";
     const bool already = order.status == OrderStatus::NeedsReview;
     ctx.db().atomic([&] {
-        // A subsequent inconclusive poll must not replace a persisted chronological hold.
-        if (!kv_key.empty() && !(already && kv_key.starts_with("evidence_pending:") && ctx.db().get_kv(kv_key) == kUsFillTimestamps))
-            ctx.db().set_kv(kv_key, kv_val, now);
+        if (!kv_key.empty()) ctx.db().set_kv(kv_key, kv_val, now);
         if (already) { ctx.db().save_order(order); return; }
         set_status(order, OrderStatus::NeedsReview);
         order.updated_at = now;

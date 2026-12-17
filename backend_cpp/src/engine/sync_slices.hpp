@@ -11,6 +11,7 @@ bool apply_timed_update(EngineContext& ctx, const broker::BrokerTradeStatus& rep
                         std::optional<Money> fee, std::optional<EngineEvent>& result,
                         const CaptureDeltas* target = nullptr);
 bool complete_timed_confirmation(broker::BrokerTradeStatus& report);
+bool all_dated(const std::vector<broker::BrokerDeal>& deals);
 bool needs_fill_time_correction(EngineContext& ctx, const storage::OrderRecord& order,
                                 const broker::BrokerTradeStatus& report);
 bool timing_changed(const std::vector<storage::OrderFill>& rows, const std::vector<broker::BrokerDeal>& deals);

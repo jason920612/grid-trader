@@ -27,6 +27,9 @@ struct Advance {
     std::vector<Deal> deals;
     std::size_t first{};
     Shares overlap{};
+    // Proof from the complete report, shared by every slice cut from it.
+    bool corroborated{false};
+    bool terminal_confirmed{false};
 };
 
 struct Slice {
@@ -90,7 +93,8 @@ Update prefix_report(const Slice& slice) {
     sub.price_is_tentative = sub.avg_price_is_fallback = false;
     if (slice.index + 1 < a.deals.size()) {
         sub.status = broker::TradeStatus::PartiallyFilled;
-        sub.unverified_cancel = sub.unproven_working = sub.price_corroborated = false;
+        sub.unverified_cancel = sub.unproven_working = false;
+        sub.price_corroborated = a.corroborated;
         sub.status_detail.clear();
         sub.message.clear();
         sub.raw_avg_fill_price.reset();
@@ -114,14 +118,46 @@ std::optional<storage::OrderRecord> advancing_order(EngineContext& ctx, const Up
         Ratio::from_units(u.filled_qty.count()) < cancel_fill_floor(ctx, o)) return {};
     return std::move(match.order);
 }
+
+// True when the complete report settles the price or cancellation dispute locking this order.
+// advancing_order() and reconstruct() have already rejected conflicting or tentative evidence.
+bool settles_locks(EngineContext& ctx, const storage::OrderRecord& o, const Update& u) {
+    return !u.unverified_cancel && !u.unproven_working && !o.last_fractional_qty && !o.manual_fill_reversed &&
+           (broker::is_terminal(u.status) || is_affirmatively_working_trade(u)) &&
+           (ctx.profile().paper || broker_trade_affirmatively_owns_order(ctx, o, u, true)) &&
+           proven_fill_price(u, o.pricing_requires_deals);
+}
+
+std::optional<Advance> timed_advance(EngineContext& ctx, const storage::OrderRecord& o, const Update& u) {
+    Advance a{&u, o.id, o.filled_quantity, {}};
+    if (!reconstruct(a, o.tentative_fill_price)) return std::nullopt;
+    const bool settled = settles_locks(ctx, o, u);
+    a.corroborated = settled && u.price_corroborated;
+    a.terminal_confirmed = settled && broker::is_terminal(u.status);
+    return a;
+}
+
+// Gross a cumulative report adds to the booked amount, rounded like the settlement itself.
+Money batch_delta_gross(const storage::OrderRecord& o, const Update& u) {
+    const Px avg = u.avg_fill_price.value_or(o.fill_price.value_or(o.limit_price));
+    const auto direct = exact_direct_gross(u, u.filled_qty);
+    // A fallback price applies to the new shares only. It is not a cumulative average.
+    if (!direct && (!u.avg_fill_price || u.avg_price_is_fallback)) return r2(notional_4dp(avg, u.filled_qty - o.filled_quantity));
+    const Money total = direct.value_or(r2(exact_cum_value(u, avg, u.filled_qty, true)));
+    return o.filled_quantity.is_positive() ? max_money(r2(total - o.notional_usd), Money{}) : total;
+}
 }  // namespace
+
+bool all_dated(const std::vector<Deal>& deals) {
+    return !deals.empty() && std::all_of(deals.begin(), deals.end(), dated);
+}
 
 // A final deal vector can arrive without a separate aggregate from the
 // adapter. Only certify whole-share reports with a complete, consistent clock.
 bool complete_timed_confirmation(Update& u) {
     if (u.price_is_tentative || u.avg_price_is_fallback || u.has_fractional_fill ||
         u.deal_conflict || u.deal_data_anomaly || u.unpriced_deals_present || u.price_conflict ||
-        u.cancel_evidence_conflict || std::none_of(u.deals.begin(), u.deals.end(), dated)) return true;
+        u.cancel_evidence_conflict || !all_dated(u.deals)) return true;
     for (const auto& d : u.deals)
         if (!d.exact_qty.is_zero() && d.exact_qty.raw() % Ratio::kScale) return true;
     Advance a{&u, {}, {}, {}};
@@ -143,6 +179,7 @@ static std::optional<EngineEvent> settle_slice(EngineContext& ctx, const Slice& 
     capture.fill_created_at_override = core::format_iso_utc(*slice.deal().ts_utc_ms);
     if (!slice.deal().seq.empty()) capture.fill_deal_seq_override = slice.deal().seq;
     capture.sync_report_qty = slice.advance->report->filled_qty;
+    capture.terminal_confirmed = slice.advance->terminal_confirmed;
     auto report = prefix_report(slice);
     return process_single_order_update(ctx, report, fee, &capture);
 }
@@ -151,8 +188,9 @@ bool apply_timed_update(EngineContext& ctx, const Update& u, std::optional<Money
                         const CaptureDeltas* target) {
     const auto o = advancing_order(ctx, u);
     if (!o || (target && target->target_order_id != o->id)) return false;
-    Advance a{&u, o->id, o->filled_quantity, {}};
-    if (!reconstruct(a, o->tentative_fill_price)) return false;
+    const auto advance = timed_advance(ctx, *o, u);
+    if (!advance) return false;
+    const Advance& a = *advance;
     Shares previous = a.booked;
     for (std::size_t i = a.first; i < a.deals.size(); ++i) {
         const Slice slice{&a, i, previous};
@@ -232,7 +270,7 @@ void reslice_grid_sales(EngineContext& ctx, const std::string& id, const Fills& 
 }
 
 bool timing_changed(const Fills& rows, const std::vector<Deal>& deals) {
-    if (deals.empty() || rows.empty() || std::none_of(deals.begin(), deals.end(), dated)) return false;
+    if (rows.empty() || !all_dated(deals)) return false;
     Shares cumulative;
     for (const auto& d : deals) {
         if (!d.qty.is_positive() || (!d.exact_qty.is_zero() && d.exact_qty != Ratio::from_units(d.qty.count())))
@@ -404,15 +442,19 @@ bool apply_sync_batch(EngineContext& ctx, const std::vector<const Update*>& repo
     };
     std::vector<Advance> ordered;
     std::vector<std::pair<const Update*, std::string>> ordinary;
-    std::set<std::string> advancing;
+    std::set<std::string> undated;  // advancing orders without a usable execution clock
+    Money undated_gross;
     for (const auto* u : reports) {
         try {
-            if (const auto o = advancing_order(ctx, *u)) {
-                advancing.insert(o->id);
-                Advance a{u, o->id, o->filled_quantity, {}};
-                if (reconstruct(a, o->tentative_fill_price)) ordered.push_back(std::move(a));
-                else ordinary.emplace_back(u, o->id);
-            } else ordinary.emplace_back(u, "");
+            const auto o = advancing_order(ctx, *u);
+            if (!o) {
+                ordinary.emplace_back(u, "");
+            } else if (auto a = timed_advance(ctx, *o, *u)) {
+                ordered.push_back(std::move(*a));
+            } else {
+                ordinary.emplace_back(u, o->id);
+                if (undated.insert(o->id).second) undated_gross += batch_delta_gross(*o, *u);
+            }
         } catch (const std::exception& e) { failed(*u, e); }
     }
     std::vector<Slice> slices;
@@ -435,17 +477,18 @@ bool apply_sync_batch(EngineContext& ctx, const std::vector<const Update*>& repo
             if (auto ev = settle_slice(ctx, slice)) events.push_back(*ev);
         } catch (const std::exception& e) { failed(*a.report, e); }
     }
-    bool require_time = false;
-    if (!ctx.profile().tw() && !ctx.profile().paper && advancing.size() >= 2) {
-        const auto s = ctx.settings();
-        require_time = s.monthly_fee_cap_usd.is_positive() &&
-            (s.fee_rate_pct != s.overflow_fee_rate_pct || s.overflow_min_fee_usd.is_positive());
+    // Undated US fills from one poll have no provable order. If together they cross the monthly promo
+    // quota, bill each at the overflow tier until its deal timestamps arrive and re-slice the month.
+    bool bill_overflow = false;
+    if (undated.size() >= 2 && !ctx.profile().tw() && !ctx.profile().paper) {
+        const Money cap = ctx.settings().monthly_fee_cap_usd, used = ctx.monthly_volume();
+        bill_overflow = used < cap && used + undated_gross > cap;
     }
     for (const auto& [u, id] : ordinary) {
         try {
             CaptureDeltas guard;
-            guard.require_fill_timestamps = require_time && !id.empty();
-            if (auto ev = process_single_order_update(ctx, *u, {}, guard.require_fill_timestamps ? &guard : nullptr))
+            guard.bill_overflow_fee = bill_overflow && !id.empty();
+            if (auto ev = process_single_order_update(ctx, *u, {}, guard.bill_overflow_fee ? &guard : nullptr))
                 events.push_back(*ev);
         } catch (const std::exception& e) { failed(*u, e); }
     }

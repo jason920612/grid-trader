@@ -542,4 +542,79 @@ TEST_CASE("D11-P1-1, P1-E & P1-F: ShioajiLive dashboard caps effective_free to $
     CHECK(dash.json["anti_default_guard"]["cash_insufficient_orders"][0]["symbol"] == "SMH");
 }
 
+TEST_CASE("2026-12-18 08:40 CST live regression: netted T+1 settlement without 0.15% hold must not mint +$4.12 phantom cash") {
+    m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-17", 19, 40), false);
+    e.settings.strict_live_balance_check = true;
+    e.settings.auto_sync_broker_cash = true;
+    e.settings.fee_rate_pct = ratio("0.08");
+    e.settings.cash_reconcile_tolerance_usd = money("1.00");
+    e.set_cash(money("18091.72"));
+    e.mock->live_balance_check = true;
+
+    const auto record = [&](const char* id, Action act, Shares qty, const char* lim, const char* px_s, const char* not_s,
+                            const char* fee_s, const char* ts) {
+        auto o = m4a::draft("SPCX", act, qty.count(), lim);
+        o.id = id;
+        o.broker_order_id = std::string("BRK-") + id;
+        o.broker_type = BrokerType::ShioajiLive;
+        o.status = OrderStatus::Filled;
+        o.filled_quantity = qty;
+        o.fill_price = px(px_s);
+        o.notional_usd = money(not_s);
+        o.booked_fee_usd = o.fee_usd = money(fee_s);
+        o.submitted_et_date = o.effective_et_date = "2026-12-17";
+        o.created_at = ts;
+        o.updated_at = ts;
+        e.ledger->save_order(o);
+        storage::OrderFill f;
+        f.id = std::string("fill-") + id;
+        f.order_id = id;
+        f.broker_order_id = o.broker_order_id;
+        f.symbol = "SPCX";
+        f.action = act == Action::Buy ? "BUY" : "SELL";
+        f.delta_qty = f.cum_filled_qty = qty;
+        f.fill_price = px(px_s);
+        f.notional_usd = money(not_s);
+        f.fee_usd = money(fee_s);
+        f.created_at = ts;
+        REQUIRE(e.ledger->record_order_fill(f));
+    };
+    record("ord-buy", Action::Buy, Shares::of(40), "147.85", "147.5341", "5901.36", "4.72", "2026-12-17T14:32:07+00:00");
+    record("ord-sell", Action::Sell, Shares::of(7), "151.57", "151.57", "1060.99", "0.86", "2026-12-17T18:39:17+00:00");
+
+    // 1) Broker netted payable (-$4,845.97 for 2026-12-18) cleared 0.15% hold: total=22937.68, avail=18091.71 -> MUST stay $18,091.72!
+    broker::BrokerAccountBalance bal;
+    bal.currency = "USD";
+    bal.total_cash = money("22937.68");
+    bal.available_cash = money("18091.71");
+    bal.pending_settlement = money("-4845.97");
+    bal.pending_payable = money("4845.97");
+    bal.settlement_verified = true;
+    bal.buy_settlements_prefunded = true;
+    bal.settlement_rows = {broker::BrokerSettlement{"2026-12-18", money("-4845.97"), std::nullopt, "USD"}};
+    e.mock->balance = bal;
+
+    const auto rep = engine::build_cash_report(*e.ctx, e.settings, 0, 0);
+    CHECK(rep.status == "matched");
+    CHECK(rep.json.value("auto_synced", false) == false);
+    CHECK(e.ctx->pools().broker_cash_usd == money("18091.72"));
+    CHECK(rep.diff == money("0.01"));
+
+    // 2) Same buys/sells while 0.15% provisional hold ($4.13) IS still present on avail -> ALSO resolves to $18,091.72 (matched)!
+    bal.available_cash = money("18087.58");
+    e.mock->balance = bal;
+    engine::invalidate_live_balance_cache(*e.ctx);
+    const auto rep_hr = engine::build_cash_report(*e.ctx, e.settings, 0, 0);
+    CHECK(rep_hr.status == "matched");
+    CHECK(e.ctx->pools().broker_cash_usd == money("18091.72"));
+
+    // 3) Adding a posted $500 T-0 receivable row must NOT mint +$4.11 out of missing 0.15% headroom!
+    const auto pf = engine::prefunded_settlement_inputs(*e.ctx, bal);
+    const auto pn = engine::compute_prefunded_balance_net(
+        money("22937.68"), money("18091.71"), Money{}, pf.payable, pf.receivable, pf.unposted_sell.value_or(Money{}),
+        pf.recent_buy_fills, money("4.13"), Money{}, money("500.00"), pf.future_payable, pf.future_local_buy);
+    CHECK(pn.effective_receivable == Money{});
+    CHECK(pn.settled_total == money("18091.73"));
+}
+
 }  // TEST_SUITE

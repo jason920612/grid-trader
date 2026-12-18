@@ -245,22 +245,24 @@ PrefundedBalanceNet compute_prefunded_balance_net(Money raw_tot, Money raw_avail
     const Money fut_loc = r2(mmin(mmax(future_local_buy, Money{}), total_local_buy));
     const Money t0_brk = r2(mmax(payable - fut_brk, Money{}));
     const Money t0_loc = r2(mmax(total_local_buy - fut_loc, Money{}));
-    // P1-01 + NEW-P1-02 (with companion anti-minting guard): include +stale_bp in bp_above_tot ONLY when
-    // base_bp_above_tot > kCent proves t0_receivable is genuinely unposted in raw_tot (never mints cash when posted).
+    // P1-01 + NEW-P1-02 (with companion anti-minting guard): include +bp_headroom+stale_bp in bp_above_tot ONLY when
+    // base_bp_above_tot > kCent proves unposted cash exists (never mints cash when SinoPac clears net payable without 0.15% hold).
     const Money base_bp_above_tot = r2(mmax(
-        raw_avail + broker_open_res + bp_headroom + fut_brk + fut_loc - raw_tot - future_sell_credit, Money{}));
-    const Money bp_above_tot = base_bp_above_tot > kCent ? r2(base_bp_above_tot + stale_bp) : base_bp_above_tot;
+        raw_avail + broker_open_res + fut_brk + fut_loc - raw_tot - future_sell_credit, Money{}));
+    const Money bp_above_tot =
+        base_bp_above_tot > kCent ? r2(base_bp_above_tot + bp_headroom + stale_bp) : base_bp_above_tot;
     const Money unposted_t0_recv = r2(mmin(mmax(t0_receivable, Money{}), bp_above_tot));
     const Money eff_receivable = r2(receivable + unposted_t0_recv);
     const Money sell_credit = r2(eff_receivable + unposted_sell_credit);
-    // D01-P1-01 + P1-02 + NEW-P1-01: allocate implied_gross (WITHOUT subtracting stale_bp) to guaranteed-unapplied
-    // d > today_ny future buys FIRST; subtract stale_bp ONLY from residual when inferring ambiguous pre-open T=0 buys.
+    // D01-P1-01 + P1-02 + NEW-P1-01 + 2026-12-18 fix: allocate implied_gross (WITHOUT subtracting bp_headroom or stale_bp)
+    // to guaranteed-unapplied d > today_ny future buys FIRST; subtract provisional 0.15% bp_headroom and stale_bp ONLY
+    // from residual when inferring ambiguous pre-open T=0 buys.
     const Money implied_gross =
-        r2(mmax(raw_tot + sell_credit - raw_avail - broker_open_res - bp_headroom, Money{}));
+        r2(mmax(raw_tot + sell_credit - raw_avail - broker_open_res, Money{}));
     const Money unapplied_fut_brk = r2(mmin(fut_brk, implied_gross));
     const Money rem_after_fut_brk = r2(mmax(implied_gross - unapplied_fut_brk, Money{}));
     const Money local_fut_buy = r2(mmin(fut_loc, rem_after_fut_brk));
-    const Money rem_for_t0 = r2(mmax(rem_after_fut_brk - local_fut_buy - stale_bp, Money{}));
+    const Money rem_for_t0 = r2(mmax(rem_after_fut_brk - local_fut_buy - bp_headroom - stale_bp, Money{}));
     const Money unapplied_t0_brk = r2(mmin(t0_brk, rem_for_t0));
     const Money rem_after_t0_brk = r2(mmax(rem_for_t0 - unapplied_t0_brk, Money{}));
     const Money local_t0_buy = r2(mmin(t0_loc, rem_after_t0_brk));

@@ -15,11 +15,15 @@
 #include "engine/close_out.hpp"
 #include "engine/order_gateway.hpp"
 #include "engine/order_guards.hpp"
+#include "engine/order_sync.hpp"
 #include "engine/order_updates.hpp"
+#include "engine/reservations.hpp"
+#include "engine/review_resolution.hpp"
 #include "engine/working_evidence.hpp"
 #include "engine/previews.hpp"
 #include "engine/spot_orders.hpp"
 #include "engine/tw_resting.hpp"
+#include "market/feeds/market_data_provider.hpp"
 #include "notify/format.hpp"
 #include "notify/telegram_notifier.hpp"
 
@@ -44,6 +48,7 @@ using m4a::px;
 using m4a::ratio;
 using m4a::tpe;
 using m4b::live_quote;
+namespace etf = gt::engine::etf;
 
 namespace {
 
@@ -563,5 +568,204 @@ TEST_SUITE("audit.20261215.p1") {
             const auto after = e.ledger->get_order_by_id("ord-pend-closeout").value();
             CHECK(after.status == OrderStatus::NeedsReview);
         }
+    }
+}
+
+TEST_CASE("2026-12-18 Targeted Audit D11-P1-01 & D12-P1-01: fractional closeout + sync unlock, ETF exits without Yahoo, TW ref splits, create without Yahoo") {
+    // 1. D11-P1-01: Fractional fill NeedsReview can resolve on live broker, clears cancel_observed_qty*, and unlocks cash_sync.
+    {
+        m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-18", 11, 0), false);
+        e.set_cash(money("20000"));
+        e.mock->live_balance_check = true;
+        e.mock->quotes["SMH"] = px("100");
+        e.mock->positions = std::vector<broker::BrokerPosition>{};
+        broker::BrokerAccountBalance init_bal;
+        init_bal.currency = "USD";
+        init_bal.available_cash = money("20000");
+        init_bal.total_cash = money("20000");
+        init_bal.buy_settlements_prefunded = true;
+        init_bal.settlement_verified = true;
+        e.mock->balance = init_bal;
+        auto draft = m4a::draft("SMH", Action::Buy, 10, "100");
+        draft.tif = storage::TifType::Day;
+        const auto placed = m4a::submit(e, draft);
+        REQUIRE(placed.kind == engine::SubmitKind::Submitted);
+        const std::string bid = placed.order.broker_order_id;
+
+        broker::BrokerTradeStatus frac;
+        frac.broker_order_id = bid;
+        frac.symbol = "SMH";
+        frac.action = Action::Buy;
+        frac.has_action = true;
+        frac.order_datetime_ms = e.clock.now_utc_ms();
+        frac.status = broker::TradeStatus::Cancelled;
+        frac.order_qty = Shares::of(10);
+        frac.filled_qty = Shares::of(9);
+        frac.has_fractional_fill = true;
+        frac.exact_filled_qty = ratio("9.5");
+        frac.avg_fill_price = px("100");
+        frac.exact_avg_fill_price = ratio("100");
+        e.mock->statuses[bid] = frac;
+        (void)engine::sync_broker_orders(*e.ctx, true);
+        REQUIRE(e.ledger->get_order_by_id(placed.order.id)->status == OrderStatus::NeedsReview);
+        CHECK(e.ledger->get_kv("cancel_observed_qty_e8:" + placed.order.id).has_value());
+
+        // Refuses MarkCancelled while 9 integer shares remain unbooked.
+        engine::ReviewRequest cxl_early;
+        cxl_early.order_id = placed.order.id;
+        cxl_early.action = engine::ReviewAction::MarkCancelled;
+        CHECK_THROWS_AS(engine::resolve_review_order(*e.ctx, cxl_early), engine::EngineError);
+
+        // Operator confirms integer fill 9 via MarkFilled -> succeeds, sets acknowledged_fractional_qty, clears cancel_observed_qty*.
+        engine::ReviewRequest mf;
+        mf.order_id = placed.order.id;
+        mf.action = engine::ReviewAction::MarkFilled;
+        mf.filled_quantity = Shares::of(9);
+        mf.fill_price = px("100");
+        mf.fee = money("1");
+        mf.idempotency_key = "frac-mf-1";
+        const auto res = engine::resolve_review_order(*e.ctx, mf);
+        CHECK(res.at("ok") == true);
+        const auto after = e.ledger->get_order_by_id(placed.order.id).value();
+        CHECK(after.status == OrderStatus::Cancelled);
+        CHECK(after.filled_quantity == Shares::of(9));
+        CHECK(after.acknowledged_fractional_qty == ratio("9.5"));
+        CHECK_FALSE(e.ledger->get_kv("cancel_observed_qty_e8:" + placed.order.id).has_value());
+        CHECK(engine::reserved_quantity(*e.ctx, after) == Shares{});
+
+        broker::BrokerAccountBalance bal;
+        bal.currency = "USD";
+        bal.available_cash = money("19099");
+        bal.total_cash = money("19099");
+        bal.buy_settlements_prefunded = true;
+        bal.settlement_verified = true;
+        e.mock->balance = bal;
+        e.mock->all_trades = {frac};
+        const auto sync_res = engine::apply_broker_cash_sync(*e.ctx);
+        CHECK(sync_res.at("ok") == true);
+
+        // Sub-share 0.5 fill (filled_qty = 0, status = Filled) resolves cleanly via MarkCancelled too.
+        auto draft_sub = m4a::draft("SMH", Action::Buy, 1, "100");
+        draft_sub.tif = storage::TifType::Day;
+        const auto sub = m4a::submit(e, draft_sub);
+        REQUIRE(sub.kind == engine::SubmitKind::Submitted);
+        broker::BrokerTradeStatus half = frac;
+        half.broker_order_id = sub.order.broker_order_id;
+        half.status = broker::TradeStatus::Filled;
+        half.order_qty = Shares::of(1);
+        half.filled_qty = Shares{};
+        half.exact_filled_qty = ratio("0.5");
+        e.mock->statuses[half.broker_order_id] = half;
+        (void)engine::sync_broker_orders(*e.ctx, true);
+        engine::ReviewRequest cxl_sub;
+        cxl_sub.order_id = sub.order.id;
+        cxl_sub.action = engine::ReviewAction::MarkCancelled;
+        CHECK(engine::resolve_review_order(*e.ctx, cxl_sub).at("ok") == true);
+        CHECK_FALSE(e.ledger->get_kv("cancel_observed_qty_e8:" + sub.order.id).has_value());
+    }
+
+    // 2. D12-P1-01: create_custom_etf works without Yahoo divergence lock; held ETF TP1 still exits when nav_ok=false; TW split verification uses Shioaji ref.
+    {
+        m3test::MockHttp dead_yahoo;
+        m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-18", 11, 0), false);
+        feeds::MarketDataProvider md(feeds::MdpOptions{core::Market::US, 60'000, false, false}, dead_yahoo, e.clock, e.cal);
+        e.set_cash(money("50000"));
+        e.mock->quotes["NVDA"] = px("100");
+        e.mock->quotes["AVGO"] = px("200");
+        etf::CreateEtfRequest cr;
+        cr.ticker = "NO-YAH";
+        cr.name = "No Yahoo Block";
+        cr.constituents = {{"NVDA", ratio("50"), "", ""}, {"AVGO", ratio("50"), "", ""}};
+        const auto created = etf::create_custom_etf(*e.ctx, cr);
+        const std::string etf_id = created.at("id").get<std::string>();
+
+        // Rebuild context with MarketDataProvider having NO split sync -> nav_ok == false, yet TP1 exit MUST fire!
+        auto etf_row = e.ledger->get_custom_etf(etf_id).value();
+        etf_row.base_prices_date = "2026-12-17";
+        etf_row.base_prices_dates = {{"NVDA", "2026-12-17"}, {"AVGO", "2026-12-17"}};
+        e.ledger->save_custom_etf(etf_row, e.ctx->now_iso());
+
+        engine::EngineDeps deps;
+        deps.account = BrokerType::ShioajiLive;
+        deps.ledger = e.ledger.get();
+        deps.broker = e.broker;
+        deps.clock = &e.clock;
+        deps.calendar = &e.cal;
+        deps.calendar_rw = &e.cal;
+        deps.settings = [&e] { return e.settings; };
+        deps.marker_dir = e.dir.path();
+        deps.market_data = &md;
+        engine::EngineContext etf_ctx(std::move(deps));
+        etf_ctx.set_recovery_complete(true);
+
+        storage::BotConfig bot;
+        bot.id = "bot-tp-noyah";
+        bot.name = "TP No Yahoo";
+        bot.symbol = "NO-YAH";
+        bot.custom_etf_id = etf_id;
+        bot.broker_mode = BrokerType::ShioajiLive;
+        bot.strategy_type = storage::StrategyType::WideGrid;
+        bot.budget_usd = money("1500");
+        bot.status = core::BotStatus::Holding;
+        bot.tp1_pct = ratio("10");
+        bot.tp2_pct = ratio("20");
+        bot.trailing_stop_pct = ratio("10");
+        bot.total_shares = Shares::of(15);
+        bot.total_cost_basis = money("1500");
+        bot.etf_constituents = {
+            storage::EtfConstituent{"NVDA", "", "", ratio("50"), Shares::of(10), px("100"), money("1000"), {}, {}},
+            storage::EtfConstituent{"AVGO", "", "", ratio("50"), Shares::of(5), px("100"), money("500"), {}, {}},
+        };
+        storage::TakeProfitTierState t1, t2, t3;
+        t1.tier = 1; t1.label = "TP1"; t1.sell_ratio_pct = ratio("33.3"); t1.status = core::TierStatus::Waiting;
+        t2.tier = 2; t2.label = "TP2"; t2.sell_ratio_pct = ratio("33.3"); t2.status = core::TierStatus::Waiting;
+        t3.tier = 3; t3.label = "T3"; t3.sell_ratio_pct = ratio("33.4"); t3.status = core::TierStatus::Waiting;
+        bot.tp_tiers = {t1, t2, t3};
+        e.ledger->save_bot(bot, e.ctx->now_iso());
+
+        // +30% gain across holdings (value = 10*130 + 5*260 = 2600 vs cost 1500); splits unverified in md!
+        e.mock->quotes["NVDA"] = px("130");
+        e.mock->quotes["AVGO"] = px("260");
+        engine::OrderGateway gw2(etf_ctx);
+        (void)etf::evaluate_etf_bot(etf_ctx, gw2, bot.id);
+        CHECK(e.mock->place_calls >= 1);  // TP1 exit executed despite missing Yahoo split history!
+    }
+
+    // TW live ETF verification passes with Shioaji reference_price when Yahoo split cache is empty.
+    {
+        m3test::MockHttp dead_yahoo;
+        m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-18", 10, 0), false);
+        feeds::MarketDataProvider md(feeds::MdpOptions{core::Market::TW, 60'000, false, false}, dead_yahoo, tw.clock, tw.cal);
+        tw.mock->quotes["2330"] = px("1000");
+        tw.mock->quotes["2317"] = px("200");
+        tw.mock->refs["2330"] = px("1000");
+        tw.mock->refs["2317"] = px("200");
+        storage::CustomEtf tw_etf;
+        tw_etf.id = "etf-tw-1";
+        tw_etf.ticker = "TW-SEMI";
+        tw_etf.broker_mode = BrokerType::ShioajiTwLive;
+        tw_etf.base_nav = px("100");
+        tw_etf.base_prices_date = "2026-12-17";
+        tw_etf.base_prices = {{"2330", px("1000")}, {"2317", px("200")}};
+        tw_etf.base_prices_dates = {{"2330", "2026-12-17"}, {"2317", "2026-12-17"}};
+        tw_etf.constituents = {
+            storage::EtfConstituent{"2330", "", "", ratio("50"), {}, {}, {}, {}, {}},
+            storage::EtfConstituent{"2317", "", "", ratio("50"), {}, {}, {}, {}, {}},
+        };
+        engine::EngineDeps deps;
+        deps.account = BrokerType::ShioajiTwLive;
+        deps.ledger = tw.ledger.get();
+        deps.broker = tw.broker;
+        deps.clock = &tw.clock;
+        deps.calendar = &tw.cal;
+        deps.calendar_rw = &tw.cal;
+        deps.settings = [&tw] { return tw.settings; };
+        deps.marker_dir = tw.dir.path();
+        deps.market_data = &md;
+        engine::EngineContext tw_ctx(std::move(deps));
+        const etf::QuoteMap qmap{{"2330", tw.mock->get_quote("2330")}, {"2317", tw.mock->get_quote("2317")}};
+        const auto nav = etf::evaluate_virtual_nav(tw_ctx, tw_etf, qmap);
+        CHECK_FALSE(nav.held);
+        CHECK(nav.unverified.empty());
     }
 }

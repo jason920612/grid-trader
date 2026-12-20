@@ -128,6 +128,7 @@ struct YdCache {
     std::optional<std::map<std::string, std::optional<Shares>>> map;
     std::map<std::string, Shares> qty;
     std::optional<std::int64_t> refetch_mono_ms;
+    bool disallow_broker_rpc{false};
 };
 
 // M4-B runtime bookkeeping of ONE account (the StrategyEngine / P0 / P1 mixin attributes that are never persisted):

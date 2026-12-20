@@ -84,6 +84,21 @@ Json affected_sells(EngineContext& ctx, const CorrectionCapture& capture) {
     return rows;
 }
 
+void acknowledge_fractional_closeout(EngineContext& ctx, storage::OrderRecord& fresh, const storage::OrderRecord& pre,
+                                     Ratio pre_floor) {
+    if (pre.last_fractional_qty || pre.acknowledged_fractional_qty) {
+        fresh.acknowledged_fractional_qty = core::max_of(
+            pre.acknowledged_fractional_qty.value_or(Ratio{}),
+            core::max_of(pre.last_fractional_qty.value_or(Ratio{}), pre_floor));
+        fresh.last_fractional_qty = pre.last_fractional_qty;
+    }
+    if (fresh.filled_quantity >= Shares::of(pre_floor.raw() / Ratio::kScale) &&
+        (fresh.last_fractional_qty || fresh.acknowledged_fractional_qty)) {
+        ctx.db().delete_kv("cancel_observed_qty:" + fresh.id);
+        ctx.db().delete_kv("cancel_observed_qty_e8:" + fresh.id);
+    }
+}
+
 void check_fill_sanity(EngineContext& ctx, const storage::OrderRecord& o, Px fp, Shares qty, const std::optional<Money>& fee,
                        bool fee_only = false) {
     const std::string cur(ctx.profile().cur());
@@ -196,11 +211,14 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
     switch (req.action) {
         case ReviewAction::MarkCancelled: {
             const bool broker_verified = override_notice.empty() && !ctx.profile().paper && !had_empty_id;
+            const Ratio pre_floor = cancel_fill_floor(ctx, *order);
             Json result;
             ctx.db().atomic([&] {
                 set_status(*order, OrderStatus::Cancelled);
                 ctx.db().delete_kv("evidence_pending:" + order->id);
                 ctx.db().delete_kv("unverified_cancel:" + order->id);
+                ctx.db().delete_kv("identity_conflict:" + order->id);
+                acknowledge_fractional_closeout(ctx, *order, *order, pre_floor);
                 order->user_cancel_requested = true;  // M4-Fix-1 P1-7: an operator close-out ends the intent (never re-queued)
                 order->updated_at = ctx.now_iso();
                 order->note += " | 人工核對結案，保留已入帳成交並解除剩餘圈存。" + override_notice + suffix;
@@ -232,7 +250,10 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
             // resetting manual_fill_reversed=false, syncing fractional qty, and saving Filled BEFORE basket refresh!
             if (order->filled_quantity.is_positive() && !booked_fills_match(*order, ctx.db().list_order_fills(order->id)))
                 throw EngineError("本機成交明細與帳本不符，未執行補登。請核對帳務。");
-            if (order->filled_quantity >= order->quantity && qty == order->quantity) {
+            const bool frac_closeout = qty == order->filled_quantity && order->last_fractional_qty.has_value();
+            if ((order->filled_quantity >= order->quantity && qty == order->quantity) || frac_closeout) {
+                const Ratio pre_floor = cancel_fill_floor(ctx, *order);
+                const OrderStatus close_status = qty >= order->quantity ? OrderStatus::Filled : OrderStatus::Cancelled;
                 if (req.fill_price && !req.fill_price->is_positive()) throw EngineError("成交均價必須大於零，請核對輸入。");
                 const bool has_price_in = req.fill_price.has_value();
                 const bool fee_only = !has_price_in && req.fee.has_value();
@@ -271,6 +292,9 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
                         };
                         if (!ctx.profile().tw()) skv("order_us_fee_settings:" + order->id);
                         skv("evidence_pending:" + order->id);
+                        skv("identity_conflict:" + order->id);
+                        skv("cancel_observed_qty:" + order->id);
+                        skv("cancel_observed_qty_e8:" + order->id);
                         skv("price_conflict:" + order->id);
                         skv("deals_gross_pending:" + order->id); skv("confirmed_fill_prefix:" + order->id); skv("confirmed_fill_prefix_cum:" + order->id);
                         skv("cg_init_alloc:" + order->id); skv("cg_init_fills:" + order->id);
@@ -289,17 +313,13 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
                                                                    {}, {}, nullptr, &ccap, &unrecon, fee_only);
                         if (unrecon) throw UnreconstructiblePriceCorrRollback{};
                         fresh = ctx.db().get_order_by_id(order->id).value_or(*order);
-                        set_status(fresh, OrderStatus::Filled);
+                        set_status(fresh, close_status);
                         fresh.fee_manually_verified = pre.fee_manually_verified || req.fee.has_value();
                         fresh.tentative_fill_price = fee_only && pre.tentative_fill_price;
                         if (!fee_only) fresh.pricing_requires_deals = false;
                         fresh.manually_filled = true;
                         fresh.manual_fill_reversed = false;  // NEW-R12-P1-1: fresh reversible snapshot clears prior reversal latch!
-                        if (pre.last_fractional_qty || pre.acknowledged_fractional_qty) {
-                            fresh.acknowledged_fractional_qty = core::max_of(pre.acknowledged_fractional_qty.value_or(Ratio{}),
-                                                                             pre.last_fractional_qty.value_or(Ratio{}));
-                            fresh.last_fractional_qty = pre.last_fractional_qty;
-                        }
+                        acknowledge_fractional_closeout(ctx, fresh, pre, pre_floor);
                         fresh.updated_at = ctx.now_iso();
                         fresh.note += (fee_only && fresh.tentative_fill_price
                                            ? " | 已補登手續費，成交價仍為暫估，將自動同步券商正式成交價。"
@@ -313,9 +333,10 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
                             ctx.db().delete_kv("confirmed_fill_prefix:" + fresh.id);
                             ctx.db().delete_kv("confirmed_fill_prefix_cum:" + fresh.id);
                         }
-                        // R12-14: persist Filled BEFORE set_bot_leg_status so ETF basket refresh sees Filled, not NeedsReview!
+                        // R12-14: persist terminal status BEFORE bot leg sync so ETF basket refresh sees terminal state!
                         ctx.db().save_order(fresh);
-                        set_bot_leg_status(ctx, fresh, LegStatus::Filled);
+                        if (close_status == OrderStatus::Filled) set_bot_leg_status(ctx, fresh, LegStatus::Filled);
+                        else revert_bot_leg_after_cancel(ctx, fresh);
                         Json rec_cfs = Json::array(), corr_cfs = Json::array();
                         for (const auto& cf : ccap.cashflows) corr_cfs.push_back(storage::codec::encode_cashflow(cf));
                         for (const auto& cf : ctx.db().list_ledger_after_rowid(pre_lr)) rec_cfs.push_back(storage::codec::encode_cashflow(cf));
@@ -396,14 +417,18 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
                 }
                 Json result = Json::object();
                 ctx.db().atomic([&] {
-                    set_status(*order, OrderStatus::Filled);
+                    set_status(*order, close_status);
                     ctx.db().delete_kv("evidence_pending:" + order->id);
                     ctx.db().delete_kv("unverified_cancel:" + order->id);
                     ctx.db().delete_kv("identity_conflict:" + order->id);
+                    acknowledge_fractional_closeout(ctx, *order, *order, pre_floor);
                     order->updated_at = ctx.now_iso();
-                    order->note += " | 人工核對確認已全數成交結案" + override_notice + suffix;
+                    order->note += (close_status == OrderStatus::Filled ? " | 人工核對確認已全數成交結案"
+                                                                        : " | 人工核對確認碎股零頭並保留已入帳成交結案") +
+                                   override_notice + suffix;
                     ctx.db().save_order(*order);
-                    set_bot_leg_status(ctx, *order, LegStatus::Filled);
+                    if (close_status == OrderStatus::Filled) set_bot_leg_status(ctx, *order, LegStatus::Filled);
+                    else revert_bot_leg_after_cancel(ctx, *order);
                     result["ok"] = true;
                     result["order"] = order_json(*order);
                     ctx.db().set_kv("review_closed:" + order->id, "1", ctx.now_iso());
@@ -505,6 +530,9 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
                 };
                 if (!ctx.profile().tw()) snap_kv("order_us_fee_settings:" + order->id);
                 snap_kv("evidence_pending:" + order->id);
+                snap_kv("identity_conflict:" + order->id);
+                snap_kv("cancel_observed_qty:" + order->id);
+                snap_kv("cancel_observed_qty_e8:" + order->id);
                 snap_kv("price_conflict:" + order->id);
                 snap_kv("deals_gross_pending:" + order->id);
                 snap_kv("confirmed_fill_prefix:" + order->id);
@@ -522,6 +550,7 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
                     pre_order_fills.push_back(execution_snapshot(f));
                 }
                 const storage::OrderRecord pre = *order;
+                const Ratio pre_floor = cancel_fill_floor(ctx, pre);
                 broker::BrokerTradeStatus upd;
                 upd.broker_order_id = order->broker_order_id;
                 upd.symbol = order->symbol;
@@ -608,11 +637,7 @@ Json resolve_review_order(EngineContext& ctx, const ReviewRequest& req) {
                 fresh.manually_filled = true;
                 fresh.fee_manually_verified = order->fee_manually_verified || req.fee.has_value();
                 fresh.manual_fill_reversed = false;
-                if (pre.last_fractional_qty || pre.acknowledged_fractional_qty) {
-                    fresh.acknowledged_fractional_qty = core::max_of(pre.acknowledged_fractional_qty.value_or(Ratio{}),
-                                                                     pre.last_fractional_qty.value_or(Ratio{}));
-                    fresh.last_fractional_qty = pre.last_fractional_qty;
-                }
+                acknowledge_fractional_closeout(ctx, fresh, pre, pre_floor);
                 capture_reversal_principal(fresh, snap, cap.correction.held_gross_delta);
                 snapshot_fee_cascade(ctx, fresh.id, cap.correction.fee_history, ctx.settings(), snap);
                 fresh.manual_fill_snapshot_json = storage::codec::python_json_dumps(snap);

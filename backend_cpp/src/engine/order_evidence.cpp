@@ -190,7 +190,10 @@ FillWrite record_execution(EngineContext& ctx, storage::OrderFill fill, const st
 }
 
 Ratio cancel_fill_floor(EngineContext& ctx, const storage::OrderRecord& order) {
-    auto floor = core::max_of(Ratio::from_units(order.filled_quantity.count()), order.last_fractional_qty.value_or(Ratio{}));
+    const bool frac_acked = order.last_fractional_qty && order.acknowledged_fractional_qty &&
+                            *order.acknowledged_fractional_qty >= *order.last_fractional_qty;
+    auto floor = core::max_of(Ratio::from_units(order.filled_quantity.count()),
+                              frac_acked ? Ratio{} : order.last_fractional_qty.value_or(Ratio{}));
     try {
         for (const bool exact : {true, false}) {
             const auto raw = ctx.db().get_kv((exact ? "cancel_observed_qty_e8:" : "cancel_observed_qty:") + order.id);
@@ -212,6 +215,7 @@ Shares reserved_quantity(EngineContext& ctx, const storage::OrderRecord& o) {
 
 void remember_observed_qty(EngineContext& ctx, const storage::OrderRecord& order, Ratio qty) {
     if (!qty.is_positive()) return;
+    if (order.acknowledged_fractional_qty && qty <= *order.acknowledged_fractional_qty) return;
     ctx.db().atomic([&] {
         const auto high = core::max_of(qty, cancel_fill_floor(ctx, order));
         const auto raw = std::to_string(high.raw());
@@ -243,7 +247,9 @@ bool materialize_legacy_execution(EngineContext& ctx, storage::OrderRecord& o) {
 }
 
 bool outstanding_evidence(EngineContext& ctx, const storage::OrderRecord& o) {
-    return ctx.db().get_kv("evidence_pending:" + o.id) || o.last_fractional_qty || o.manual_fill_reversed || ctx.db().get_kv("price_conflict:" + o.id) ||
+    const bool unack_frac = o.last_fractional_qty &&
+        (!o.acknowledged_fractional_qty || *o.acknowledged_fractional_qty < *o.last_fractional_qty);
+    return ctx.db().get_kv("evidence_pending:" + o.id) || unack_frac || o.manual_fill_reversed || ctx.db().get_kv("price_conflict:" + o.id) ||
            ctx.db().get_kv("identity_conflict:" + o.id) || ctx.db().get_kv("unverified_cancel:" + o.id) ||
            cancel_fill_floor(ctx, o) > Ratio::from_units(o.filled_quantity.count());
 }

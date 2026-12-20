@@ -65,9 +65,11 @@ struct EtfValuation {
     std::optional<std::string> valuation_as_of;
 };
 
-// quotes: prefetched quotes (missing symbols are fetched from the broker).
-EtfValuation value_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes = nullptr);
+// quotes: prefetched quotes (missing symbols are fetched from the broker); pre_nav skips re-evaluating NAV under lock.
+EtfValuation value_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes = nullptr,
+                       const NavEval* pre_nav = nullptr);
 // _enrich_custom_etf: the CustomETF model dump + valuation fields.
-Json enrich_custom_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes = nullptr);
+Json enrich_custom_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes = nullptr,
+                       const NavEval* pre_nav = nullptr);
 
 }  // namespace gt::engine::etf

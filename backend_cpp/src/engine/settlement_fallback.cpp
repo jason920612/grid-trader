@@ -555,7 +555,7 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
 
     auto& c = ctx.balance();
     const std::int64_t now_m = ctx.mono_ms();
-    const std::int64_t sess_gen = ctx.broker().session_generation();
+    const std::int64_t sess_gen = opt.prefetched_session_gen.value_or(ctx.broker().session_generation());
     const bool need_fresh = opt.force_fresh_positions || opt.force_fresh_trades || opt.prefetched_positions_matched.has_value();
     if (!need_fresh) {
         if (c.fallback_verified_mono_ms > 0 && (now_m - c.fallback_verified_mono_ms) < kFallbackCacheTtlMs &&
@@ -579,15 +579,23 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
 
     // Pillar 2: verify broker trade records are reachable and 100% accounted for in local ledger.
     std::vector<broker::BrokerTradeStatus> trades;
-    try {
-        trades = ctx.broker().list_all_trades();
-    } catch (const std::exception& ex) {
-        return fail_and_cache("無法取得券商委託紀錄（" + broker::broker_error_message(ex.what()) + "）");
+    bool incomplete_batch = false;
+    if (opt.has_prefetched_rpc) {
+        if (!opt.prefetched_trades) return fail_and_cache("無法取得券商委託紀錄（連線異常）");
+        trades = *opt.prefetched_trades;
+        incomplete_batch = opt.prefetched_incomplete_batch;
+    } else {
+        try {
+            trades = ctx.broker().list_all_trades();
+        } catch (const std::exception& ex) {
+            return fail_and_cache("無法取得券商委託紀錄（" + broker::broker_error_message(ex.what()) + "）");
+        }
+        if (!ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) {
+            return fail_and_cache("查詢委託紀錄後券商連線降級或世代變更");
+        }
+        incomplete_batch = ctx.broker().has_incomplete_batch();
     }
-    if (!ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) {
-        return fail_and_cache("查詢委託紀錄後券商連線降級或世代變更");
-    }
-    if (ctx.broker().has_incomplete_batch()) return fail_and_cache("券商委託清單不完整，待對帳完成後再試。");
+    if (incomplete_batch) return fail_and_cache("券商委託清單不完整，待對帳完成後再試。");
     Money stale_expired_buy_bp;
     std::set<std::string> seen_stale_expired_ids;
     std::optional<storage::AppSettings> stale_s_local, stale_s_bp;
@@ -665,15 +673,19 @@ SettlementFallbackVerdict evaluate_settlement_fallback(EngineContext& ctx, const
         pos_checked = opt.prefetched_positions_checked;
     } else {
         std::optional<std::vector<broker::BrokerPosition>> positions;
-        try {
-            positions = ctx.broker().list_positions();
-        } catch (const std::exception&) {
-            positions.reset();
+        if (opt.has_prefetched_rpc) {
+            positions = opt.prefetched_positions;
+        } else {
+            try {
+                positions = ctx.broker().list_positions();
+            } catch (const std::exception&) {
+                positions.reset();
+            }
+            if (!ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) {
+                return fail_and_cache("查詢即時持倉後券商連線降級或世代變更");
+            }
         }
         if (!positions) return fail_and_cache("無法取得券商即時持倉清單，禁止補償計算");
-        if (!ctx.broker().is_healthy() || ctx.broker().session_generation() != sess_gen) {
-            return fail_and_cache("查詢即時持倉後券商連線降級或世代變更");
-        }
         const PositionMatchResult pm =
             compute_position_mismatches(bots_safe.valid, manual_safe.valid, etfs_safe.valid, *positions);
         if (!pm.mismatches.empty()) {

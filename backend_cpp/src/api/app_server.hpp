@@ -82,7 +82,7 @@ struct AppServerConfig {
     bool sidecars{true};
     bool seed_demo{true};
     int http_workers{32};
-    int engine_threads{4};
+    int engine_threads{8};
     std::int64_t mutation_timeout_ms{kMutationTimeoutMs};
     std::int64_t quote_push_interval_ms{250};  // coalesced WS quote push window (ms)
     // test seams

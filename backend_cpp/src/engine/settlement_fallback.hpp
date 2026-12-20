@@ -41,11 +41,26 @@ PositionMatchResult compute_position_mismatches(const std::vector<storage::BotCo
                                                 const std::vector<broker::BrokerPosition>& positions);
 
 struct SettlementFallbackOptions {
+    SettlementFallbackOptions() = default;
+    SettlementFallbackOptions(bool fresh_positions, bool fresh_trades,
+                              std::optional<bool> pre_matched = std::nullopt,
+                              std::size_t pre_checked = 0) noexcept
+        : force_fresh_positions(fresh_positions),
+          force_fresh_trades(fresh_trades),
+          prefetched_positions_matched(pre_matched),
+          prefetched_positions_checked(pre_checked) {}
+
     bool force_fresh_positions{false};
     bool force_fresh_trades{false};
     // Optional pre-fetched position-match verdict from reconcile_positions_unrecorded() to avoid duplicate RPCs.
     std::optional<bool> prefetched_positions_matched;
     std::size_t prefetched_positions_checked{0};
+    // Optional pre-fetched broker RPC snapshots collected OUTSIDE LedgerDb::mutex_ (D06-P1-01).
+    bool has_prefetched_rpc{false};
+    bool prefetched_incomplete_batch{false};
+    std::optional<std::int64_t> prefetched_session_gen;
+    std::optional<std::vector<broker::BrokerTradeStatus>> prefetched_trades;
+    std::optional<std::vector<broker::BrokerPosition>> prefetched_positions;
 };
 
 struct SettlementFallbackVerdict {

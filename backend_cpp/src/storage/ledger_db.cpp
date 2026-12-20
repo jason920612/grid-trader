@@ -118,7 +118,7 @@ SqliteDb& LedgerDb::db() {
 }
 
 void LedgerDb::checkpoint() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     if (db_ && !read_only()) db_->checkpoint_passive();
 }
 
@@ -129,7 +129,7 @@ void LedgerDb::require_writable(const char* op) const {
 template <class T>
 std::vector<T> LedgerDb::query_models(const std::string& sql, const std::vector<std::string>& params,
                                       T (*decode)(const codec::Json&)) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<T> out;
     if (!db_) return out;
     SqliteStmt st = db_->prepare(sql);
@@ -140,7 +140,7 @@ std::vector<T> LedgerDb::query_models(const std::string& sql, const std::vector<
 
 // ------------------------------------------------------------------------------------------------ kv / settings
 std::optional<std::string> LedgerDb::get_kv(const std::string& key) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     if (!db_) return std::nullopt;
     SqliteStmt st = db_->prepare("SELECT value FROM kv_store WHERE key = ?");
     st.bind_text(1, key);
@@ -148,7 +148,7 @@ std::optional<std::string> LedgerDb::get_kv(const std::string& key) {
 }
 
 std::optional<std::pair<std::string, std::string>> LedgerDb::get_kv_with_updated_at(const std::string& key) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     if (!db_) return std::nullopt;
     SqliteStmt st = db_->prepare("SELECT value, updated_at FROM kv_store WHERE key = ?");
     st.bind_text(1, key);
@@ -158,7 +158,7 @@ std::optional<std::pair<std::string, std::string>> LedgerDb::get_kv_with_updated
 
 void LedgerDb::set_kv(const std::string& key, const std::string& value, const std::string& now_iso) {
     require_writable("set_kv");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare(kUpsertKv).bind_text(1, key).bind_text(2, value).bind_text(3, now_iso).run();
     tx.commit();
@@ -166,7 +166,7 @@ void LedgerDb::set_kv(const std::string& key, const std::string& value, const st
 
 bool LedgerDb::delete_kv(const std::string& key) {
     require_writable("delete_kv");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("DELETE FROM kv_store WHERE key = ?").bind_text(1, key).run();
     const bool removed = db_->changes() > 0;
@@ -175,7 +175,7 @@ bool LedgerDb::delete_kv(const std::string& key) {
 }
 
 std::vector<std::pair<std::string, std::string>> LedgerDb::list_kv_prefix(const std::string& prefix) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<std::pair<std::string, std::string>> out;
     if (!db_ || prefix.empty()) return out;
     // exact BYTE prefix (no LIKE: '_' / '%' in a key are literals here; BLOB substr counts bytes), ordered by key
@@ -215,7 +215,7 @@ bool LedgerDb::kill_switch_flag() {
 
 bool LedgerDb::set_kill_switch_only(bool enabled, const std::string& now_iso) {
     require_writable("set_kill_switch_only");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     codec::Json payload = account_settings_raw();
     payload["kill_switch"] = enabled;
@@ -266,7 +266,7 @@ AccountPools LedgerDb::load_or_init_pools(const std::string& now_iso) {
 }
 
 AccountPools LedgerDb::get_pools(const std::string& now_iso) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     if (read_only() || !db_) return load_or_init_pools(now_iso);
     // M5 hot path: skip BEGIN IMMEDIATE write tx once pools are already initialized in kv_store.
     if (const auto raw = get_kv("pools")) {
@@ -282,7 +282,7 @@ AccountPools LedgerDb::get_pools(const std::string& now_iso) {
 AccountPools LedgerDb::save_pools(AccountPools pools, std::optional<std::int64_t> expected_version,
                                   std::optional<bool> confirm_balance, const std::string& now_iso) {
     require_writable("save_pools");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     const auto raw = get_kv("pools");
     const std::optional<AccountPools> cur = raw ? std::optional<AccountPools>(codec::pools_from_text(*raw)) : std::nullopt;
@@ -319,7 +319,7 @@ BotConfig LedgerDb::decode_bot_cached(const std::string& id, std::string text) {
 }
 
 SafeList<BotConfig> LedgerDb::list_bots_safe() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SafeList<BotConfig> out;
     if (!db_) return out;
     SqliteStmt st = db_->prepare("SELECT id, symbol, status, data FROM bots ORDER BY created_at DESC");
@@ -336,7 +336,7 @@ SafeList<BotConfig> LedgerDb::list_bots_safe() {
 }
 
 std::optional<BotConfig> LedgerDb::get_bot(const std::string& id) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     if (!db_) return std::nullopt;
     SqliteStmt st = db_->prepare("SELECT data FROM bots WHERE id = ?");
     st.bind_text(1, id);
@@ -350,7 +350,7 @@ BotConfig LedgerDb::save_bot(BotConfig bot, const std::string& now_iso) {
     bot.updated_at = now_iso;
     std::string data = codec::bot_to_text(bot);
     BotConfig decoded = codec::bot_from_text(data);  // never persist a row our Pydantic mirror would reject
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("INSERT INTO bots(id, symbol, status, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
                  "ON CONFLICT(id) DO UPDATE SET symbol = excluded.symbol, status = excluded.status, "
@@ -371,7 +371,7 @@ BotConfig LedgerDb::save_bot(BotConfig bot, const std::string& now_iso) {
 
 bool LedgerDb::delete_bot(const std::string& id) {
     require_writable("delete_bot");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("DELETE FROM bots WHERE id = ?").bind_text(1, id).run();
     const bool removed = db_->changes() > 0;
@@ -392,7 +392,7 @@ std::vector<PendingSignal> LedgerDb::list_signals(const std::optional<std::strin
 
 PendingSignal LedgerDb::save_signal(const PendingSignal& s) {
     require_writable("save_signal");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("INSERT INTO pending_signals(id, bot_id, status, data, created_at) VALUES (?, ?, ?, ?, ?) "
                  "ON CONFLICT(id) DO UPDATE SET status = excluded.status, data = excluded.data")
@@ -408,7 +408,7 @@ PendingSignal LedgerDb::save_signal(const PendingSignal& s) {
 
 std::int64_t LedgerDb::expire_legacy_pending_signals(const std::string& now_iso) {
     require_writable("expire_legacy_pending_signals");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     std::vector<std::pair<std::string, std::string>> rows;
     {
@@ -429,7 +429,7 @@ std::int64_t LedgerDb::expire_legacy_pending_signals(const std::string& now_iso)
 }
 
 SafeList<OrderRecord> LedgerDb::query_orders_safe(const std::string& sql, const std::vector<std::string>& params) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SafeList<OrderRecord> out;
     if (!db_) return out;
     SqliteStmt st = db_->prepare(sql);
@@ -570,7 +570,7 @@ OrderRecord LedgerDb::save_order(const OrderRecord& o, bool keep_deferred_t1) {
     require_writable("save_order");
     const std::string data = codec::order_to_text(o);
     (void)codec::order_from_text(data);
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     SqliteStmt st = db_->prepare(
         "INSERT INTO orders(id, broker_order_id, bot_id, comp_id, symbol, status, notional_usd, data, created_at) "
@@ -591,7 +591,7 @@ OrderRecord LedgerDb::save_order(const OrderRecord& o, bool keep_deferred_t1) {
 
 bool LedgerDb::delete_order(const std::string& id) {
     require_writable("delete_order");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("DELETE FROM orders WHERE id = ? AND status = 'pending_submit'").bind_text(1, id).run();
     const bool removed = db_->changes() > 0;
@@ -603,7 +603,7 @@ bool LedgerDb::delete_order(const std::string& id) {
 bool LedgerDb::record_order_fill(const OrderFill& f) {
     require_writable("record_order_fill");
     if (f.fee_usd.is_negative()) throw std::invalid_argument("fee_usd must be >= 0");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     SqliteStmt st = db_->prepare(
         "INSERT INTO order_fills(id, order_id, broker_order_id, symbol, action, delta_qty, cum_filled_qty, "
@@ -628,7 +628,7 @@ bool LedgerDb::record_order_fill(const OrderFill& f) {
 }
 
 std::vector<OrderFill> LedgerDb::list_order_fills(const std::string& order_id) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<OrderFill> out;
     if (!db_) return out;
     SqliteStmt st = db_->prepare(
@@ -650,7 +650,7 @@ std::vector<OrderFill> LedgerDb::list_order_fills(const std::string& order_id) {
 
 Money LedgerDb::monthly_traded_volume(const std::string& ym_in, const std::optional<std::string>& exclude,
                                       const std::optional<std::string>& as_of_order_id) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     Money total;
     if (!db_) return total;
     const bool has_as_of = as_of_order_id.has_value() && !as_of_order_id->empty();

@@ -229,7 +229,7 @@ bool is_legacy_independent_split_link(const QueuedCompensationOrder& c, const Or
 }
 
 std::vector<OrderRecord> LedgerDb::list_orders_needing_sync(const std::string& cutoff_iso) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<OrderRecord> out;
     if (!db_) return out;
     // V-P1-11: strict CASE WHEN json_valid(data) guarantees sqlite3 never parses malformed JSON in WHERE!
@@ -245,7 +245,7 @@ std::vector<OrderRecord> LedgerDb::list_orders_needing_sync(const std::string& c
 }
 
 SafeList<OrderRecord> LedgerDb::list_orders_needing_sync_safe(const std::string& cutoff_iso) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SafeList<OrderRecord> out;
     if (!db_) return out;
     // V-P1-11: include NOT json_valid(data) so malformed rows reach C++ try/catch and surface in out.corrupt!
@@ -268,7 +268,7 @@ SafeList<OrderRecord> LedgerDb::list_orders_needing_sync_safe(const std::string&
 
 std::vector<std::string> LedgerDb::filled_broker_ids_on(const std::string& session_day,
                                                         const std::string& cursor, const std::set<std::string>& pushed) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<std::string> ids;
     if (!db_ || session_day.empty()) return ids;
     auto st = db_->prepare(
@@ -288,7 +288,7 @@ std::vector<std::string> LedgerDb::filled_broker_ids_on(const std::string& sessi
 }
 
 std::vector<LedgerDb::RecentFillRow> LedgerDb::list_recent_order_fills(const std::string& since_iso) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<RecentFillRow> out;
     if (!db_) return out;
     SqliteStmt st = db_->prepare(
@@ -320,7 +320,7 @@ std::vector<LedgerDb::RecentFillRow> LedgerDb::list_recent_order_fills(const std
 
 std::vector<LedgerDb::FillOwnerRow> LedgerDb::list_fills_since(const std::string& since_iso,
                                                                const std::optional<std::string>& action) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<FillOwnerRow> out;
     if (!db_) return out;
     std::string sql =
@@ -354,7 +354,7 @@ std::vector<LedgerDb::FillOwnerRow> LedgerDb::list_fills_since(const std::string
 }
 
 std::vector<LedgerDb::FeeSlice> LedgerDb::monthly_fee_slices(const std::string& year_month) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<FeeSlice> rows;
     if (!db_) return rows;
     const bool has_seq = db_->prepare("SELECT 1 FROM pragma_table_info('order_fills') WHERE name='deal_seq'").step();
@@ -396,7 +396,7 @@ void LedgerDb::adjust_order_fills_for_price_correction(const std::string& order_
     require_writable("adjust_order_fills_for_price_correction");
     if (new_total_fee.is_negative() || std::any_of(per_chunk_fee_override.begin(), per_chunk_fee_override.end(),
             [](Money fee) { return fee.is_negative(); })) throw std::invalid_argument("fee_usd must be >= 0");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     std::vector<std::pair<std::string, std::int64_t>> rows;
     for (const auto& f : list_order_fills(order_id)) rows.emplace_back(f.id, f.delta_qty.count());
@@ -475,7 +475,7 @@ void LedgerDb::adjust_order_fills_for_price_correction(const std::string& order_
 }
 
 std::int64_t LedgerDb::max_order_fill_rowid() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     if (!db_) return 0;
     SqliteStmt st = db_->prepare("SELECT COALESCE(MAX(rowid), 0) FROM order_fills");
     return st.step() ? st.col_int(0) : 0;
@@ -484,7 +484,7 @@ std::int64_t LedgerDb::max_order_fill_rowid() {
 bool LedgerDb::update_order_fill_amounts(const std::string& fill_id, Px fill_price, Money notional_usd, Money fee_usd) {
     require_writable("update_order_fill_amounts");
     if (fee_usd.is_negative()) throw std::invalid_argument("fee_usd must be >= 0");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     SqliteStmt up = db_->prepare("UPDATE order_fills SET fill_price = ?, notional_usd = ?, fee_usd = ? WHERE id = ?");
     codec::bind_real(up, 1, fill_price.raw(), Px::kDecimals);
@@ -500,7 +500,7 @@ bool LedgerDb::update_order_fill_amounts(const std::string& fill_id, Px fill_pri
 std::vector<LedgerDb::OwnerFillChronRow> LedgerDb::list_owner_fills_chronological(
     const std::string& symbol, const std::optional<std::string>& bot_id, std::optional<std::int64_t> cycle_count,
     OwnerFillScope scope) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<OwnerFillChronRow> out;
     if (!db_) return out;
     const std::string sym = core::text::ascii_upper(core::text::py_strip(symbol));
@@ -569,7 +569,7 @@ std::vector<LedgerDb::OwnerFillChronRow> LedgerDb::list_owner_fills_chronologica
 
 std::int64_t LedgerDb::delete_order_fills_above(const std::string& order_id, Shares prev_cum_qty) {
     require_writable("delete_order_fills_above");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("DELETE FROM order_fills WHERE order_id = ? AND cum_filled_qty > ?")
         .bind_text(1, order_id)
@@ -586,7 +586,7 @@ std::int64_t LedgerDb::cancel_compensation_orders_for_bot(const std::string& bot
                                                           const std::optional<LegType>& leg_type,
                                                           const std::optional<std::int64_t>& leg_index) {
     require_writable("cancel_compensation_orders_for_bot");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     // P1-3: use _safe queries so a single unrelated corrupt compensation row NEVER rolls back healthy bot fills/cancels!
     auto active = list_compensation_orders_safe(std::string("queued")).valid;
@@ -635,7 +635,7 @@ std::int64_t LedgerDb::cancel_compensation_orders_for_bot(const std::string& bot
 }
 
 std::vector<OrderRecord> LedgerDb::find_orders_by_idempotency_prefix(const std::string& prefix) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<OrderRecord> out;
     const std::string clean(core::text::py_strip(prefix));
     if (!db_ || clean.empty()) return out;
@@ -654,7 +654,7 @@ std::vector<OrderRecord> LedgerDb::find_orders_by_idempotency_prefix(const std::
 }
 
 std::vector<OrderRecord> LedgerDb::find_orders_by_comp_id(const std::string& comp_id) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<OrderRecord> out;
     if (!db_ || comp_id.empty()) return out;
     SqliteStmt st = db_->prepare("SELECT data FROM orders WHERE comp_id = ? ORDER BY created_at ASC");
@@ -664,7 +664,7 @@ std::vector<OrderRecord> LedgerDb::find_orders_by_comp_id(const std::string& com
 }
 
 std::vector<OrderRecord> LedgerDb::list_orders_by_etf_basket(const std::string& basket_id) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     std::vector<OrderRecord> out;
     if (!db_ || basket_id.empty()) return out;
     SqliteStmt st = db_->prepare(
@@ -677,7 +677,7 @@ std::vector<OrderRecord> LedgerDb::list_orders_by_etf_basket(const std::string& 
 
 std::int64_t LedgerDb::count_later_orders(const std::optional<std::string>& bot_id, const std::string& symbol_upper,
                                           const std::string& exclude_order_id, const std::string& since_iso, bool etf_only) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     if (!db_ || since_iso.empty()) return 0;
     std::string sql = "SELECT COUNT(*) FROM orders WHERE id != ? AND created_at >= ?";
     std::vector<std::string> params{exclude_order_id, since_iso};
@@ -700,7 +700,7 @@ std::int64_t LedgerDb::count_later_orders(const std::optional<std::string>& bot_
 }
 
 Money LedgerDb::add_archived_custom_etf_realized_pnl(Money delta, const std::string& now_iso) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     Money next;
     atomic([&] {
         next = core::round_to(archived_custom_etf_realized_pnl() + delta, 2, core::Round::HalfEven);

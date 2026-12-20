@@ -14,6 +14,10 @@
 #include "engine/order_sync.hpp"
 #include "engine/order_updates.hpp"
 #include "engine/reconcile.hpp"
+#include "engine/trailing_exit.hpp"
+
+#include <chrono>
+#include <thread>
 
 #include <doctest/doctest.h>
 
@@ -615,6 +619,172 @@ TEST_CASE("2026-12-18 08:40 CST live regression: netted T+1 settlement without 0
         pf.recent_buy_fills, money("4.13"), Money{}, money("500.00"), pf.future_payable, pf.future_local_buy);
     CHECK(pn.effective_receivable == Money{});
     CHECK(pn.settled_total == money("18091.73"));
+}
+
+TEST_CASE("2026-12-18 22:32 CST regression: invalidate preserves stale fallback, kbars runs off-strand, and engine_threads >= 8") {
+    CHECK(api::AppServerConfig{}.engine_threads >= 8);
+
+    // 1. DashboardCache::invalidate clears fresh/same-version hits while preserving busy-strand get_any_stale* fallback.
+    {
+        api::DashboardCache cache(2'000);
+        const storage::LedgerStamp stamp{7, 42, true};
+        cache.put(BrokerType::ShioajiLive, 10, 1'000, api::Json{{"ok", 10}}, std::nullopt, stamp);
+        cache.put_overlay(BrokerType::ShioajiLive, 10, 1'000, api::Json{{"ov", 10}}, std::nullopt, stamp);
+        REQUIRE(cache.get_meta(BrokerType::ShioajiLive, 10, 1'500, stamp).has_value());
+        REQUIRE(cache.get_overlay_meta(BrokerType::ShioajiLive, 10, 1'500, false, 300'000, stamp).has_value());
+
+        cache.invalidate(BrokerType::ShioajiLive);
+        CHECK_FALSE(cache.get(BrokerType::ShioajiLive, 10, 1'500).has_value());
+        CHECK_FALSE(cache.get_meta(BrokerType::ShioajiLive, 10, 1'500, stamp).has_value());
+        CHECK_FALSE(cache.get_stale_meta(BrokerType::ShioajiLive, 10, 1'500).has_value());
+        CHECK_FALSE(cache.get_overlay_meta(BrokerType::ShioajiLive, 10, 1'500, false, 300'000, stamp).has_value());
+
+        const auto any_stale = cache.get_any_stale(BrokerType::ShioajiLive, 5'000, 300'000);
+        REQUIRE(any_stale.has_value());
+        CHECK(any_stale->at("ok").get<int>() == 10);
+        const auto any_meta = cache.get_any_stale_meta(BrokerType::ShioajiLive, 10, 5'000, 300'000);
+        REQUIRE(any_meta.has_value());
+        CHECK(any_meta->cross_version);
+        const auto ov_stale = cache.get_overlay_meta(BrokerType::ShioajiLive, 10, 5'000, true, 300'000, stamp);
+        REQUIRE(ov_stale.has_value());
+        CHECK(ov_stale->cross_version);
+        CHECK(ov_stale->stale_fallback);
+
+        // Full eviction (Kill Switch / reset) must clear stale fallbacks completely.
+        cache.invalidate_all();
+        CHECK_FALSE(cache.get_any_stale(BrokerType::ShioajiLive, 5'000, 300'000).has_value());
+        CHECK_FALSE(cache.get_any_stale_meta(BrokerType::ShioajiLive, 10, 5'000, 300'000).has_value());
+        CHECK_FALSE(cache.get_overlay_meta(BrokerType::ShioajiLive, 10, 5'000, true, 300'000, stamp).has_value());
+    }
+
+    // 2. End-to-end AppServer: while shioaji_live strand is blocked on open burst & invalidated by order_submitted,
+    //    GET /api/dashboard gracefully serves stale 200 (never 15s 503) and GET /api/market/kbars/SPCX runs off-strand!
+    m4capi::Rig rig;
+    auto warm_dash = rig.call("GET", "/api/dashboard", {}, "shioaji_live");
+    REQUIRE(warm_dash.status == 200);
+    auto warm_acct = rig.call("GET", "/api/accounts", {}, "shioaji_live");
+    REQUIRE(warm_acct.status == 200);
+
+    std::atomic<bool> in_strand{false};
+    std::atomic<bool> release{false};
+    struct UnblockGuard {
+        std::atomic<bool>& rel;
+        ~UnblockGuard() { rel.store(true, std::memory_order_release); }
+    } unblock{release};
+
+    rig.srv->manager().actor(BrokerType::ShioajiLive).post_async([&](engine::EngineContext&, engine::OrderGateway&) {
+        in_strand.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    });
+    const auto spin_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!in_strand.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < spin_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(in_strand.load(std::memory_order_acquire));
+
+    // Simulate order_submitted -> on_engine_event -> dashboards_->invalidate(ShioajiLive) mid-burst.
+    rig.srv->context().dashboards->invalidate(BrokerType::ShioajiLive);
+
+    const auto t_kbar0 = std::chrono::steady_clock::now();
+    auto kb = rig.call("GET", "/api/market/kbars/SPCX?days=120&range=6m", {}, "shioaji_live");
+    const auto kbar_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_kbar0).count();
+    CHECK(kb.status == 200);
+    CHECK(kb.json.value("symbol", std::string()) == "SPCX");
+    CHECK(kbar_ms < 2000);
+
+    auto busy_dash = rig.call("GET", "/api/dashboard", {}, "shioaji_live");
+    CHECK(busy_dash.status == 200);
+    CHECK(busy_dash.json["summary"].value("valuation_stale", false));
+}
+
+TEST_CASE("2026-12-18 Targeted Audit P1 regressions: D06-P1-01 off-lock RPC & D12-P1-02 TW no-band non-ETF carryover") {
+    // D06-P1-01: try_lock_for_guard respects timeout under contention, and collect_dashboard_live
+    // completes pre-fetching (quotes, yd_map, settlement fallback, split sync) with LedgerDb::mutex_ unlocked.
+    {
+        m4a::Env e(BrokerType::ShioajiLive, ny("2026-12-18", 10, 0), false);
+        e.set_cash(money("20000"));
+        e.mock->quotes["SPCX"] = px("50");
+        e.mock->live_balance_check = true;
+        broker::BrokerAccountBalance unv;
+        unv.currency = "USD";
+        unv.available_cash = money("20000");
+        unv.total_cash = money("20000");
+        unv.buy_settlements_prefunded = true;
+        unv.settlement_verified = false;
+        e.mock->balance = unv;
+        e.mock->positions = std::vector<broker::BrokerPosition>{};
+        e.ctx->balance().unverified = unv;
+        e.ctx->balance().fail_until_mono_ms = e.ctx->mono_ms() + 30'000;
+
+        storage::OrderRecord mkt_ord = save_us_order(e, "ord-mkt-nolmt", "SPCX", 2, "0.00", OrderStatus::Submitted);
+        mkt_ord.order_type = storage::OrderKind::Mkt;
+        mkt_ord.tif = storage::TifType::Day;
+        mkt_ord.submitted_et_date = mkt_ord.effective_et_date = "2026-12-18";
+        mkt_ord.notional_usd = money("100");
+        e.ledger->save_order(mkt_ord);
+
+        std::atomic<bool> holding{false}, release_hold{false};
+        std::thread locker([&] {
+            e.ledger->atomic([&] {
+                holding.store(true, std::memory_order_release);
+                while (!release_hold.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            });
+        });
+        while (!holding.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        CHECK_FALSE(e.ledger->try_lock_for_guard(15).owns_lock());
+        release_hold.store(true, std::memory_order_release);
+        locker.join();
+        CHECK(e.ledger->try_lock_for_guard(50).owns_lock());
+
+        const auto dl = api::collect_dashboard_live(*e.ctx, nullptr, nullptr, nullptr, e.ctx->mono_ms() + 5'000);
+        CHECK_FALSE(dl.reservation_degraded);
+        CHECK(dl.staged_buy_reserved == money("100.08"));
+        CHECK(dl.broker_available == money("20000.00"));
+        CHECK(dl.effective_free == money("19899.92"));
+        CHECK(e.mock->list_trades_calls >= 1);
+        CHECK(e.mock->list_positions_calls >= 1);
+    }
+
+    // D12-P1-02: TW non-ETF IPO (first 5 trading days: contract_ready, !limit_down && !limit_up) keeps 08:30 Tier-3 exit carryover.
+    {
+        m4a::Env tw(BrokerType::ShioajiTwLive, tpe("2026-12-18", 8, 35), false);
+        tw.set_cash(money("50000"));
+        tw.mock->limits = {std::nullopt, std::nullopt};  // verified no-band contract
+        tw.mock->refs["6999"] = px("100");
+        tw.mock->quotes["6999"] = px("100");
+        tw.mock->positions = std::vector<broker::BrokerPosition>{
+            broker::BrokerPosition{"6999", Shares::of(1000), px("110"), px("100"), core::Ratio{}, Shares::of(1000)}};
+
+        storage::BotConfig b;
+        b.id = "bot-ipo-6999";
+        b.name = "IPO 6999";
+        b.symbol = "6999";
+        b.broker_mode = BrokerType::ShioajiTwLive;
+        b.strategy_type = storage::StrategyType::WideGrid;
+        b.budget_usd = money("110000");
+        b.status = core::BotStatus::Trailing;
+        b.trailing_armed = true;
+        b.trailing_high_price = px("120");
+        b.trailing_stop_pct = ratio("10");  // stop line 108 >= ref_today 100
+        b.total_shares = Shares::of(1000);
+        b.avg_cost = px("110");
+        b.total_cost_basis = money("110000");
+        storage::TakeProfitTierState t1, t2, t3;
+        t1.tier = 1; t1.status = core::TierStatus::Filled;
+        t2.tier = 2; t2.status = core::TierStatus::Filled;
+        t3.tier = 3; t3.status = core::TierStatus::Exiting; t3.exit_active = true;
+        t3.planned_shares = Shares::of(1000); t3.target_price = px("108");
+        b.tp_tiers = {t1, t2, t3};
+        tw.ledger->save_bot(b, tw.ctx->now_iso());
+
+        const auto sess = tw.ctx->session();
+        const auto evs = engine::tw_preopen_exit_carryover(*tw.ctx, *tw.gw, b.id, sess);
+        CHECK_FALSE(evs.empty());
+        REQUIRE(tw.mock->placed.size() == 1);
+        CHECK(tw.mock->placed[0].symbol.value() == "6999");
+        CHECK(tw.mock->placed[0].limit_price.has_value());
+        CHECK(tw.mock->placed[0].limit_price->px() < px("100"));  // protective slip below 100 ref_today
+    }
 }
 
 }  // TEST_SUITE

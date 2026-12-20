@@ -114,6 +114,12 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
     const bool timed_slice = capture && capture->fill_created_at_override && capture->sync_report_qty.is_positive();
     const bool overflow_billed = capture && capture->bill_overflow_fee;
     const auto reported = timed_slice ? Ratio::from_units(capture->sync_report_qty.count()) : upd_exact;
+    if (!manual && core::is_terminal(order.status) && broker::is_terminal(upd.status) &&
+        (upd.has_fractional_fill || upd_exact != Ratio::from_units(upd.filled_qty.count())) &&
+        order.acknowledged_fractional_qty && upd_exact <= *order.acknowledged_fractional_qty &&
+        upd_exact >= Ratio::from_units(order.filled_quantity.count()) && upd_exact >= cancel_fill_floor(ctx, order)) {
+        return std::nullopt;
+    }
     if (!manual && incomplete_deal_coverage(upd) && ((!upd.deal_data_anomaly && !upd.deal_conflict) || upd.unpriced_deals_present))
         order.pricing_requires_deals = true;
     if (!manual && (!upd.deal_conflict || upd.price_conflict || upd.deal_data_anomaly || upd.unpriced_deals_present) &&
@@ -147,10 +153,14 @@ std::optional<EngineEvent> process_single_order_update(EngineContext& ctx, const
     }
     const Shares prev_filled = order.filled_quantity;
     const Ratio floor_qty = cancel_fill_floor(ctx, order);
+    const Ratio eff_floor =
+        (manual && order.last_fractional_qty && !ctx.db().get_kv("evidence_pending:" + order.id).has_value())
+            ? Ratio::from_units(floor_qty.raw() / Ratio::kScale)
+            : floor_qty;
     // If the broker flagged a fractional observation without supplying its exact amount,
     // an echo of only its integer part is still a regression.
-    const bool qty_regressed = reported < floor_qty ||
-        (order.last_fractional_qty && upd_exact <= *order.last_fractional_qty &&
+    const bool qty_regressed = reported < eff_floor ||
+        (!manual && order.last_fractional_qty && upd_exact <= *order.last_fractional_qty &&
          order.last_fractional_qty->raw() % Ratio::kScale == 0 && !upd.has_fractional_fill);
     const Shares new_filled = min_shares(max_shares(upd.filled_qty, prev_filled), order.quantity);
     const Shares delta = new_filled - prev_filled;

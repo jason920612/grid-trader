@@ -52,7 +52,7 @@ EtfMarket snapshot_market(EngineContext& ctx, const storage::CustomEtf& etf, con
                           const QuoteMap* quotes = nullptr);
 // Why the basket may not be priced / sent now ("" = fine); every current constituent must pass.
 std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning = false, bool for_exit = false,
-                           bool allow_thin_buy = false);
+                           bool allow_thin_buy = false, bool require_nav = true);
 // (prices, nav) from cached quotes only (safe inside a transaction); nullopt when not fully known.
 struct CachedMarket {
     storage::CustomEtf etf;

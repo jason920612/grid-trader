@@ -82,11 +82,6 @@ Json create_custom_etf(EngineContext& ctx, const CreateEtfRequest& req) {
     std::vector<std::string> syms;
     for (const auto& c : items) syms.push_back(c.symbol);
     const QuoteMap quotes = fetch_quotes(ctx, syms);
-    if (!ctx.profile().paper) {
-        // R5-P2-3: force-refetch Yahoo quotes + splits first so the divergence check runs against fresh data
-        if (feeds::MarketDataProvider* md = ctx.market_data()) md->sync_splits(syms, effective_base_date(ctx), true, false);
-        check_live_vs_yahoo_divergence(ctx, syms, quotes, "建立自組 ETF");
-    }
     if (!key.empty()) {
         if (auto cached = storage::get_idempotency_result(ctx.db(), key)) {
             if (cached->value("kind", "") != "custom_etf") throw EngineError("此 X-Idempotency-Key 已被其他操作使用，請重新產生識別碼");
@@ -221,9 +216,11 @@ std::optional<Json> update_custom_etf(EngineContext& ctx, const std::string& etf
             updated.push_back(std::move(row));
         }
         if (old_w != new_w) {
-            // R3-P2-1: a weight change force-refetches the split history first (late-published ex-date splits)
-            if (feeds::MarketDataProvider* md = ctx.market_data(); md != nullptr && !etf.base_prices.empty()) {
-                md->sync_splits(syms, effective_base_date(ctx), true, false);
+            // R3-P2-1: a US weight change force-refetches Yahoo splits first (TW relies on Shioaji reference / TWSE+TPEx).
+            if (ctx.market() != core::Market::TW) {
+                if (feeds::MarketDataProvider* md = ctx.market_data(); md != nullptr && !etf.base_prices.empty()) {
+                    md->sync_splits(syms, effective_base_date(ctx), true, false);
+                }
             }
             validate_etf_weights_for_bots(ctx, etf, updated, quotes);
             rebase_nav(ctx, etf, quotes, &updated, !ctx.profile().paper);  // R2-2: rebase BEFORE the definition changes

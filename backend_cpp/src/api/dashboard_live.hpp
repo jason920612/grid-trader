@@ -150,6 +150,7 @@ private:
         std::uint64_t version{0};
         std::int64_t at_mono{0};
         bool quote_fresh{true};
+        bool invalidated{false};
         std::shared_ptr<const Json> body;
         storage::LedgerStamp ledger_stamp;
     };

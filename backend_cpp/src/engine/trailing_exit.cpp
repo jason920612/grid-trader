@@ -310,7 +310,7 @@ std::vector<EngineEvent> tw_preopen_exit_carryover(EngineContext& ctx, OrderGate
     const auto band = query_tw_price_limits(ctx, bot->symbol);
     if (!band.contract_ready) return events;
     const bool no_band = !band.limit_down || !band.limit_down->is_positive();
-    if (no_band && (!market::is_tw_etf(bot->symbol) || (band.limit_up && band.limit_up->is_positive()))) return events;
+    if (no_band && band.limit_up && band.limit_up->is_positive()) return events;
     // Red-team P2-12: today's reference already back ABOVE the stop line -> never dump at limit-down blindly; the 09:00
     // real opening print decides between holding (revert) and exiting.
     Px ref_today;
@@ -323,13 +323,14 @@ std::vector<EngineEvent> tw_preopen_exit_carryover(EngineContext& ctx, OrderGate
     if (!stale_rows_allow_send(ctx, *bot, rows, events)) return events;  // M5-Fix P1-B
     const Shares qty = min_shares(tier3_unplaced(ctx, *bot), free_bot_sell_shares(ctx, *bot));
     if (!qty.is_positive()) return events;
-    const Px px = market::round_tw_price(no_band ? ref_today : *band.limit_down, bot->symbol, core::Round::Ceil);
+    const Px px = no_band ? exit_common_price(ctx, bot->symbol, ref_today)
+                          : market::round_tw_price(*band.limit_down, bot->symbol, core::Round::Ceil);
     SellExec args;
     args.tier_index = 3;
     args.quantity = qty;
     args.limit = px;
     args.note = std::string("移動停利出場中：前日未出清，08:30 以今日") +
-                (no_band ? "參考價" : "跌停價") + " NT$" + fmt2(px) + " 排隊開盤集合競價";
+                (no_band ? "無漲跌幅參考保護價" : "跌停價") + " NT$" + fmt2(px) + " 排隊開盤集合競價";
     args.allow_odd = true;  // 2026/12/07 reform: odd lots are accepted from 08:30 too -> whole + odd together
     LegRun res = execute_sell_all_legs(ctx, gw, bot_id, args);
     append(events, res.events);

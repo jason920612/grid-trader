@@ -44,7 +44,7 @@ public:
     // (DataStore -> LedgerDb -> ConfigDb -> SecretsStore) with bounded SQLite busy_timeout restored BEFORE unlock!
     struct NonBlockingAccountHandles {
         std::unique_lock<std::mutex> store_lock;
-        std::unique_lock<std::recursive_mutex> ledger_lock;
+        std::unique_lock<LedgerDb::Mutex> ledger_lock;
         std::unique_lock<std::recursive_mutex> config_lock;
         std::unique_lock<std::recursive_mutex> secrets_lock;
         ScopedBusyTimeout ledger_busy_guard;

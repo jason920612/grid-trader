@@ -227,7 +227,10 @@ HttpResponse spot_order(AppContext& ctx, const HttpRequest& req, const RoutePara
         } catch (const HttpError& ex) {
             if (ex.status() != 504 && ex.status() != 409) throw;
             // The strand can still be inside place_order. Snapshot only durable rows, never submit or wait on it.
-            auto saved = engine::saved_spot_receipt(ctx.store.ledger(a), key, r.quantity);
+            auto& ldb = ctx.store.ledger(a);
+            auto lk = ldb.try_lock_for_guard(1'000);
+            if (!lk.owns_lock()) throw;
+            auto saved = engine::saved_spot_receipt(ldb, key, r.quantity);
             if (!saved || !saved->contains("execution_summary")) throw;
             saved->erase("idempotent_replay");
             (*saved)["detail"] = ex.detail();
@@ -293,7 +296,10 @@ HttpResponse last_reconciliation(AppContext& ctx, const HttpRequest& req, const 
 
 HttpResponse list_orders(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
     const BrokerType a = ctx.account_of(req);
-    return ok_json(order_history_json(ctx.store.ledger(a)));
+    auto& ldb = ctx.store.ledger(a);
+    auto lk = ldb.try_lock_for_guard(2'000);
+    if (!lk.owns_lock()) throw HttpError(503, "帳號帳本暫忙，請稍後重新整理");
+    return ok_json(order_history_json(ldb));
 }
 
 HttpResponse cancel_order(AppContext& ctx, const HttpRequest& req, const RouteParams& p) {
@@ -369,8 +375,11 @@ HttpResponse reverse_fill(AppContext& ctx, const HttpRequest& req, const RoutePa
 HttpResponse list_comp(AppContext& ctx, const HttpRequest& req, const RouteParams&) {
     const BrokerType a = ctx.account_of(req);
     const auto status = req.query_param("status");
+    auto& ldb = ctx.store.ledger(a);
+    auto lk = ldb.try_lock_for_guard(2'000);
+    if (!lk.owns_lock()) throw HttpError(503, "帳號帳本暫忙，請稍後重新整理");
     Json out = Json::array();
-    for (const auto& c : ctx.store.ledger(a).list_compensation_orders_safe(status).valid) out.push_back(codec::encode_comp(c));
+    for (const auto& c : ldb.list_compensation_orders_safe(status).valid) out.push_back(codec::encode_comp(c));
     return ok_json(out);
 }
 

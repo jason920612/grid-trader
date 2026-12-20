@@ -316,6 +316,8 @@ void check_bookings(const storage::OrderRecord& order, const Json& snap, Reversa
 bool allowed_v3_pre_kv_key(const std::string& k, const storage::OrderRecord& o) {
     if (k == "order_us_fee_settings:" + o.id || k == "evidence_pending:" + o.id || k == "price_conflict:" + o.id || k == "deals_gross_pending:" + o.id ||
         k == "confirmed_fill_prefix:" + o.id || k == "confirmed_fill_prefix_cum:" + o.id ||
+        k == "cancel_observed_qty:" + o.id || k == "cancel_observed_qty_e8:" + o.id ||
+        k == "identity_conflict:" + o.id ||
         k == "cg_init_alloc:" + o.id || k == "cg_init_fills:" + o.id ||
         k == "cg_sell_alloc:" + o.id || k == "cg_sell_fills:" + o.id) return true;
     return o.bot_id && !o.bot_id->empty() && k == "cg_lv_basis:" + *o.bot_id;

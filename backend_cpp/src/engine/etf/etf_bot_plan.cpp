@@ -93,7 +93,8 @@ EtfMarket snapshot_market(EngineContext& ctx, const storage::CustomEtf& etf, con
     return m;
 }
 
-std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning, bool for_exit, bool allow_thin_buy) {
+std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning, bool for_exit, bool allow_thin_buy,
+                           bool require_nav) {
     for (const auto& c : m.etf.constituents) {
         const auto it = m.quotes.find(c.symbol);
         if (it == m.quotes.end()) return "成分股 " + c.symbol + " 無有效行情 (source=snapshot)";
@@ -116,6 +117,7 @@ std::string market_blocker(EngineContext& ctx, const EtfMarket& m, bool planning
         if (q.is_stale) return "成分股 " + c.symbol + " 即時報價逾時過期 (stale)";
         return "成分股 " + c.symbol + " 無有效行情 (source=" + std::string(feeds::to_string(q.source)) + ")";
     }
+    if (!require_nav) return std::string();
     return m.nav_ok ? std::string() : (m.nav_reason.empty() ? "合成淨值尚未通過驗證" : m.nav_reason);
 }
 

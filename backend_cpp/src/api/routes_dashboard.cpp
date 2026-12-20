@@ -12,7 +12,9 @@
 #include "api/market_book_hub.hpp"
 #include "api/routes_accounts.hpp"
 #include "api/screener_service.hpp"
+#include "broker/ibroker.hpp"
 #include "core/civil_time.hpp"
+#include "market/session_tw.hpp"
 #include "core/text.hpp"
 #include "engine/bot_evaluate.hpp"
 #include "engine/bot_rules.hpp"
@@ -458,34 +460,18 @@ std::optional<std::string> kbar_range(const HttpRequest& req) {
     throw HttpError(400, "無效的 K 線區間：" + *raw);
 }
 
-// free_market_data.range_key_to_start_date (nullopt = all history).
-std::optional<std::string> range_start(const std::string& rk, core::CivilDate today) {
-    if (rk == "max") return std::nullopt;
-    int months = 0;
-    int years = 0;
-    if (rk == "1m") months = 1;
-    else if (rk == "3m") months = 3;
-    else if (rk == "6m") months = 6;
-    else if (rk == "1y") years = 1;
-    else if (rk == "3y") years = 3;
-    else if (rk == "5y") years = 5;
-    else years = 10;
-    core::CivilDate d = today;
-    if (months > 0) {
-        int m = today.month - months;
-        int y = today.year;
-        while (m <= 0) {
-            m += 12;
-            --y;
-        }
-        d.year = y;
-        d.month = m;
-        d.day = std::min(today.day, 28);
-    } else {
-        d.year = today.year - years;
-        if (!core::is_valid(d)) d.day = 28;
-    }
-    return core::to_iso(d);
+Json build_kbars_json(const engine::KbarsPayload& kp, const std::string& sym, const std::optional<std::string>& rk) {
+    Json j = kp.to_json();
+    Json out = Json::object();
+    out["symbol"] = sym;
+    out["quote"] = kp.quote ? quote_json(*kp.quote) : Json();
+    out["bars"] = j["bars"];
+    out["data_source"] = j["data_source"];
+    Json h = Json::object();
+    h["range"] = rk ? Json(*rk) : Json();
+    for (auto it = j["history"].begin(); it != j["history"].end(); ++it) h[it.key()] = it.value();
+    out["history"] = std::move(h);
+    return out;
 }
 
 HttpResponse kbars(AppContext& ctx, const HttpRequest& req, const RouteParams& p) {
@@ -496,39 +482,34 @@ HttpResponse kbars(AppContext& ctx, const HttpRequest& req, const RouteParams& p
     const auto rk = kbar_range(req);
     feeds::MarketDataProvider* md = md_of(ctx, a);
     storage::KbarStore* ks = ctx.kbar_store;
+    // Live/sim K-bar history & browse quote are thread-safe off-strand: never block chart fetches behind open-burst orders.
+    const bool paper = core::is_paper(a);
+    std::shared_ptr<broker::IBroker> off_br =
+        !paper ? (ctx.existing_broker ? ctx.existing_broker(a) : nullptr) : nullptr;
+    if (!paper && !off_br && ctx.manager.has(a)) off_br = ctx.manager.broker_of(a);
+    if (off_br != nullptr) {
+        int buf = 2;
+        if (auto h = ctx.store.try_acquire_nonblocking(a, 25);
+            h && h->ledger && h->ledger->available() && h->config && h->config->available()) {
+            try {
+                buf = static_cast<int>(ctx.store.settings_for_acquired(a, *h->ledger, *h->config, *h->secrets).open_buffer_minutes);
+            } catch (const std::exception&) {
+                buf = 2;
+            }
+        }
+        const auto cal =
+            ctx.manager.calendar() ? ctx.manager.calendar()->snapshot() : std::make_shared<const market::TwseCalendar>();
+        const std::int64_t now_ms = ctx.now_ms();
+        const market::MarketSessionInfo sess = market::market_session(core::market_of(a), now_ms, *cal, buf);
+        return ok_json(build_kbars_json(
+            engine::load_symbol_kbars(*off_br, core::market_of(a), false, sess, now_ms, md, ks, *sym, static_cast<int>(days), rk),
+            *sym, rk));
+    }
     const std::int64_t timeout = (rk && (*rk == "3y" || *rk == "5y" || *rk == "10y" || *rk == "max")) || days > 450 ? 30'000 : kReadTimeoutMs;
     return ok_json(ctx.read(
         a,
         [md, ks, s = *sym, days, rk](engine::EngineContext& e, engine::OrderGateway&) -> Json {
-            std::optional<std::string> start;
-            int n = static_cast<int>(days);
-            if (rk) {
-                const auto z = e.market() == core::Market::TW ? core::to_taipei(e.now_ms()) : core::to_new_york(e.now_ms());
-                const core::CivilDate today = z.local.date;
-                start = range_start(*rk, today);
-                const bool use_long = !start || *start < core::to_iso(core::add_days(today, -600));
-                n = use_long ? 10'000 : 450;
-            }
-            engine::KbarsPayload kp = engine::load_symbol_kbars(e, md, ks, s, n);
-            if (start && !kp.bars.empty()) {
-                std::vector<storage::KBar> sliced;
-                for (const auto& b : kp.bars) {
-                    if (b.time >= *start) sliced.push_back(b);
-                }
-                if (sliced.size() >= 2) kp.bars = std::move(sliced);
-                else if (kp.bars.size() > 2) kp.bars.erase(kp.bars.begin(), kp.bars.end() - 2);
-            }
-            Json j = kp.to_json();
-            Json out = Json::object();
-            out["symbol"] = s;
-            out["quote"] = kp.quote ? quote_json(*kp.quote) : Json();
-            out["bars"] = j["bars"];
-            out["data_source"] = j["data_source"];
-            Json h = Json::object();
-            h["range"] = rk ? Json(*rk) : Json();
-            for (auto it = j["history"].begin(); it != j["history"].end(); ++it) h[it.key()] = it.value();
-            out["history"] = std::move(h);
-            return out;
+            return build_kbars_json(engine::load_symbol_kbars(e, md, ks, s, static_cast<int>(days), rk), s, rk);
         },
         timeout));
 }

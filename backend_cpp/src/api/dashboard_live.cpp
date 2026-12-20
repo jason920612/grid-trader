@@ -11,6 +11,7 @@
 #include "engine/etf/etf_nav.hpp"
 #include "engine/etf/etf_rebase.hpp"
 #include "engine/reservations.hpp"
+#include "engine/t1_lock.hpp"
 #include "market/feeds/market_data_provider.hpp"
 #include "storage/codec_bot.hpp"
 #include "storage/codec_etf.hpp"
@@ -45,20 +46,12 @@ std::optional<feeds::Quote> fetch(broker::IBroker& br, const std::string& sym) {
     }
 }
 
-LiveQuote resolve(engine::EngineContext& ctx, const std::string& sym) {
+LiveQuote live_quote_from_display(engine::EngineContext& ctx, const std::string& sym, std::optional<feeds::Quote> disp) {
     LiveQuote lq;
-    broker::IBroker& br = ctx.broker();
-    lq.display = fetch(br, sym);
-    if (ctx.profile().paper) {
-        lq.valuation = lq.display;
-        return lq;
-    }
+    lq.display = std::move(disp);
+    if (ctx.profile().paper) { lq.valuation = lq.display; return lq; }
     std::pair<std::optional<feeds::Quote>, std::optional<std::int64_t>> cached;
-    try {
-        cached = br.get_cached_quote_with_age(sym);
-    } catch (const std::exception&) {
-        cached = {};
-    }
+    try { cached = ctx.broker().get_cached_quote_with_age(sym); } catch (const std::exception&) { cached = {}; }
     if (cached.first && engine::quote_usable_for_valuation(ctx, *cached.first)) {
         lq.valuation = cached.first;
         lq.valuation_stale = cached.first->is_stale || (cached.second && *cached.second > kValuationStaleMs);
@@ -72,6 +65,7 @@ LiveQuote resolve(engine::EngineContext& ctx, const std::string& sym) {
     }
     return lq;
 }
+LiveQuote resolve(engine::EngineContext& ctx, const std::string& sym) { return live_quote_from_display(ctx, sym, fetch(ctx.broker(), sym)); }
 
 Money mul2(Shares q, Px p) { return engine::notional_2dp(p, q); }
 
@@ -83,7 +77,8 @@ Ratio pct2(Money part, Money whole) {  // round(part / whole * 100, 2) (whole > 
 // etf_bot.py _enrich_etf_bot: the ordinary bot keys valued from the bot's own constituent shares, distances from
 // the verified virtual NAV.  (The Python view additionally re-aligns the displayed avg cost / tiers to the NAV.)
 Json enrich_etf_bot(engine::EngineContext& ctx, const storage::BotConfig& bot, const storage::CustomEtf* etf,
-                    std::map<std::string, LiveQuote>& quotes) {
+                    std::map<std::string, LiveQuote>& quotes, const engine::etf::QuoteMap& etf_quotes,
+                    const engine::etf::NavEval* pre_nav) {
     const auto inflight = engine::etf::etf_inflight(ctx, bot.id);
     const bool paper = ctx.profile().paper;
     std::vector<storage::EtfConstituent> rows_src = bot.etf_constituents;
@@ -105,7 +100,11 @@ Json enrich_etf_bot(engine::EngineContext& ctx, const storage::BotConfig& bot, c
     Money value;
     std::vector<Money> mvs;
     for (const auto& c : rows_src) {
-        if (quotes.count(c.symbol) == 0) quotes[c.symbol] = resolve(ctx, c.symbol);
+        if (quotes.count(c.symbol) == 0) {
+            const auto eit = etf_quotes.find(c.symbol);
+            quotes[c.symbol] = live_quote_from_display(
+                ctx, c.symbol, eit != etf_quotes.end() ? std::optional<feeds::Quote>(eit->second) : std::nullopt);
+        }
         const LiveQuote& lq = quotes[c.symbol];
         if (lq.display) qmap[c.symbol] = *lq.display;
         Money mv;
@@ -143,10 +142,10 @@ Json enrich_etf_bot(engine::EngineContext& ctx, const storage::BotConfig& bot, c
     if (etf != nullptr) {
         for (const auto& c : etf->constituents) {
             if (qmap.count(c.symbol) == 0) {
-                if (auto q = fetch(ctx.broker(), c.symbol)) qmap[c.symbol] = *q;
+                if (const auto eit = etf_quotes.find(c.symbol); eit != etf_quotes.end()) qmap[c.symbol] = eit->second;
             }
         }
-        const auto ev = engine::etf::evaluate_virtual_nav(ctx, *etf, qmap);
+        const auto ev = pre_nav != nullptr ? *pre_nav : engine::etf::evaluate_virtual_nav(ctx, *etf, qmap);
         nav = ev.nav;
         nav_ok = !ev.held;
         std::set<std::string> bad(ev.missing.begin(), ev.missing.end());
@@ -223,6 +222,10 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
         if (deadline_mono_ms && ctx.mono_ms() >= *deadline_mono_ms) throw storage::SqliteError(5, "overlay deadline expired");
     };
     const auto with_bounded_db = [&](auto&& fn) -> decltype(auto) {
+        struct YdRpcGuard {
+            bool& f; bool p;
+            explicit YdRpcGuard(bool& x) : f(x), p(x) { f = true; } ~YdRpcGuard() { f = p; }
+        } yd_guard(ctx.yd().disallow_broker_rpc);
         if (!deadline_mono_ms) return fn();
         check_deadline();
         auto lk = ctx.db().try_lock_guard();
@@ -235,70 +238,34 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
     const std::string now = ctx.now_iso();
     std::optional<storage::PortfolioSnapshot> owned_snap;
     if (snap_override == nullptr) {
-        // R12-20: dashboard collection is strictly read-only MVCC (zero BEGIN IMMEDIATE write locks!).
         owned_snap.emplace(with_bounded_db([&] { return ctx.db().portfolio_snapshot_readonly(now); }));
     }
     const storage::PortfolioSnapshot& snap = snap_override != nullptr ? *snap_override : *owned_snap;
     std::map<std::string, const storage::CustomEtf*> etfs;
     for (const auto& e : snap.custom_etfs.valid) etfs[e.id] = &e;
-    std::vector<std::string> syms;
-    std::set<std::string> seen_prefetch;
-    std::vector<std::string> prefetch_syms;
-    const auto add_prefetch = [&](const std::string& sym) {
-        if (!sym.empty() && seen_prefetch.insert(sym).second) prefetch_syms.push_back(sym);
-    };
+    std::vector<std::string> syms, prefetch_syms, etf_syms;
+    std::set<std::string> seen_prefetch, seen_etf;
+    const auto add_prefetch = [&](const std::string& sym) { if (!sym.empty() && seen_prefetch.insert(sym).second) prefetch_syms.push_back(sym); };
+    const auto add_etf = [&](const std::string& sym) { add_prefetch(sym); if (!sym.empty() && seen_etf.insert(sym).second) etf_syms.push_back(sym); };
     for (const auto& b : snap.bots.valid) {
-        if (!b.custom_etf_id) {
-            syms.push_back(b.symbol);
-            add_prefetch(b.symbol);
-        } else {
-            for (const auto& c : b.etf_constituents) add_prefetch(c.symbol);
-            if (const auto it = etfs.find(*b.custom_etf_id); it != etfs.end() && it->second != nullptr) {
-                for (const auto& c : it->second->constituents) add_prefetch(c.symbol);
-            }
+        if (!b.custom_etf_id) { syms.push_back(b.symbol); add_prefetch(b.symbol); continue; }
+        for (const auto& c : b.etf_constituents) add_etf(c.symbol);
+        if (const auto it = etfs.find(*b.custom_etf_id); it != etfs.end() && it->second != nullptr) {
+            for (const auto& c : it->second->constituents) add_etf(c.symbol);
         }
     }
-    for (const auto& m : snap.manual_positions.valid) {
-        syms.push_back(m.symbol);
-        add_prefetch(m.symbol);
-    }
-    std::vector<std::string> etf_syms;
-    std::set<std::string> seen_etf;
-    for (const auto& e : snap.custom_etfs.valid) {
-        for (const auto& c : e.constituents) {
-            add_prefetch(c.symbol);
-            if (!c.symbol.empty() && seen_etf.insert(c.symbol).second) etf_syms.push_back(c.symbol);
-        }
-    }
+    for (const auto& m : snap.manual_positions.valid) { syms.push_back(m.symbol); add_prefetch(m.symbol); }
+    for (const auto& e : snap.custom_etfs.valid) for (const auto& c : e.constituents) add_etf(c.symbol);
     check_deadline();
-    try {
-        if (!prefetch_syms.empty()) br.prefetch_quotes(prefetch_syms);
-    } catch (const std::exception&) {
-    }
+    try { if (!prefetch_syms.empty()) br.prefetch_quotes(prefetch_syms); } catch (const std::exception&) {}
     for (const auto& sym : syms) {
         check_deadline();
         if (L.quotes.count(sym) == 0) L.quotes[sym] = resolve(ctx, sym);
     }
-    for (const auto& b : snap.bots.valid) {
-        if (!b.custom_etf_id) continue;
-        const auto it = etfs.find(*b.custom_etf_id);
-        try {
-            L.etf_bots[b.id] = with_bounded_db([&] {
-                return enrich_etf_bot(ctx, b, it == etfs.end() ? nullptr : it->second, L.quotes);
-            });
-        } catch (const storage::SqliteError& se) {
-            if (deadline_mono_ms && se.busy()) throw;
-            L.etf_bots[b.id] = engine::bot_json(b);
-        } catch (const std::exception&) {
-            L.etf_bots[b.id] = engine::bot_json(b);
-        }
-    }
-    // Batch-resolve custom ETF constituent quotes once (never N+1 RPCs or unbounded Yahoo fallback on the strand).
+    // Batch-resolve custom ETF quotes + TW yd_map + NAV split evals OUTSIDE LedgerDb::mutex_ (D06-P1-01).
     engine::etf::QuoteMap etf_quotes;
     const std::int64_t etf_t0 = ctx.mono_ms();
-    constexpr std::int64_t kLiveEtfQuoteBudgetMs = 2'000;
     int live_uncached_etf_fetches = 0;
-    constexpr int kMaxLiveUncachedEtfFetches = 4;
     for (const auto& sym : etf_syms) {
         check_deadline();
         if (const auto lit = L.quotes.find(sym); lit != L.quotes.end() && lit->second.display) {
@@ -310,39 +277,51 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
             q = fetch(br, sym);
         } else {
             std::pair<std::optional<feeds::Quote>, std::optional<std::int64_t>> cached;
-            try {
-                cached = br.get_cached_quote_with_age(sym);
-            } catch (const std::exception&) {
-                cached = {};
-            }
+            try { cached = br.get_cached_quote_with_age(sym); } catch (const std::exception&) { cached = {}; }
             const bool just_checked = cached.first && cached.first->price.is_positive() &&
                                       (!cached.first->is_stale || (cached.second && *cached.second < 15'000));
-            if (just_checked) {
-                q = std::move(cached.first);
-            } else if ((ctx.mono_ms() - etf_t0) < kLiveEtfQuoteBudgetMs &&
-                       live_uncached_etf_fetches < kMaxLiveUncachedEtfFetches) {
-                ++live_uncached_etf_fetches;
-                q = fetch(br, sym);
-            }
+            if (just_checked) q = std::move(cached.first);
+            else if ((ctx.mono_ms() - etf_t0) < 2'000 && live_uncached_etf_fetches < 4) { ++live_uncached_etf_fetches; q = fetch(br, sym); }
             if (!q && cached.first) q = std::move(cached.first);
         }
-        if (q) {
-            etf_quotes.emplace(sym, std::move(*q));
-        } else {
-            feeds::Quote blank;
-            blank.symbol = sym;
-            blank.is_stale = true;
-            blank.source = feeds::QuoteSource::Snapshot;
+        if (q) etf_quotes.emplace(sym, std::move(*q));
+        else {
+            feeds::Quote blank; blank.symbol = sym; blank.is_stale = true; blank.source = feeds::QuoteSource::Snapshot;
             etf_quotes.emplace(sym, std::move(blank));
         }
     }
+    if (!ctx.profile().paper && ctx.market() == core::Market::TW && (!etf_syms.empty() || !snap.bots.valid.empty())) {
+        (void)engine::tw_yd_map(ctx, false);
+    }
+    std::map<std::string, engine::etf::NavEval> pre_navs;
     for (const auto& e : snap.custom_etfs.valid) {
+        check_deadline();
+        pre_navs.emplace(e.id, engine::etf::evaluate_virtual_nav(ctx, e, etf_quotes));
+    }
+    for (const auto& b : snap.bots.valid) {
+        if (!b.custom_etf_id) continue;
+        const auto it = etfs.find(*b.custom_etf_id);
+        const auto nit = pre_navs.find(*b.custom_etf_id);
+        const engine::etf::NavEval* pre_nav = nit == pre_navs.end() ? nullptr : &nit->second;
         try {
-            L.etf_items[e.id] = with_bounded_db([&] { return engine::etf::enrich_custom_etf(ctx, e, &etf_quotes); });
+            L.etf_bots[b.id] = with_bounded_db([&] {
+                return enrich_etf_bot(ctx, b, it == etfs.end() ? nullptr : it->second, L.quotes, etf_quotes, pre_nav);
+            });
         } catch (const storage::SqliteError& se) {
             if (deadline_mono_ms && se.busy()) throw;
+            L.etf_bots[b.id] = engine::bot_json(b);
         } catch (const std::exception&) {
+            L.etf_bots[b.id] = engine::bot_json(b);
         }
+    }
+    for (const auto& e : snap.custom_etfs.valid) {
+        const auto nit = pre_navs.find(e.id);
+        const engine::etf::NavEval* pre_nav = nit == pre_navs.end() ? nullptr : &nit->second;
+        try {
+            L.etf_items[e.id] = with_bounded_db([&] { return engine::etf::enrich_custom_etf(ctx, e, &etf_quotes, pre_nav); });
+        } catch (const storage::SqliteError& se) {
+            if (deadline_mono_ms && se.busy()) throw;
+        } catch (const std::exception&) {}
     }
     const auto fail_reservation = [&](const std::exception& err) {
         engine::log_event(core::LogLevel::Warn, "dashboard_reservation_failed", {{"error", std::string(err.what())}});
@@ -353,9 +332,17 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
         L.cash_block_active = true;
         L.cash_block_reason = "無法確認買進圈存，暫停顯示可用資金。請稍後重新整理並核對在途委託。";
     };
+    std::map<std::string, Px> pre_unit_prices;
     std::optional<engine::BuyReservations> res_opt;
     try {
-        res_opt = with_bounded_db([&] { return engine::buy_reservations(ctx, s, {}, true); });
+        const auto res_orders = with_bounded_db([&] { return ctx.db().list_reserved_orders(true); });
+        for (const auto& o : res_orders) {
+            if (o.action == core::Action::Buy && !o.limit_price.is_positive()) {
+                check_deadline();
+                if (const auto up = engine::buy_reserve_unit_price(ctx, o)) pre_unit_prices[o.id] = *up;
+            }
+        }
+        res_opt = with_bounded_db([&] { return engine::buy_reservations(ctx, s, {}, true, nullptr, &pre_unit_prices); });
         L.staged_buy_reserved = res_opt->all;
         L.unconfirmed_buy_reserved = res_opt->unconfirmed;
     } catch (const storage::SqliteError& se) {
@@ -387,8 +374,12 @@ DashboardLive collect_dashboard_live(engine::EngineContext& ctx, feeds::MarketDa
     if (!ctx.profile().paper && !ctx.profile().simulated_cash) {
         const engine::BuyReservations empty_res;
         const auto& res_ref = res_opt ? *res_opt : empty_res;
+        const auto fb_opt = engine::prefetch_dashboard_balance_fallback(
+            ctx, s, L.supports_live_balance_check, L.reservation_degraded);
         const auto bal_snap = with_bounded_db([&] {
-            return engine::evaluate_dashboard_live_balance(ctx, snap, s, res_ref, L.supports_live_balance_check, L.reservation_degraded);
+            return engine::evaluate_dashboard_live_balance(
+                ctx, snap, s, res_ref, L.supports_live_balance_check, L.reservation_degraded, fb_opt,
+                &pre_unit_prices);
         });
         L.broker_available = bal_snap.broker_available;
         L.effective_free = bal_snap.effective_free;
@@ -466,7 +457,7 @@ Json broker_status_json(const broker::BrokerConnectionStatus& st) {
 std::optional<Json> DashboardCache::get(core::BrokerType a, std::uint64_t version, std::int64_t mono_now) const {
     const std::lock_guard<std::mutex> lock(mu_);
     const auto it = entries_.find(a);
-    if (it == entries_.end() || !it->second.body || !it->second.quote_fresh) return std::nullopt;
+    if (it == entries_.end() || !it->second.body || it->second.invalidated || !it->second.quote_fresh) return std::nullopt;
     if (it->second.version != version || mono_now - it->second.at_mono > ttl_ms_ || mono_now < it->second.at_mono) {
         return std::nullopt;
     }
@@ -478,7 +469,7 @@ std::optional<DashboardCache::StaleDashboardHit> DashboardCache::get_meta(
     std::optional<storage::LedgerStamp> expected_stamp) const {
     const std::lock_guard<std::mutex> lock(mu_);
     const auto it = entries_.find(a);
-    if (it == entries_.end() || !it->second.body || !it->second.quote_fresh) return std::nullopt;
+    if (it == entries_.end() || !it->second.body || it->second.invalidated || !it->second.quote_fresh) return std::nullopt;
     if (it->second.version != version || mono_now - it->second.at_mono > ttl_ms_ || mono_now < it->second.at_mono) {
         return std::nullopt;
     }
@@ -495,7 +486,7 @@ std::optional<DashboardCache::StaleDashboardHit> DashboardCache::get_stale_meta(
                                                                                 std::int64_t max_age_ms) const {
     const std::lock_guard<std::mutex> lock(mu_);
     const auto it = entries_.find(a);
-    if (it == entries_.end() || !it->second.body) return std::nullopt;
+    if (it == entries_.end() || !it->second.body || it->second.invalidated) return std::nullopt;
     if (it->second.version != version || mono_now - it->second.at_mono > max_age_ms || mono_now < it->second.at_mono) {
         return std::nullopt;
     }
@@ -524,7 +515,7 @@ std::optional<DashboardCache::StaleDashboardHit> DashboardCache::get_any_stale_m
     const auto it = entries_.find(a);
     if (it == entries_.end() || !it->second.body) return std::nullopt;
     if (mono_now - it->second.at_mono > max_age_ms || mono_now < it->second.at_mono) return std::nullopt;
-    const bool cv = expected_version > 0 && it->second.version != expected_version;
+    const bool cv = it->second.invalidated || (expected_version > 0 && it->second.version != expected_version);
     return StaleDashboardHit{*it->second.body, it->second.version, cv, it->second.ledger_stamp};
 }
 
@@ -560,7 +551,7 @@ void DashboardCache::put(core::BrokerType a, std::uint64_t version, std::int64_t
     auto shared = std::make_shared<const Json>(body);
     const std::lock_guard<std::mutex> lock(mu_);
     if (expected_epoch && inv_epochs_[a] != *expected_epoch) return;
-    entries_[a] = Entry{version, mono_now, true, std::move(shared), stamp};
+    entries_[a] = Entry{version, mono_now, true, false, std::move(shared), stamp};
 }
 
 std::optional<DashboardCache::OverlayHit> DashboardCache::get_overlay_meta(
@@ -574,8 +565,8 @@ std::optional<DashboardCache::OverlayHit> DashboardCache::get_overlay_meta(
     const bool stamp_mismatch =
         expected_stamp.has_value() &&
         (!expected_stamp->valid || !it->second.ledger_stamp.valid || it->second.ledger_stamp != *expected_stamp);
-    const bool version_mismatch = (version > 0 && it->second.version != version) || stamp_mismatch;
-    const bool expired_ttl = (!it->second.quote_fresh || mono_now - it->second.at_mono > ttl_ms_);
+    const bool version_mismatch = it->second.invalidated || (version > 0 && it->second.version != version) || stamp_mismatch;
+    const bool expired_ttl = it->second.invalidated || !it->second.quote_fresh || mono_now - it->second.at_mono > ttl_ms_;
     if (!allow_any_stale) {
         if (expired_ttl || version_mismatch) return std::nullopt;
     } else if (mono_now - it->second.at_mono > max_age_ms) {
@@ -597,7 +588,7 @@ void DashboardCache::put_overlay(core::BrokerType a, std::uint64_t version, std:
     auto shared = std::make_shared<const Json>(body);
     const std::lock_guard<std::mutex> lock(mu_);
     if (expected_epoch && inv_epochs_[a] != *expected_epoch) return;
-    overlay_entries_[a] = Entry{version, mono_now, true, std::move(shared), stamp};
+    overlay_entries_[a] = Entry{version, mono_now, true, false, std::move(shared), stamp};
 }
 
 std::pair<std::shared_ptr<DashboardCache::RenderFlight>, bool> DashboardCache::join_or_start_overlay(
@@ -639,7 +630,7 @@ std::optional<Json> DashboardCache::get_watchlist(core::BrokerType a, std::int64
 
 void DashboardCache::put_watchlist(core::BrokerType a, std::int64_t mono_now, const Json& body) {
     const std::lock_guard<std::mutex> lock(mu_);
-    wl_entries_[a] = Entry{0, mono_now, true, std::make_shared<const Json>(body), {}};
+    wl_entries_[a] = Entry{0, mono_now, true, false, std::make_shared<const Json>(body), {}};
 }
 
 bool DashboardCache::try_claim_watchlist_warm(core::BrokerType a, std::int64_t mono_now, std::int64_t cooldown_ms) {
@@ -660,8 +651,10 @@ void DashboardCache::invalidate_quotes(core::BrokerType a) {
 void DashboardCache::invalidate(core::BrokerType a) {
     const std::lock_guard<std::mutex> lock(mu_);
     ++inv_epochs_[a];
-    entries_.erase(a);
-    overlay_entries_.erase(a);
+    // Mark entries invalidated for fresh/same-version reads while preserving them for get_any_stale* busy-strand fallback.
+    for (auto* m : {&entries_, &overlay_entries_}) {
+        if (const auto it = m->find(a); it != m->end()) { it->second.invalidated = true; it->second.quote_fresh = false; it->second.ledger_stamp = {}; }
+    }
     wl_entries_.erase(a);
     inflight_renders_.erase(a);
     inflight_overlays_.erase(a);

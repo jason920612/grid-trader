@@ -26,13 +26,13 @@ std::vector<CashflowEntry> LedgerDb::list_ledger(std::int64_t limit) {
 }
 
 std::int64_t LedgerDb::max_ledger_rowid() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     auto s = db_->prepare("SELECT COALESCE(MAX(rowid), 0) FROM cashflow_ledger");
     return s.step() ? s.col_int(0) : 0;
 }
 
 std::vector<CashflowEntry> LedgerDb::list_ledger_after_rowid(std::int64_t after_rowid) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     auto s = db_->prepare("SELECT data FROM cashflow_ledger WHERE rowid > ? ORDER BY rowid ASC");
     s.bind(1, after_rowid);
     std::vector<CashflowEntry> out;
@@ -42,7 +42,7 @@ std::vector<CashflowEntry> LedgerDb::list_ledger_after_rowid(std::int64_t after_
 
 CashflowEntry LedgerDb::save_ledger_entry(const CashflowEntry& e) {
     require_writable("save_ledger_entry");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("INSERT INTO cashflow_ledger(id, bot_id, symbol, data, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind_text(1, e.id)
@@ -62,7 +62,7 @@ std::vector<ManualPosition> LedgerDb::list_manual_positions() {
 }
 
 SafeList<ManualPosition> LedgerDb::list_manual_positions_safe() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SafeList<ManualPosition> out;
     if (!db_) return out;
     SqliteStmt st = db_->prepare("SELECT symbol, data FROM manual_positions ORDER BY symbol ASC");
@@ -86,7 +86,7 @@ ManualPosition LedgerDb::save_manual_position(ManualPosition p, const std::strin
     require_writable("save_manual_position");
     p.symbol = upper_strip(p.symbol);
     p.updated_at = now_iso;
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("INSERT INTO manual_positions(symbol, data, updated_at) VALUES (?, ?, ?) "
                  "ON CONFLICT(symbol) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at")
@@ -100,7 +100,7 @@ ManualPosition LedgerDb::save_manual_position(ManualPosition p, const std::strin
 
 void LedgerDb::delete_manual_position(const std::string& symbol) {
     require_writable("delete_manual_position");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("DELETE FROM manual_positions WHERE symbol = ?").bind_text(1, upper_strip(symbol)).run();
     tx.commit();
@@ -108,7 +108,7 @@ void LedgerDb::delete_manual_position(const std::string& symbol) {
 
 ManualRealizedPnl LedgerDb::save_manual_realized_pnl(const ManualRealizedPnl& e) {
     require_writable("save_manual_realized_pnl");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     SqliteStmt st = db_->prepare(
         "INSERT INTO manual_realized_pnl(id, order_id, symbol, realized_pnl_usd, data, created_at) VALUES (?, ?, ?, ?, ?, ?)");
@@ -122,7 +122,7 @@ ManualRealizedPnl LedgerDb::save_manual_realized_pnl(const ManualRealizedPnl& e)
 // Pre-upgrade sale IDs were random. Preserve those rows, including their original timestamps.
 void LedgerDb::restate_manual_sales(const std::vector<ManualRealizedPnl>& sales) {
     require_writable("restate_manual_sales");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     std::map<std::string, std::vector<ManualRealizedPnl>> prior;
     for (auto row : sales) {
@@ -158,7 +158,7 @@ void LedgerDb::restate_manual_sales(const std::vector<ManualRealizedPnl>& sales)
 }
 
 Money LedgerDb::total_manual_realized_pnl() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     Money total;
     if (!db_) return total;
     SqliteStmt st = db_->prepare("SELECT realized_pnl_usd FROM manual_realized_pnl");
@@ -198,7 +198,7 @@ std::vector<QueuedCompensationOrder> LedgerDb::list_compensation_orders(const st
 
 SafeList<QueuedCompensationOrder> LedgerDb::list_compensation_orders_safe(const std::optional<std::string>& status,
                                                                           std::int64_t limit) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SafeList<QueuedCompensationOrder> out;
     if (!db_) return out;
     const auto collect = [&out](SqliteStmt& st) {
@@ -238,7 +238,7 @@ std::optional<QueuedCompensationOrder> LedgerDb::get_compensation_order(const st
 
 bool LedgerDb::claim_compensation_order(const std::string& id, core::CompStatus expected) {
     require_writable("claim_compensation_order");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     std::string data;
     {
@@ -270,7 +270,7 @@ QueuedCompensationOrder LedgerDb::save_compensation_order(QueuedCompensationOrde
     if (c.created_at.empty()) c.created_at = now_iso;
     const std::string data = codec::comp_to_text(c);
     (void)codec::comp_from_text(data);
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("INSERT INTO compensation_queue(id, symbol, status, data, created_at) VALUES (?, ?, ?, ?, ?) "
                  "ON CONFLICT(id) DO UPDATE SET status = excluded.status, data = excluded.data")
@@ -286,7 +286,7 @@ QueuedCompensationOrder LedgerDb::save_compensation_order(QueuedCompensationOrde
 
 bool LedgerDb::update_compensation_order_if_status(const QueuedCompensationOrder& c, core::CompStatus expected) {
     require_writable("update_compensation_order_if_status");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("UPDATE compensation_queue SET status = ?, data = ? WHERE id = ? AND status = ?")
         .bind_text(1, core::to_string(c.status))
@@ -338,7 +338,7 @@ std::vector<CustomEtf> LedgerDb::list_custom_etfs() {
 }
 
 SafeList<CustomEtf> LedgerDb::list_custom_etfs_safe() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SafeList<CustomEtf> out;
     if (!db_) return out;
     SqliteStmt st = db_->prepare("SELECT id, ticker, data FROM custom_etfs ORDER BY created_at DESC");
@@ -363,7 +363,7 @@ CustomEtf LedgerDb::save_custom_etf(CustomEtf e, const std::string& now_iso) {
     e.updated_at = now_iso;
     const std::string data = codec::custom_etf_to_text(e);
     (void)codec::custom_etf_from_text(data);  // P0-1: round-trip validate BEFORE writing
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("INSERT INTO custom_etfs(id, ticker, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?) "
                  "ON CONFLICT(id) DO UPDATE SET ticker = excluded.ticker, data = excluded.data, "
@@ -380,7 +380,7 @@ CustomEtf LedgerDb::save_custom_etf(CustomEtf e, const std::string& now_iso) {
 
 bool LedgerDb::delete_custom_etf(const std::string& id) {
     require_writable("delete_custom_etf");
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     SqliteTx tx(db());
     db_->prepare("DELETE FROM custom_etfs WHERE id = ?").bind_text(1, id).run();
     const bool removed = db_->changes() > 0;
@@ -389,14 +389,14 @@ bool LedgerDb::delete_custom_etf(const std::string& id) {
 }
 
 LedgerStamp LedgerDb::mutation_stamp() {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     if (!db_) return LedgerStamp{0, 0, true};
     return db_->mutation_stamp();
 }
 
 PortfolioSnapshot LedgerDb::portfolio_snapshot_readonly(const std::string& now_iso) {
     (void)now_iso;
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     PortfolioSnapshot s;
     if (!db_) {
         s.pools = codec::default_pools_for_account(mode_);
@@ -424,7 +424,7 @@ PortfolioSnapshot LedgerDb::portfolio_snapshot_readonly(const std::string& now_i
 }
 
 PortfolioSnapshot LedgerDb::portfolio_snapshot(const std::string& now_iso) {
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const std::lock_guard<Mutex> lock(mutex_);
     PortfolioSnapshot s;
     if (!db_) {
         s.pools = codec::default_pools_for_account(mode_);

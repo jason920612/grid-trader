@@ -257,22 +257,30 @@ std::vector<EngineEvent> evaluate_exits(EngineContext& ctx, OrderGateway& gw, st
                                  "%），優先賣出超重成分股再平衡");
     }
     if (!bot.trailing_armed) {
-        if (!arm_trailing_past_halted(ctx, bot, m, nav)) return {};
+        if (!m.nav_ok || !arm_trailing_past_halted(ctx, bot, m, nav)) return {};
     }
     const auto& t3 = bot.tp_tiers[2];
     const Px line = stop_line(bot);
-    if (t3.etf_fired_date && t3.status != core::TierStatus::Filled && nav > line) return revert_trailing_exit(ctx, bot, t3, nav, line);
+    if (m.nav_ok && t3.etf_fired_date && t3.status != core::TierStatus::Filled && nav > line) {
+        return revert_trailing_exit(ctx, bot, t3, nav, line);
+    }
     if (t3.etf_fired_date && t3.status == core::TierStatus::Submitted) {
         if (m.session.is_closing_auction) return {};  // P0-7: no cancel / reprice churn in the closing call auction
         return reprice_stop_orders(ctx, bot, t3, m);
     }
     storage::TakeProfitTierState t3c = t3;
     const BasketRef b3{storage::LegType::TpTier, 3, nullptr, &t3c};
-    if (t3.status != core::TierStatus::Armed || nav > line || (t3.etf_fired_date && !can_resume(b3, m.session))) return {};
+    const bool t3_resuming = t3.etf_fired_date.has_value() && can_resume(b3, m.session);
+    if (t3.status != core::TierStatus::Armed || (!t3_resuming && (!m.nav_ok || nav > line)) ||
+        (t3.etf_fired_date && !can_resume(b3, m.session))) {
+        return {};
+    }
     if (is_bot_corp_action_exit_frozen(ctx, bot)) return {};  // D03-P2 + V-P1-07: per-bot isolation
-    return fire_etf_tier(ctx, gw, bot, 3, m,
-                         "移動停利觸發（合成淨值自高點 " + cur + px2(bot.trailing_high_price) + " 回跌 -" + fmt_g(bot.trailing_stop_pct) + "% 至 " +
-                             cur + px2(line) + "），全數清倉");
+    const std::string t3_reason = t3_resuming && !m.nav_ok
+        ? "移動停利續行出場（淨值暫未驗證，續送先前已觸發之停利出場單）"
+        : "移動停利觸發（合成淨值自高點 " + cur + px2(bot.trailing_high_price) + " 回跌 -" + fmt_g(bot.trailing_stop_pct) + "% 至 " +
+              cur + px2(line) + "），全數清倉";
+    return fire_etf_tier(ctx, gw, bot, 3, m, t3_reason);
 }
 
 }  // namespace
@@ -408,7 +416,10 @@ std::vector<EngineEvent> fire_etf_tier(EngineContext& ctx, OrderGateway& gw, con
                                        const EtfMarket& m, const std::string& reason) {
     const storage::AppSettings s = ctx.settings();
     if (killed(ctx, s) || bot_paused(bot_in)) return {};
-    if (!market_blocker(ctx, m, false, true).empty()) return {};  // A8: a halted constituent alone never freezes exits
+    const bool t3_fired = std::any_of(bot_in.tp_tiers.begin(), bot_in.tp_tiers.end(),
+        [tier_no](const auto& t) { return t.tier == tier_no && t.etf_fired_date.has_value(); });
+    const bool need_nav = tier_no == 3 && !t3_fired;
+    if (!market_blocker(ctx, m, false, true, false, need_nav).empty()) return {};  // A8: halted/unverified-NAV never blocks exits
     const bool must_queue = ctx.must_queue_for_rth(m.session, s);
     if (!must_queue && offline(ctx)) return {};
     std::vector<EngineEvent> events = stop_buys_for_exit(ctx, bot_in.id);  // never buy into a basket being sold
@@ -489,7 +500,8 @@ std::vector<EngineEvent> fire_etf_tier(EngineContext& ctx, OrderGateway& gw, con
         return events;
     }
     tier->etf_fired_date = fired_date(ctx, m.session);
-    tier->etf_fired_nav = m.nav;
+    if (m.nav_ok) tier->etf_fired_nav = m.nav;
+    else tier->etf_fired_nav.reset();
     for (auto& l : tier->etf_legs) {
         if (std::none_of(qtys.begin(), qtys.end(), [&](const auto& q) { return q.first == l.symbol; })) continue;
         l.halt_reason.clear();
@@ -559,9 +571,10 @@ std::vector<EngineEvent> evaluate_etf_bot(EngineContext& ctx, OrderGateway& gw, 
         if (!blocker.empty() && !tw && session.is_rth && market_blocker(ctx, *mkt, false, false, true).empty()) {
             blocker.clear();  // AUD-P1-05: allow thin US RTH ETF buys (<=15m live broker stream), keep strict HWM gate
         }
-        if (!blocker.empty() && bot->total_shares.is_positive() && mkt->nav_ok && market_blocker(ctx, *mkt, false, true).empty()) {
+        if (!blocker.empty() && bot->total_shares.is_positive() &&
+            market_blocker(ctx, *mkt, false, true, false, /*require_nav=*/false).empty()) {
             blocker.clear();
-            exit_only = true;  // Wave 1 (5): stream alive -> exits keep working, buys wait
+            exit_only = true;  // Wave 1 (5) + D12-P1-01: stream alive -> exits keep working even if NAV unverified; buys/HWM wait
         }
     } catch (const EngineError& e) {
         append(events, alert_blind(ctx, *bot, session, e.what()));

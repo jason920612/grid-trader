@@ -232,6 +232,8 @@ std::string request_fingerprint(const HttpRequest& req) {
 
 bool WriteGuard::replay_seen(storage::LedgerDb& ledger, const std::string& key, const HttpRequest& req,
                              const std::string& review_digest) {
+    auto lk = ledger.try_lock_for_guard(5'000);
+    if (!lk.owns_lock()) throw HttpError(503, "帳號帳本忙碌中，請稍後重試");
     const auto stored = storage::get_idempotency_result(ledger, replay_kv_key(key));
     if (!stored || !stored->is_object()) return false;
     if (stored->contains("status") && stored->at("status") == "reversed") throw HttpError(409, engine::kReversedReview);
@@ -268,6 +270,8 @@ void WriteGuard::replay_store(storage::LedgerDb& ledger, const std::string& key,
     } catch (const codec::CodecError&) {
         return;  // only JSON bodies are replayable
     }
+    auto lk = ledger.try_lock_for_guard(2'000);
+    if (!lk.owns_lock()) return;
     ledger.atomic([&] {
         const auto old = storage::get_idempotency_result(ledger, replay_kv_key(key));
         if (old && old->contains("status") && old->at("status") == "reversed") return;

@@ -9,8 +9,10 @@
 //             never from a stale or snapshot quote; the quote is the browse quote (streaming cache first, no snapshot).
 #pragma once
 
+#include "core/civil_time.hpp"
 #include "engine/engine_context.hpp"
 #include "market/feeds/market_data_provider.hpp"
+#include "market/session_tw.hpp"
 #include "storage/kbar_store.hpp"
 
 #include <optional>
@@ -30,7 +32,15 @@ struct KbarsPayload {
     [[nodiscard]] Json to_json() const;
 };
 
-KbarsPayload load_symbol_kbars(EngineContext& ctx, feeds::MarketDataProvider* md, storage::KbarStore* store, const std::string& symbol,
-                               int days = 120);
+// Thread-safe / off-strand core used directly by GET /api/market/kbars/{symbol} for live/sim brokers.
+KbarsPayload load_symbol_kbars(broker::IBroker& broker, core::Market market, bool paper,
+                               const market::MarketSessionInfo& session, std::int64_t now_ms,
+                               feeds::MarketDataProvider* md, storage::KbarStore* store,
+                               const std::string& symbol, int days = 120,
+                               const std::optional<std::string>& range_key = std::nullopt);
+
+KbarsPayload load_symbol_kbars(EngineContext& ctx, feeds::MarketDataProvider* md, storage::KbarStore* store,
+                               const std::string& symbol, int days = 120,
+                               const std::optional<std::string>& range_key = std::nullopt);
 
 }  // namespace gt::engine

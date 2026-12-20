@@ -163,13 +163,14 @@ bool rebase_nav(EngineContext& ctx, storage::CustomEtf& etf, const QuoteMap& quo
     }
     if (!unverified.empty()) {
         if (structural) {
+            const std::string wait_src = ctx.market() == core::Market::TW ? "合約參考價與企業行動檢查完成" : "Yahoo 行情恢復";
             throw EngineError("成分股 " + join(unverified, ", ", true) +
-                              " 尚未完成最新交易日拆合股驗證，為避免毀損歷史淨值暫時禁止調整權重，請待 Yahoo 行情恢復後再修改");
+                              " 尚未完成最新交易日拆合股驗證，為避免毀損歷史淨值暫時禁止調整權重，請待" + wait_src + "後再修改");
         }
         return false;
     }
     if (!missing_old.empty() || !missing_new.empty()) return false;
-    if (structural && !ctx.profile().paper) {
+    if (structural && !ctx.profile().paper && ctx.market() != core::Market::TW) {
         std::vector<std::string> check_syms = constituent_symbols(etf);
         for (const auto& c : target) {
             if (std::find(check_syms.begin(), check_syms.end(), c.symbol) == check_syms.end()) check_syms.push_back(c.symbol);
@@ -189,7 +190,7 @@ bool rebase_nav(EngineContext& ctx, storage::CustomEtf& etf, const QuoteMap& quo
     return true;
 }
 
-EtfValuation value_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes) {
+EtfValuation value_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes, const NavEval* pre_nav) {
     EtfValuation v;
     const auto open = reserved_orders(ctx, etf.id);
     v.has_unclear_orders = has_unclear_orders(ctx, etf.id, open);
@@ -268,9 +269,11 @@ EtfValuation value_etf(EngineContext& ctx, const storage::CustomEtf& etf, const 
     v.unrealized = v.total_shares.is_positive() ? r2(v.total_market_value - v.total_cost) : Money{};
     v.unrealized_pct = pct_of(v.unrealized, v.total_cost);
     v.day_change_pct = weighted_pct(day);
-    v.nav = evaluate_virtual_nav(ctx, etf, resolved);
-    if (feeds::MarketDataProvider* md = ctx.market_data(); md != nullptr && !v.nav.unverified.empty()) {
-        md->sync_splits(v.nav.unverified, effective_base_date(ctx), false, true);
+    v.nav = pre_nav != nullptr ? *pre_nav : evaluate_virtual_nav(ctx, etf, resolved);
+    if (pre_nav == nullptr) {
+        if (feeds::MarketDataProvider* md = ctx.market_data(); md != nullptr && !v.nav.unverified.empty()) {
+            md->sync_splits(v.nav.unverified, effective_base_date(ctx), false, true);
+        }
     }
     if (!v.nav.unverified.empty()) {
         v.nav_unverified_reason = "成分股 " + join(v.nav.unverified, ", ", true) + " 尚未完成最新交易日拆合股驗證，淨值暫維持上次基準";
@@ -296,8 +299,8 @@ EtfValuation value_etf(EngineContext& ctx, const storage::CustomEtf& etf, const 
     return v;
 }
 
-Json enrich_custom_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes) {
-    const EtfValuation v = value_etf(ctx, etf, quotes);
+Json enrich_custom_etf(EngineContext& ctx, const storage::CustomEtf& etf, const QuoteMap* quotes, const NavEval* pre_nav) {
+    const EtfValuation v = value_etf(ctx, etf, quotes, pre_nav);
     Json out = storage::codec::encode_custom_etf(etf);
     Json rows = Json::array();
     for (std::size_t i = 0; i < v.rows.size(); ++i) {

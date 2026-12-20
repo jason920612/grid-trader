@@ -16,6 +16,7 @@
 
 #include "engine/engine_context.hpp"
 
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -57,7 +58,8 @@ struct BuyReservations {
 std::optional<Px> buy_reserve_unit_price(EngineContext& ctx, const storage::OrderRecord& o);
 
 BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings& s,
-                                 const ReservationExclusions& ex = {}, bool read_only = false, UsBuyBook* us_book = nullptr);
+                                 const ReservationExclusions& ex = {}, bool read_only = false, UsBuyBook* us_book = nullptr,
+                                 const std::map<std::string, Px>* pre_unit_prices = nullptr);
 Money tw_open_buy_filled_fee_overlap(EngineContext& ctx, const storage::AppSettings& s,
                                      const ReservationExclusions& ex = {});
 // SinoPac US H-account `buying_power` (`raw_avail`) reserves 0.15% statutory rate on active BUY orders (vs promo
@@ -65,7 +67,8 @@ Money tw_open_buy_filled_fee_overlap(EngineContext& ctx, const storage::AppSetti
 // Set `include_fill_limit_spread = false` on sync write paths so broker EOD spread release never mints fake cash.
 Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSettings& s,
                                        const ReservationExclusions& ex = {},
-                                       bool include_fill_limit_spread = false);
+                                       bool include_fill_limit_spread = false,
+                                       const std::map<std::string, Px>* pre_unit_prices = nullptr);
 // _get_free_broker_cash_usd: max(pools.broker_cash - all reservations, 0), 2 dp.
 Money free_local_cash(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex = {});
 // Untriggered buy reserve of active (non-paused, non-buy_paused, non-exiting) bots (WideGrid / CoreDCA / CustomEtf

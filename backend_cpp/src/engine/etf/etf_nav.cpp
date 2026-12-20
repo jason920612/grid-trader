@@ -4,6 +4,7 @@
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
 #include "engine/bot_rules.hpp"
+#include "engine/corp_action_check.hpp"
 #include "market/session_tw.hpp"
 #include "market/session_us.hpp"
 
@@ -121,6 +122,14 @@ SplitAdjusted split_adjusted_base(EngineContext& ctx, const storage::CustomEtf& 
         const std::string target = until.empty() ? req : std::min(until, req);
         out.verified = since >= target || !require;
     }
+    if (!out.verified && require && ctx.market() == core::Market::TW && !corp_action_unverified_today(ctx, symbol)) {
+        try {
+            if (const auto ref = ctx.broker().get_reference_price(symbol); ref && ref->is_positive()) {
+                out.verified = true;
+            }
+        } catch (const std::exception&) {
+        }
+    }
     out.price = out.factor == Ratio::from_units(1)
                     ? raw
                     : Px::from_raw(core::mul_div_or_throw(raw.raw(), Ratio::kScale, out.factor.raw(), core::Round::HalfEven));
@@ -193,7 +202,7 @@ NavEval evaluate_virtual_nav(EngineContext& ctx, const storage::CustomEtf& etf, 
         const auto adj = split_adjusted_base(ctx, etf, c.symbol, q_d, s);
         if (!adj.verified) {
             unverified.push_back(c.symbol);
-        } else if (q_d > req_d && !q->is_override && q->source != feeds::QuoteSource::Yahoo &&
+        } else if (ctx.market() != core::Market::TW && q_d > req_d && !q->is_override && q->source != feeds::QuoteSource::Yahoo &&
                    q->source != feeds::QuoteSource::Snapshot) {
             // R6-P2-1: a pre-market print dated after the effective date vs Yahoo's latest real print (no network);
             // audit P0-3: a MISSING cross-check fails closed whenever split verification is required

@@ -82,7 +82,8 @@ std::optional<ComputedBalanceEnv> compute_bounds_for_balance(
     EngineContext& ctx, const storage::AppSettings& s, const broker::BrokerAccountBalance& bal,
     Money local_free, Money local_expected_total, Money skimmed, const BuyReservations& res,
     const ReservationExclusions& ex, Money tol, bool using_settlement_fallback, bool read_only,
-    std::optional<Money> precomputed_sell_fills, std::optional<Money> precomputed_buy_fills) {
+    std::optional<Money> precomputed_sell_fills, std::optional<Money> precomputed_buy_fills,
+    const std::map<std::string, Px>* pre_unit_prices) {
     const AccountProfile& prof = ctx.profile();
     const bool tw_un = !bal.buy_settlements_prefunded && ctx.market() == core::Market::TW && !prof.paper && !prof.simulated_cash;
     const bool us_pf_on = bal.buy_settlements_prefunded || (ctx.market() == core::Market::US && !prof.paper && !prof.simulated_cash);
@@ -108,7 +109,8 @@ std::optional<ComputedBalanceEnv> compute_bounds_for_balance(
         ctx, s, bal, res.broker_open, r2(pf_recv.value_or(Money{}) + pf_t0_recv + unp));
     LiveBalanceBounds bnd = compute_live_balance_bounds(
         bal, local_free, local_expected_total, skimmed, res.all, res.unconfirmed, use_us ? us_pf->recent_buy_fills : r_buy,
-        r_sell, tw_p, us_pf ? us_pf->unposted_sell : std::nullopt, us_prefunded_bp_earmark_headroom(ctx, s, ex),
+        r_sell, tw_p, us_pf ? us_pf->unposted_sell : std::nullopt,
+        us_prefunded_bp_earmark_headroom(ctx, s, ex, false, pre_unit_prices),
         res.broker_open, pf_pay, stale_bp, pf_recv, pf_t0_recv, use_us ? us_pf->future_payable : Money{},
         use_us ? us_pf->future_local_buy : Money{}, res.tw_overlap);
     const Money vpay = pf_pay ? *pf_pay : bnd.effective_payable;

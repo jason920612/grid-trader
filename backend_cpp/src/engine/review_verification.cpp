@@ -36,16 +36,34 @@ Json review_revision(const storage::OrderRecord& row) {
     return revision;
 }
 
+namespace {
+
+bool only_fractional_identity_conflict(EngineContext& ctx, const storage::OrderRecord& o) {
+    const auto raw = ctx.db().get_kv("identity_conflict:" + o.id);
+    if (!raw) return false;
+    const auto j = Json::parse(*raw, nullptr, false);
+    return j.is_object() && j.value("lookup_conflict", false) && j.value("fractional_fill", false) &&
+           !j.value("deal_conflict", false) && j.value("broker_order_id", std::string()) == o.broker_order_id;
+}
+
+}  // namespace
+
 // A broker fill commits independently of a stale or invalid operator form.
 std::string verify_review_at_broker(EngineContext& ctx, const storage::OrderRecord& o, const ReviewRequest& req) {
     using Reason = broker::OrderLookupReason;
     const bool cancel = req.action == ReviewAction::MarkCancelled;
     const auto floor = cancel_fill_floor(ctx, o);
+    const auto integer_floor = Ratio::from_units(floor.raw() / Ratio::kScale);
     const auto pending = ctx.db().get_kv("evidence_pending:" + o.id);
-    const bool unresolved = pending.has_value() || ctx.db().get_kv("identity_conflict:" + o.id).has_value() ||
-                            ctx.db().get_kv("unverified_cancel:" + o.id).has_value() || floor > Ratio::from_units(o.filled_quantity.count()) ||
-                            (o.last_fractional_qty && (!o.acknowledged_fractional_qty ||
-                                                       *o.last_fractional_qty > *o.acknowledged_fractional_qty));
+    const bool id_conflict = ctx.db().get_kv("identity_conflict:" + o.id).has_value() && !only_fractional_identity_conflict(ctx, o);
+    const bool unacked_frac = o.last_fractional_qty && (!o.acknowledged_fractional_qty ||
+                                                        *o.last_fractional_qty > *o.acknowledged_fractional_qty);
+    const bool floor_above_booked = floor > Ratio::from_units(o.filled_quantity.count());
+    const bool int_above_booked = integer_floor > Ratio::from_units(o.filled_quantity.count());
+    const bool unresolved = pending.has_value() || id_conflict || ctx.db().get_kv("unverified_cancel:" + o.id).has_value() ||
+                            (cancel ? (int_above_booked || (!unacked_frac && floor_above_booked))
+                                    : (int_above_booked &&
+                                       (!req.filled_quantity || Ratio::from_units(req.filled_quantity->count()) < integer_floor)));
     const auto refuse_conflict = [] {
         throw EngineError("券商紀錄與委託不符，或仍有身分、成交明細或碎股衝突。未結案，仍保留圈存。"
                           "系統不會自動忽略差異，請至券商核對交易日、單號和成交明細後再處理。");
@@ -92,13 +110,14 @@ std::string verify_review_at_broker(EngineContext& ctx, const storage::OrderReco
     if (live && live->broker_order_id == id && broker_trade_affirmatively_owns_order(ctx, o, *live)) {
         if (!live->deal_data_anomaly && !live->deal_conflict)
             remember_observed_qty(ctx, o, live->exact_filled_qty.value_or(Ratio::from_units(live->filled_qty.count())));
-        if (live->price_conflict || live->cancel_evidence_conflict || live->has_fractional_fill) {
+        if (live->price_conflict || live->cancel_evidence_conflict) {
             CaptureDeltas rec;
             rec.target_order_id = o.id;
             (void)process_single_order_update(ctx, *live, std::nullopt, &rec);
         }
     }
-    if (live && (live->identity_conflict || live->deal_conflict || live->cancel_evidence_conflict || live->price_conflict || live->has_fractional_fill)) remember_conflict();
+    if (live && (live->identity_conflict || live->deal_conflict || live->cancel_evidence_conflict || live->price_conflict))
+        remember_conflict();
     switch (lookup.reason) {
         case Reason::HintMismatch:
         case Reason::IdentityConflict: remember_conflict(); break;
@@ -114,12 +133,40 @@ std::string verify_review_at_broker(EngineContext& ctx, const storage::OrderReco
     if (!live || live->broker_order_id != id || !broker_trade_affirmatively_owns_order(ctx, o, *live)) remember_conflict();
     const bool working = is_affirmatively_working_trade(*live);
     const bool increased = live->filled_qty > o.filled_quantity;
-    if (live->exact_filled_qty.value_or(Ratio::from_units(live->filled_qty.count())) < floor ||
+    if (live->exact_filled_qty.value_or(Ratio::from_units(live->filled_qty.count())) < integer_floor ||
         !valid_execution_evidence(ctx, o, *live)) remember_conflict();
-    if (cancel && !live->filled_qty.is_positive() && (live->filled_qty != Shares{} || live->unpriced_deals_present ||
-        !live->deals.empty() || observed_execution_quantity(*live).is_positive() ||
-        !live->exact_cum_gross.value_or(Money{}).is_zero() || !live->exact_cum_value.value_or(Money{}).is_zero() ||
-        !ctx.db().list_order_fills(o.id).empty())) remember_conflict();
+    if (cancel && !live->filled_qty.is_positive() && !live->has_fractional_fill &&
+        (live->filled_qty != Shares{} || live->unpriced_deals_present || !live->deals.empty() ||
+         observed_execution_quantity(*live).is_positive() || !live->exact_cum_gross.value_or(Money{}).is_zero() ||
+         !live->exact_cum_value.value_or(Money{}).is_zero() || !ctx.db().list_order_fills(o.id).empty())) remember_conflict();
+    if (live->has_fractional_fill) {
+        if (working || live->unverified_cancel || !broker::is_terminal(live->status)) {
+            throw EngineError("券商仍有掛單或尚未確認撤單，剩餘股數仍圈存。系統會繼續對帳，請按「重新查詢並撤單」或至券商確認。");
+        }
+        if (!input_id.empty() && input_id != id) refuse_conflict();
+        const Ratio exact = live->exact_filled_qty.value_or(Ratio::from_units(live->filled_qty.count()));
+        if (cancel) {
+            if (live->filled_qty > o.filled_quantity) {
+                throw EngineError("券商尚有整數成交 " + std::to_string(live->filled_qty.count()) + " 股（含碎股共 " +
+                                  fmt_g(exact) + " 股）未入帳，請改選「補登成交」確認股數與均價後結案。");
+            }
+            if (live->status == broker::TradeStatus::Filled && live->filled_qty >= o.quantity) {
+                throw EngineError("券商回報已全數成交，本次人工操作未套用，請重新整理並核對券商成交紀錄。");
+            }
+            if (unresolved) refuse_conflict();
+            return {};
+        }
+        const Shares ceil_q = min_shares(
+            o.quantity, Shares::of(core::div_round_or_throw(exact.raw(), Ratio::kScale, core::Round::Ceil)));
+        const Shares req_q = req.filled_quantity.value_or(o.quantity);
+        const Shares min_ok = max_shares(live->filled_qty, o.filled_quantity);
+        if (req_q < min_ok || (req_q != live->filled_qty && req_q != ceil_q)) {
+            throw EngineError("碎股委託人工入帳股數必須為券商整數成交股數 " + std::to_string(live->filled_qty.count()) +
+                              " 股或進位整數 " + std::to_string(ceil_q.count()) + " 股，請核對後再試。");
+        }
+        if (unresolved) refuse_conflict();
+        return {};
+    }
     const auto gross = exact_direct_gross(*live, live->filled_qty);
     const bool official = proven_fill_price(*live, o.pricing_requires_deals) ||
         (ctx.profile().paper && !live->price_is_tentative && !live->avg_price_is_fallback &&

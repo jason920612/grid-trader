@@ -13,6 +13,7 @@
 #include "engine/previews.hpp"
 #include "engine/resting_sync.hpp"
 #include "engine/settlement_fallback.hpp"
+#include "engine/trailing_exit.hpp"
 #include "notify/format.hpp"
 #include "notify/telegram_notifier.hpp"
 
@@ -382,7 +383,9 @@ TEST_CASE("D12-P2-1 no-band ETF carry-over requires a verified reference below t
     e.mock->refs["00646"] = px("108");
     (void)preopen_pass(e, id);
     REQUIRE(e.mock->placed.size() == 2);
-    CHECK(e.mock->placed.back().limit_or_zero() == px("108"));
+    CHECK(e.mock->placed.back().limit_or_zero() == engine::exit_common_price(*e.ctx, "00646", px("108")));
+    CHECK(e.mock->placed.back().limit_or_zero() < px("108"));
+    CHECK(e.mock->placed.back().limit_or_zero() >= px("107"));
     (void)preopen_pass(e, id);
     CHECK(e.mock->placed.size() == 2);
 }

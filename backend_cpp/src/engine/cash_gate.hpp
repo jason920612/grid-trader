@@ -17,6 +17,7 @@
 
 #include "engine/engine_context.hpp"
 #include "engine/reservations.hpp"
+#include "engine/settlement_fallback.hpp"
 #include "engine/us_settlement.hpp"
 
 #include <cstdint>
@@ -138,10 +139,14 @@ std::optional<ComputedBalanceEnv> compute_bounds_for_balance(
     Money local_free, Money local_expected_total, Money skimmed, const BuyReservations& res,
     const ReservationExclusions& ex, Money tol, bool using_settlement_fallback, bool read_only,
     std::optional<Money> precomputed_sell_fills = std::nullopt,
-    std::optional<Money> precomputed_buy_fills = std::nullopt);
+    std::optional<Money> precomputed_buy_fills = std::nullopt,
+    const std::map<std::string, Px>* pre_unit_prices = nullptr);
+SettlementFallbackOptions prefetch_dashboard_balance_fallback(
+    EngineContext& ctx, const storage::AppSettings& s, bool supports_live_balance, bool reservation_degraded);
 DashboardBalanceSnapshot evaluate_dashboard_live_balance(
     EngineContext& ctx, const storage::PortfolioSnapshot& snap, const storage::AppSettings& s,
-    const BuyReservations& res, bool supports_live_balance, bool reservation_degraded);
+    const BuyReservations& res, bool supports_live_balance, bool reservation_degraded,
+    const SettlementFallbackOptions& fb_opt = {}, const std::map<std::string, Px>* pre_unit_prices = nullptr);
 
 // (unsettled BUY net, unsettled SELL net) from order_fills on the exact settlement calendars (paper: 0 / 0).
 std::pair<Money, Money> recent_unsettled_fill_cashflows(EngineContext& ctx, std::int64_t buy_extra_business_days = 0,

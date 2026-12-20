@@ -196,13 +196,19 @@ std::optional<Px> buy_reserve_unit_price(EngineContext& ctx, const storage::Orde
     try {
         ref = ctx.market() == core::Market::TW ? tw_mkt_buy_reserve_price(ctx, o.symbol) : Px{};
         if (!ref.is_positive()) ref = ctx.broker().get_quote(o.symbol).price;
-    } catch (const std::exception&) {
-        ref = Px{};
-    }
+    } catch (const std::exception&) { ref = Px{}; }
     best = core::max_of(best, ref);
     if (!best.is_positive()) return std::nullopt;
     return best;
 }
+
+namespace {
+std::optional<Px> resolve_reserved_unit_price(EngineContext& ctx, const storage::OrderRecord& o, const std::map<std::string, Px>* pre) {
+    if (o.limit_price.is_positive() || pre == nullptr) return buy_reserve_unit_price(ctx, o);
+    const auto it = pre->find(o.id);
+    return (it != pre->end() && it->second.is_positive()) ? std::optional<Px>(it->second) : std::nullopt;
+}
+}  // namespace
 
 Money tw_remaining_buy_reserve(EngineContext& ctx, const storage::OrderRecord& o, Px price,
                                const storage::AppSettings& s, Money* out_gross) {
@@ -222,7 +228,7 @@ Money tw_open_buy_filled_fee_overlap(EngineContext& ctx, const storage::AppSetti
 }
 
 BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings& s, const ReservationExclusions& ex,
-                                 bool read_only, UsBuyBook* us_book) {
+                                 bool read_only, UsBuyBook* us_book, const std::map<std::string, Px>* pre_unit_prices) {
     BuyReservations r;
     std::vector<PendingUsBuy> pending;
     Money running;
@@ -252,7 +258,7 @@ BuyReservations buy_reservations(EngineContext& ctx, const storage::AppSettings&
         if (o.action != core::Action::Buy) continue;
         const Shares rem = reserved_quantity(ctx, o);
         if (!rem.is_positive()) continue;
-        const std::optional<Px> unit = buy_reserve_unit_price(ctx, o);
+        const std::optional<Px> unit = resolve_reserved_unit_price(ctx, o, pre_unit_prices);
         if (!unit) {
             ++r.unpriced_buys;  // P0-1: never reserved at 0 -> the cash gate fails closed
             continue;
@@ -701,7 +707,8 @@ Shares t0_locked(EngineContext& ctx, const T0Owner& owner) {
 }
 
 Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSettings& s,
-                                       const ReservationExclusions& ex, bool include_fill_limit_spread) {
+                                       const ReservationExclusions& ex, bool include_fill_limit_spread,
+                                       const std::map<std::string, Px>* pre_unit_prices) {
     if (ctx.market() != core::Market::US || ctx.profile().paper || ctx.profile().simulated_cash) return Money{};
     constexpr core::Ratio kUsStatutoryBpRatePct = core::Ratio::from_raw(15'000'000);  // SinoPac US 0.15% standard
     storage::AppSettings s_bp = s;
@@ -723,7 +730,7 @@ Money us_prefunded_bp_earmark_headroom(EngineContext& ctx, const storage::AppSet
         if (!at_broker) continue;
         const Shares rem = remaining(o);
         if (!rem.is_positive()) continue;
-        const std::optional<Px> unit = buy_reserve_unit_price(ctx, o);
+        const std::optional<Px> unit = resolve_reserved_unit_price(ctx, o, pre_unit_prices);
         if (!unit) continue;
         FeeArgs fa;
         fa.monthly_base = monthly;

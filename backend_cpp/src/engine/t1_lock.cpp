@@ -59,6 +59,7 @@ const std::optional<YdMap>& tw_yd_map(EngineContext& ctx, bool force) {
         c.map.reset();
         c.qty.clear();
     }
+    if (c.disallow_broker_rpc) return c.map ? c.map : kNone;
     if (!force) {
         if (c.map) return c.map;
         if (c.fetched && now_m - c.mono_ms < 600'000) return kNone;

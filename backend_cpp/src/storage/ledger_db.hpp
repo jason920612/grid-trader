@@ -23,6 +23,7 @@
 #include "storage/domain_models.hpp"
 #include "storage/sqlite.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -71,13 +72,18 @@ public:
     LedgerDb(std::filesystem::path path, core::BrokerType mode, OpenMode open_mode = OpenMode::ReadWrite,
              int busy_timeout_ms = 8000);
 
+    using Mutex = std::recursive_timed_mutex;
     [[nodiscard]] core::BrokerType mode() const noexcept { return mode_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
     [[nodiscard]] bool available() const noexcept { return db_.has_value(); }
     [[nodiscard]] bool read_only() const noexcept { return open_mode_ == OpenMode::ReadOnly; }
     // R7-30 + R8-25: acquire LedgerDb::mutex_ non-blockingly and hold across bounded read (zero TOCTOU race!).
-    [[nodiscard]] std::unique_lock<std::recursive_mutex> try_lock_guard() noexcept {
-        return std::unique_lock<std::recursive_mutex>(mutex_, std::try_to_lock);
+    [[nodiscard]] std::unique_lock<Mutex> try_lock_guard() noexcept {
+        return std::unique_lock<Mutex>(mutex_, std::try_to_lock);
+    }
+    [[nodiscard]] std::unique_lock<Mutex> try_lock_for_guard(std::int64_t timeout_ms) noexcept {
+        if (timeout_ms <= 0) return try_lock_guard();
+        return std::unique_lock<Mutex>(mutex_, std::chrono::milliseconds(timeout_ms));
     }
     [[nodiscard]] bool try_lock_available() noexcept {
         auto lk = try_lock_guard();
@@ -94,7 +100,7 @@ public:
     template <class F>
     decltype(auto) atomic(F&& fn) {
         require_writable("atomic");
-        const std::lock_guard<std::recursive_mutex> lock(mutex_);
+        const std::lock_guard<Mutex> lock(mutex_);
         return db().atomic(std::forward<F>(fn), TxMode::Immediate);
     }
 
@@ -299,7 +305,7 @@ private:
     core::BrokerType mode_;
     OpenMode open_mode_;
     std::optional<SqliteDb> db_;
-    std::recursive_mutex mutex_;
+    Mutex mutex_;
     std::unordered_map<std::string, std::pair<std::string, BotConfig>> bot_memo_;  // id -> {stored JSON, decoded}
     // M5 hot path: monthly_traded_volume scans orders + order_fills and one BUY asks it 3x (reservations, fees, cash
     // gate).  Exact memo keyed on this connection's write counter (sqlite3_total_changes64, bumped by every row write,

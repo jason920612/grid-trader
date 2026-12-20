@@ -163,6 +163,7 @@ public:
     void refresh_fx_rates_off_strand(const std::atomic<bool>* stop = nullptr) const;
     [[nodiscard]] market::QuoteBoard* quote_board() const noexcept { return deps_.quote_board; }
     [[nodiscard]] market::QuoteBoard* sim_quote_board() const noexcept { return deps_.sim_quote_board; }
+    [[nodiscard]] const market::TwseCalendarRegistry* calendar() const noexcept { return deps_.calendar; }
 
 private:
     struct Slot {

@@ -136,19 +136,27 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
     } catch (const std::exception&) {
         quote = feeds::Quote{};
     }
-    // P1-04 + CRO-P1-02 + CRO-P1-03: intraday live/sim orders enforce freshness, while TW 08:30-09:00 pre-open LMT+ROD
-    // uses today's fresh contract reference price (like comp_exec) and thin US RTH stocks allow verified live quotes <= 15m.
+    // P1-04 + CRO-P1-02 + CRO-P1-03 + D12-F2 (P1-4): intraday live/sim orders enforce freshness, while TW 08:30-09:00
+    // pre-open LMT+ROD uses today's fresh contract reference, RTH LMT allows live BBO / fresh TW contract+open proof,
+    // and TW disposition stocks honor match_interval_min + 5m when broker liveness confirms channel health.
     const auto preopen_ref = (preopen_spot && req.order_type == OrderKind::Lmt && !will_queue)
                                  ? tw_preopen_lmt_reference(ctx, sym, quote, sess)
                                  : std::nullopt;
+    const auto rth_lmt_ref = (!preopen_ref && req.order_type == OrderKind::Lmt && !will_queue && sess.is_rth &&
+                              !quote_tradable(ctx, quote, true))
+                                 ? rth_lmt_fallback_reference(ctx, sym, quote, sess)
+                                 : std::nullopt;
+    const auto lmt_ref = preopen_ref ? preopen_ref : rth_lmt_ref;
     const bool us_thin_ok = !prof.tw() && !will_queue && sess.is_rth && us_thin_rth_tradable(ctx, quote, sess);
+    const bool tw_disp_ok = prof.tw() && !will_queue && sess.is_rth && quote.is_stale && quote_exit_tradable(ctx, quote, sess);
     const bool yahoo_rth_ok =
         will_queue || quote.source != feeds::QuoteSource::Yahoo || !sess.is_rth ||
         (quote.rth_session_ready && quote.ts_utc_ms > 0 &&
          (sess.et_date_str.empty() || quote_market_date(ctx, quote.ts_utc_ms) == sess.et_date_str));
     const bool quote_fresh_ok =
-        will_queue ? (!quote.is_stale || !sess.is_rth) : ((!quote.is_stale && quote.ts_utc_ms > 0 && yahoo_rth_ok) || preopen_ref.has_value() || us_thin_ok);
-    const bool quote_ok = preopen_ref.has_value() ||
+        will_queue ? (!quote.is_stale || !sess.is_rth)
+                   : ((!quote.is_stale && quote.ts_utc_ms > 0 && yahoo_rth_ok) || lmt_ref.has_value() || us_thin_ok || tw_disp_ok);
+    const bool quote_ok = lmt_ref.has_value() ||
                           (quote.price.is_positive() && !quote.is_halted && !quote.display_only && !quote.is_simtrade &&
                            (prof.paper || (feeds::is_tradable_source(quote.source) && quote_fresh_ok)));
     if (!quote_ok && (req.order_type == OrderKind::Mkt || !prof.paper)) {
@@ -159,8 +167,8 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
     }
     const bool offhours_spot_queue = will_queue && !sess.is_rth;
     const Px collar_ref =
-        preopen_ref.has_value()
-            ? *preopen_ref
+        lmt_ref.has_value()
+            ? *lmt_ref
             : ((offhours_spot_queue && !quote.is_override && quote.extended_price && quote.extended_price->is_positive())
                    ? *quote.extended_price
                    : quote.price);
@@ -178,7 +186,7 @@ Json place_spot_order(EngineContext& ctx, OrderGateway& gw, const ManualOrderReq
     if (req.order_type == OrderKind::Lmt) {
         const Px raw = *req.limit_price;
         const bool real_offhours_quote = offhours_spot_queue && feeds::is_tradable_source(quote.source) && !quote.is_override && !quote.is_halted;
-        if (collar_ref.is_positive() && (!quote.is_stale || real_offhours_quote || preopen_ref.has_value() || us_thin_ok)) {
+        if (collar_ref.is_positive() && (!quote.is_stale || real_offhours_quote || lmt_ref.has_value() || us_thin_ok || tw_disp_ok)) {
             const Px diff = raw > collar_ref ? raw - collar_ref : collar_ref - raw;
             if (core::checked_mul(diff.raw(), 4) > collar_ref.raw()) {  // |raw - ref| / ref > 25 %
                 const std::int64_t tenths = core::mul_div_or_throw(diff.raw(), 1000, collar_ref.raw(), core::Round::HalfEven);

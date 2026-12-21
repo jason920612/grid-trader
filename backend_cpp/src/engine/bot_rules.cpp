@@ -200,8 +200,30 @@ bool quote_tradable(EngineContext& ctx, const feeds::Quote& q, bool require_rth_
     return true;
 }
 
+std::int64_t tw_quote_max_age_ms(EngineContext& ctx, const std::string& sym, const market::MarketSessionInfo& s) {
+    constexpr std::int64_t kBaseMaxAgeMs = 15 * core::kMsPerMinute;
+    if (ctx.market() != core::Market::TW || !s.is_rth || sym.empty()) return kBaseMaxAgeMs;
+    try {
+        if (const auto disp = ctx.broker().get_disposition_info(sym);
+            disp && !disp->status_unknown && disp->match_interval_min > 0) {
+            const std::int64_t mins = std::min<std::int64_t>(disp->match_interval_min, 60) + 5;
+            return std::max(kBaseMaxAgeMs, core::checked_mul(mins, core::kMsPerMinute));
+        }
+    } catch (const std::exception&) {
+    }
+    return kBaseMaxAgeMs;
+}
+
 bool quote_exit_tradable(EngineContext& ctx, const feeds::Quote& q, const market::MarketSessionInfo& s) {
-    if (!ctx.profile().paper && !broker::quote_source_time_valid(q.ts_utc_ms, ctx.now_ms())) return false;
+    std::int64_t max_age = 15 * core::kMsPerMinute;
+    if (!ctx.profile().paper) {
+        const std::int64_t now = ctx.now_ms();
+        if (q.ts_utc_ms <= 0 || q.ts_utc_ms - now > core::kMsPerMinute) return false;
+        if (now - q.ts_utc_ms > max_age) {
+            max_age = tw_quote_max_age_ms(ctx, q.symbol, s);  // NEW-P3-1: only query disposition when > 15m
+            if (now - q.ts_utc_ms > max_age) return false;
+        }
+    }
     if (quote_tradable(ctx, q, s.is_rth)) return true;
     if (ctx.profile().paper || !s.is_rth) return false;
     // V-P1-11 + P1-02/P1-04: NEVER bypass display_only, Synthetic, simtrade, extended, or future-ts quotes.
@@ -215,7 +237,8 @@ bool quote_exit_tradable(EngineContext& ctx, const feeds::Quote& q, const market
     } else if (q.source != feeds::QuoteSource::ShioajiTw) {
         return false;
     }
-    if (!q.rth_session_ready) {
+    const bool tw_disp_open = ctx.market() == core::Market::TW && max_age > 15 * core::kMsPerMinute && q.tw_rth_open_observed;
+    if (!q.rth_session_ready && !tw_disp_open) {
         if (ctx.market() != core::Market::TW) return false;
         // Only the exact exchange limit can represent a locked book.
         bool locked_at_band = false;
@@ -315,6 +338,39 @@ std::optional<Px> tw_preopen_lmt_reference(EngineContext& ctx, const std::string
     try {
         if (const auto rp = ctx.broker().get_reference_price(sym); rp && rp->is_positive()) return *rp;
     } catch (const std::exception&) {
+    }
+    return std::nullopt;
+}
+
+std::optional<Px> rth_lmt_fallback_reference(EngineContext& ctx, const std::string& sym, const feeds::Quote& q,
+                                             const market::MarketSessionInfo& s) {
+    // D12-F2 (P1-4): decouple RTH LMT admission from per-symbol last-print age while keeping halt/display/simtrade/typhoon guards.
+    if (ctx.profile().paper || !s.is_rth || !s.can_execute_rth_now) return std::nullopt;
+    if (q.is_halted || q.is_override || q.display_only || q.is_simtrade || !ctx.broker().is_healthy()) return std::nullopt;
+    if (ctx.market() == core::Market::TW && quote_exit_tradable(ctx, q, s)) return q.price;
+    std::optional<broker::QuoteLiveness> live;
+    try { live = ctx.broker().quote_liveness(sym); } catch (const std::exception&) { live.reset(); }
+    try {
+        if (const auto book = ctx.broker().get_best_bid_ask(sym);
+            book && book->book_age_ms && *book->book_age_ms >= 0 && *book->book_age_ms <= 60'000) {
+            const Px mid = broker::trading_mid(book->bid1, book->ask1);
+            const bool liveness_ok = ctx.market() == core::Market::TW
+                                         ? (live && live->symbol_session_today)
+                                         : (live && live->stream_alive);  // NEW-P2-2: US BBO is already NY-today regular non-halted
+            if (mid.is_positive() && liveness_ok) return mid;
+        }
+    } catch (const std::exception&) {
+    }
+    if (ctx.market() == core::Market::TW) {
+        std::optional<broker::MarketOpenEvidence> evid;
+        try { evid = ctx.broker().market_open_evidence(); } catch (const std::exception&) { evid.reset(); }
+        const bool channel_open = (live && live->stream_alive) || (evid && evid->real_tick_after_open);
+        if (!live || !live->symbol_session_today || !channel_open) return std::nullopt;
+        try {
+            (void)ctx.broker().get_price_limits(sym);  // fail-closed if today's contract is stale/missing
+            if (const auto rp = ctx.broker().get_reference_price(sym); rp && rp->is_positive()) return *rp;
+        } catch (const std::exception&) {
+        }
     }
     return std::nullopt;
 }

@@ -92,11 +92,13 @@ bool DispositionInfo::needs_prepay(core::Shares qty) const noexcept {
 bool DispositionInfo::needs_prepay_with_daily(core::Shares single_qty, core::Shares daily_total_qty) const noexcept {
     if (!active()) return false;
     if (prepay_ratio.is_positive()) return true;
+    // D05-F4 (P3-1): overflow-free exact comparison of shares vs cap_lots * 1000.
+    const auto exceeds_lots = [](std::int64_t q, std::int64_t cap_lots) noexcept {
+        return cap_lots > 0 && (q / 1000 > cap_lots || (q / 1000 == cap_lots && q % 1000 > 0));
+    };
     const std::int64_t sq = single_qty.count() > 0 ? single_qty.count() : 0;
     const std::int64_t dq = daily_total_qty.count() > 0 ? daily_total_qty.count() : 0;
-    // lots = q / 1000 > cap  <=>  q > cap * 1000 (exact)
-    if (max_lots_single_order > 0 && sq > max_lots_single_order * 1000) return true;
-    return max_lots_total_orders > 0 && dq > max_lots_total_orders * 1000;
+    return exceeds_lots(sq, max_lots_single_order) || exceeds_lots(dq, max_lots_total_orders);
 }
 
 CaStatus ca_status_fields(std::optional<std::int64_t> expire_utc_ms, bool expired_flag, std::int64_t now_utc_ms) {

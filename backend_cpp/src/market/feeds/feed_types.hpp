@@ -60,6 +60,7 @@ struct Quote {
     bool is_simtrade{false};  // a trial-match (試撮) print: never a trigger
     bool tw_limit_down_locked{false};  // R30: explicit TW locked-limit-down book evidence (excluded from JSON)
     bool tw_limit_up_locked{false};    // R30: explicit TW locked-limit-up book evidence (excluded from JSON)
+    bool tw_rth_open_observed{false};  // D12-F2: today's TW RTH open>0 observed (internal, excluded from JSON)
 };
 
 // Python: the only sources an order / off-hours planning may use (strategy_engine SE:999).

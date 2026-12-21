@@ -106,7 +106,7 @@ inline bool newer_same_day_quote(const feeds::Quote* prior, const auto& states,
 
 inline void overlay_quote_halt(feeds::Quote& q, bool halted) {
     if (halted) q.is_halted = true;
-    if (q.is_halted) q.rth_session_ready = q.halt_status_verified = false;
+    if (q.is_halted) q.rth_session_ready = q.halt_status_verified = q.tw_rth_open_observed = false;
 }
 
 // Verification can change status without publishing a new price. Neither edge validates the old print.
@@ -114,7 +114,7 @@ inline void invalidate_cached_quote(auto& cache, const std::string& sym, bool ha
     if (const auto it = cache.find(sym); it != cache.end()) {
         auto& q = it->second.second;
         q.is_halted = halted;
-        q.rth_session_ready = q.halt_status_verified = false;
+        q.rth_session_ready = q.halt_status_verified = q.tw_rth_open_observed = false;
         q.is_stale = true;
     }
 }
@@ -127,7 +127,7 @@ inline bool tw_snapshot_time_valid(std::int64_t ts, std::int64_t now, const std:
 // Never re-authorize an old print or overwrite the live cache after a rejected refresh.
 inline feeds::Quote rejected_refresh(feeds::Quote prior, bool halted) {
     prior.is_halted = prior.is_halted || halted;
-    prior.rth_session_ready = prior.halt_status_verified = false;
+    prior.rth_session_ready = prior.halt_status_verified = prior.tw_rth_open_observed = false;
     prior.display_only = prior.is_stale = true;
     return prior;
 }

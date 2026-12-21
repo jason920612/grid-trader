@@ -279,7 +279,25 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
                 }
             }
         }
-        const bool q_fresh = (!q.is_stale && ts_fresh) || us_thin_live;
+        bool tw_disp_live = false;
+        if (prof.tw() && session.is_rth && !non_market_quote && source_ok && q.source == feeds::QuoteSource::ShioajiTw &&
+            (q.rth_session_ready || q.tw_rth_open_observed) && q.ts_utc_ms > 0 && q.ts_utc_ms - now_utc <= 60'000 &&
+            now_utc - q.ts_utc_ms > 900'000 &&
+            (session.et_date_str.empty() || quote_market_date(ctx, q.ts_utc_ms) == session.et_date_str)) {
+            const std::int64_t tw_max_age = tw_quote_max_age_ms(ctx, req.symbol, session);
+            if (tw_max_age > 900'000 && now_utc - q.ts_utc_ms <= tw_max_age) {
+                if (bbo_mid.is_positive()) {
+                    tw_disp_live = true;
+                } else {
+                    try {
+                        const auto live = ctx.broker().quote_liveness(req.symbol);
+                        tw_disp_live = live && live->stream_alive && live->symbol_session_today;
+                    } catch (const std::exception&) {
+                    }
+                }
+            }
+        }
+        const bool q_fresh = (!q.is_stale && ts_fresh) || us_thin_live || tw_disp_live;
         if (!indep_ref.is_positive() && prof.tw()) {
             try {
                 if (const auto rp = ctx.broker().get_reference_price(req.symbol); rp && rp->is_positive()) indep_ref = *rp;

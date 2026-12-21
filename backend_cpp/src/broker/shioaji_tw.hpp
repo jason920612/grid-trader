@@ -124,10 +124,21 @@ protected:
 
 private:
     struct Guard;
+    struct ContractLookup {
+        enum class Status : std::uint8_t { Found, RefreshInflight, NotFound, TransientError };
+        Status status{Status::TransientError};
+        std::optional<TwContract> contract;
+        std::optional<RpcError> error;
+    };
+    ContractLookup lookup_contract(const std::string& code);
     std::optional<TwContract> contract(const std::string& code);
     void reset_stream_state();
     [[nodiscard]] bool contract_fresh(const TwContract& c) const;
-    void maybe_refresh_daily_contracts();
+    [[nodiscard]] bool contract_refresh_inflight_locked() const noexcept {
+        return refetch_inflight_ && refetch_inflight_gen_ == gen_.load();
+    }
+    void maybe_refresh_daily_contracts(bool allow_post08_retry = false);
+    void stop_async_contract_refresh();
     std::optional<feeds::Quote> parse_snapshot(const std::string& code, const FeedJson& snap,
                                                std::optional<LiveBookEvent>* out_book = nullptr);
     std::optional<feeds::Quote> on_tick(const FeedJson& params, std::optional<LiveTradeEvent>* out_trade = nullptr);
@@ -159,8 +170,15 @@ private:
 
     void overlay_tw_cached_locked(const std::string& code, feeds::Quote& q) const {
         const auto today = today_tw();
+        const std::int64_t now = deps_.clock.now_utc_ms();
         overlay_quote_halt(q, tw_halted(contracts_, tick_halt_, code, today));
-        if (!tw_snapshot_time_valid(q.ts_utc_ms, deps_.clock.now_utc_ms(), today)) {
+        if (!same_quote_day(q.ts_utc_ms, now, true)) q.tw_rth_open_observed = false;
+        if (const auto it = tw_resume_after_ts_.find(code);
+            it != tw_resume_after_ts_.end() && q.ts_utc_ms < it->second &&
+            core::to_iso(core::to_taipei(it->second).local.date) == today) {
+            q.tw_rth_open_observed = false;
+        }
+        if (!tw_snapshot_time_valid(q.ts_utc_ms, now, today)) {
             q.is_stale = true;
             q.rth_session_ready = false;
         }
@@ -175,6 +193,7 @@ private:
             core::to_iso(core::to_taipei(it->second).local.date) == today) {
             q.is_stale = true;
             q.rth_session_ready = false;
+            q.tw_rth_open_observed = false;
         }
     }
 
@@ -201,9 +220,13 @@ private:
     std::string refetch_done_day_;
     std::string refetch_post08_day_;
     std::string refetch_attempt_day_;  // D05-P1-4: tracks failed attempts too so 08:00 failure backs off instead of 0ms spin
-    bool refetch_inflight_{false};     // D05-P1-3: single-flight guard while contract.fetch runs outside mutex_
+    bool refetch_inflight_{false};     // D05-P1-3: single-flight guard while async contract.fetch runs off-strand
+    std::int64_t refetch_inflight_gen_{0};
     std::int64_t refetch_last_mono_{0};
     int refetch_attempts_{0};
+    std::mutex refetch_mu_;
+    std::thread refetch_thread_;
+    bool refetch_stopped_{false};
     std::map<std::string, std::tuple<std::string, std::optional<FeedJson>, std::int64_t>> stock_info_cache_;
     std::map<std::string, std::pair<std::int64_t, feeds::Quote>> snap_cache_;
     std::map<std::string, std::pair<std::int64_t, core::Px>> odd_tick_;

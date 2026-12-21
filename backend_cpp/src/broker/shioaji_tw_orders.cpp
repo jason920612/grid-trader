@@ -285,8 +285,38 @@ BrokerOrderResult ShioajiTWBroker::place_order(const BrokerOrderRequest& request
             return rejected("永豐系統維護中（未送達交易所，稍後自動重試）", BrokerErrorCode::SystemMaintenance);
         }
     }
-    const auto c = contract(code);
-    if (!c) return rejected("永豐台股委託物件建立失敗（未送出）：找不到台股合約 " + code + "（請確認為正確上市 TSE 或上櫃 OTC 代號）。");
+    const auto lookup = lookup_contract(code);
+    if (lookup.status != ContractLookup::Status::Found || !lookup.contract) {
+        if (lookup.status == ContractLookup::Status::RefreshInflight) {
+            return rejected("永豐台股每日合約更新中（未送出），系統將自動重試。", BrokerErrorCode::BrokerUnhealthy);
+        }
+        if (lookup.status == ContractLookup::Status::NotFound) {
+            return rejected("永豐台股委託物件建立失敗（未送出）：找不到台股合約 " + code + "（請確認為正確上市 TSE 或上櫃 OTC 代號）。");
+        }
+        // D05-F2 (P1-2): read-only contract.get failed transiently — order was NEVER sent, so ALWAYS return
+        // OrderOutcome::Rejected (NEVER OrderOutcome::Unknown!) with transient BrokerErrorCode for Rule 6 auto-retry.
+        BrokerErrorCode ec = BrokerErrorCode::BrokerUnhealthy;
+        if (lookup.error) {
+            if (lookup.error->code == -32026) {
+                ec = BrokerErrorCode::KillSwitch;
+            } else {
+                RpcError e = *lookup.error;
+                if (e.data.is_object()) e.data["outcome_unknown"] = false;
+                switch (classify_rpc_place_error(e)) {
+                    case PlaceFailure::SystemMaintenance: ec = BrokerErrorCode::SystemMaintenance; break;
+                    case PlaceFailure::RateLimited: ec = BrokerErrorCode::RateLimited; break;
+                    case PlaceFailure::CaExpired: ec = BrokerErrorCode::CaExpired; break;
+                    case PlaceFailure::NotSentPreSdk:
+                    case PlaceFailure::Auth:
+                    case PlaceFailure::Definite:
+                    case PlaceFailure::OutcomeUnknownClass:
+                    case PlaceFailure::Ambiguous: break;
+                }
+            }
+        }
+        return rejected("永豐台股合約查詢暫時失敗（未送出），系統將自動重試。", ec);
+    }
+    const auto& c = lookup.contract;
     {
         const std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (!deps_.sidecar->ready() || !connected_ || session_id_.empty()) {
@@ -481,14 +511,24 @@ std::optional<DispositionInfo> ShioajiTWBroker::get_disposition_info(const std::
             const auto& cached = std::get<1>(it->second);
             std::string ud = cached ? std::string(core::text::py_strip(wire_str(field(*cached, "update_date")))) : std::string();
             for (char& ch : ud) { if (ch == '/') ch = '-'; }
-            const bool info_today = ud.size() >= 10 && ud.substr(0, 10) == today;
-            // V-11: only hold all-day cache when stock_info.update_date == today; otherwise short 60 s TTL!
-            if (info_today || mono - std::get<2>(it->second) < 60'000) {
+            const std::string ud10 = ud.size() >= 10 ? ud.substr(0, 10) : std::string();
+            const bool post08_ready = (refetch_done_day_ == today || refetch_post08_day_ == today);
+            // D12-F1 (P1-3): distinguish Shioaji v1.8.1 optional omitted update_date from explicit stale date!
+            const bool info_fresh = cached.has_value() && ((ud10 == today) || (ud10.empty() && post08_ready));
+            if (info_fresh || mono - std::get<2>(it->second) < 60'000) {
                 info = cached;
                 cache_hit = true;
             }
         }
         if (!cache_hit) {
+            if (contract_refresh_inflight_locked()) {
+                if (!creds_.simulation) {
+                    DispositionInfo unk;
+                    unk.status_unknown = true;
+                    return unk;
+                }
+                return std::nullopt;
+            }
             gen0 = gen_.load();
             sid0 = session_id_;
             p = session_params();
@@ -516,8 +556,18 @@ std::optional<DispositionInfo> ShioajiTWBroker::get_disposition_info(const std::
         const std::string ret_code = normalize_code(wire_str(field(si, "code")));
         if (!ret_code.empty() && ret_code != code) return !creds_.simulation ? make_unknown_disp() : std::nullopt;
         info = si;
-        const std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (gen_.load() == gen0 && session_id_ == sid0) stock_info_cache_[code] = {today, info, mono};
+        std::string ud = std::string(core::text::py_strip(wire_str(field(si, "update_date"))));
+        for (char& ch : ud) { if (ch == '/') ch = '-'; }
+        const std::string ud10 = ud.size() >= 10 ? ud.substr(0, 10) : std::string();
+        const bool explicit_stale = !ud10.empty() && ud10 != today;
+        bool post08_ready = false;
+        {
+            const std::lock_guard<std::recursive_mutex> lock(mutex_);
+            if (gen_.load() == gen0 && session_id_ == sid0) stock_info_cache_[code] = {today, info, mono};
+            post08_ready = (refetch_done_day_ == today || refetch_post08_day_ == today);
+        }
+        // D12-F1 (P1-3): omitted optional StockInfo update_date after post-08 refresh never loops global contract.fetch.
+        if (explicit_stale || !post08_ready) maybe_refresh_daily_contracts(true);
     }
     if (!info) return std::nullopt;
     const DispositionInfo d = disposition_from(*info);

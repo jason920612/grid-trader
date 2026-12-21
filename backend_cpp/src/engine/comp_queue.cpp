@@ -46,8 +46,12 @@ std::optional<Px> stock_comp_open_price(EngineContext& ctx, const storage::Queue
         ? (quote_exit_tradable(ctx, quote, session) && us_exit_trigger_grade(ctx, quote, session))
         : ((quote_tradable(ctx, quote, true) && us_trigger_grade(ctx, quote, session)) ||
            (buy_thin && session.is_rth && us_thin_rth_tradable(ctx, quote, session)));
-    if (!tradable) return std::nullopt;
-    return quote.price;
+    if (tradable) return quote.price;
+    // D12-F2 (P1-4): queued RTH LMT orders use live BBO / TW fresh contract+open proof (no 09:00 cliff / 20m disp lockout).
+    if (item.order_type == storage::OrderKind::Lmt && session.is_rth) {
+        if (const auto fb = rth_lmt_fallback_reference(ctx, item.symbol, quote, session)) return *fb;
+    }
+    return std::nullopt;
 }
 
 storage::QueuedCompensationOrder enqueue_compensation(EngineContext& ctx, const CompRequest& req) {

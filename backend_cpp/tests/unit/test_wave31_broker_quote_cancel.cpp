@@ -3,6 +3,10 @@
 
 #include "native_broker_fixture.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <type_traits>
 
 namespace wave31 {
@@ -394,6 +398,280 @@ TEST_CASE("R30-S1-NEW-P1-05 a newer live symbol halt wins over an in-flight reco
     h.halt_snapshot(4, 9, FeedJson::array({{{"scope", "symbol"}, {"code", h.sym}, {"is_halted", false}, {"seq", 9}}}));
     CHECK_FALSE(h.api.is_halted(h.sym));
     CHECK_FALSE(h.poll().rth_session_ready);
+}
+
+namespace {
+struct AsyncRefreshTransport final : broker::IShioajiTransport {
+    std::function<broker::RpcResult(const std::string&, const FeedJson&)> on_call;
+    std::atomic<int> opens{0};
+    std::atomic<int> fetch_calls{0};
+    std::atomic<int> get_calls{0};
+    std::atomic<int> info_calls{0};
+    std::atomic<int> place_calls{0};
+
+    tl::expected<FeedJson, std::string> start() override { return FeedJson::object(); }
+    void stop() override {}
+    bool ready() const override { return true; }
+    int generation() const override { return 1; }
+    broker::SidecarTier tier() const noexcept override { return broker::SidecarTier::Live; }
+    broker::ShioajiTransportKind kind() const noexcept override { return broker::ShioajiTransportKind::Python; }
+    std::string last_error() const override { return {}; }
+    void add_event_handler(const std::string&, broker::SidecarRpc::EventHandler) override {}
+    void add_restart_handler(const std::string&, std::function<void(int)>) override {}
+    void remove_handlers(const std::string&) override {}
+
+    broker::RpcResult call(const std::string& method, FeedJson params, int) override {
+        if (method == "session.open") {
+            const int n = ++opens;
+            return FeedJson{{"session_id", "sid-tw-async"}, {"login_id", n}, {"lease_epoch", n}, {"simulation", false},
+                            {"stock_account", {{"broker_id", "9A95"}, {"account_id", "1234567"}, {"signed", true}}},
+                            {"us_account", nullptr}};
+        }
+        if (method == "session.close") return FeedJson{{"ok", true}};
+        if (method == "session.ca_expiry") return FeedJson{{"expires_at", nullptr}};
+        if (method == "contract.fetch") ++fetch_calls;
+        if (method == "contract.get") ++get_calls;
+        if (method == "contract.info") ++info_calls;
+        if (method == "order.place") ++place_calls;
+        if (on_call) return on_call(method, params);
+        return FeedJson::object();
+    }
+    broker::RpcResult call_guarded(const std::string& m, FeedJson p, int t,
+                                   std::shared_ptr<const std::atomic<bool>>) override {
+        return call(m, std::move(p), t);
+    }
+};
+
+broker::ShioajiCredentials live_tw_creds() {
+    return broker::ShioajiCredentials{"k-tw", "s-tw", "/tmp/ca.pfx", "pw", "A123456789", false};
+}
+}  // namespace
+
+TEST_CASE("TW daily 08:00 contract.fetch runs off-strand without blocking callers and fails closed until done") {
+    core::ManualClock clock(m4a::tpe("2026-12-21", 7, 55), 100'000);
+    m3test::MockHttp http;
+    market::QuoteBoard board;
+    market::TwseCalendarRegistry cal;
+    feeds::MarketDataProvider md(feeds::MdpOptions{core::Market::TW, 60'000, false, false}, http, clock, cal);
+    broker::SessionPool pool;
+    auto tr = std::make_shared<AsyncRefreshTransport>();
+
+    std::promise<void> fetch_entered;
+    auto entered_f = fetch_entered.get_future();
+    std::promise<void> release_fetch;
+    auto release_f = release_fetch.get_future().share();
+    std::atomic<bool> entered_once{false};
+
+    tr->on_call = [&](const std::string& method, const FeedJson& p) -> broker::RpcResult {
+        if (method == "contract.fetch") {
+            if (!entered_once.exchange(true)) fetch_entered.set_value();
+            release_f.wait();
+            return FeedJson{{"ok", true}};
+        }
+        if (method == "contract.get") {
+            return FeedJson{{"contract", {{"code", p.at("code")}, {"exchange", "TSE"}, {"update_date", "2026-12-21"},
+                                          {"reference", "90.00"}, {"limit_down", "81.00"}, {"limit_up", "99.00"},
+                                          {"trading_suspended", false}}}};
+        }
+        if (method == "contract.info") {
+            return FeedJson{{"stock_info", {{"code", p.at("code")}, {"update_date", "2026-12-21"},
+                                            {"disposition_level", 0}, {"prepay_ratio", 0}}}};
+        }
+        return FeedJson::object();
+    };
+
+    broker::ShioajiTWBroker tw(broker::ShioajiDeps{tr, md, board, clock, cal, pool}, live_tw_creds());
+    REQUIRE(tw.connect().connected);
+
+    // Cross into 08:00:05 CST: first contract/disposition call triggers async contract.fetch and returns immediately.
+    clock.set_utc_ms(m4a::tpe("2026-12-21", 8, 0) + 5'000);
+    clock.advance_ms(305'000);
+    const auto disp_busy = tw.get_disposition_info("0050");
+    REQUIRE(disp_busy.has_value());
+    CHECK(disp_busy->status_unknown);  // Live fails closed without piling onto query lane
+    REQUIRE(entered_f.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(tr->info_calls.load() == 0);
+
+    CHECK_FALSE(tw.get_reference_price("0050").has_value());
+    CHECK_THROWS_AS(tw.get_price_limits("0050"), std::runtime_error);
+    broker::BrokerOrderRequest req;
+    req.symbol = core::Symbol("0050");
+    req.action = core::Action::Buy;
+    req.quantity = core::Shares::of(100);
+    req.order_type = core::OrderType::Lmt;
+    req.tif = broker::TifType::Rod;
+    req.limit_price = core::OrderPx::snap(px("90.00"), px("0.05"), core::Round::HalfEven).value();
+    const auto placed = tw.place_order(req);
+    CHECK(placed.status == broker::OrderOutcome::Rejected);
+    CHECK(placed.error_code == broker::BrokerErrorCode::BrokerUnhealthy);  // transient, never permanent "找不到合約"
+    CHECK(tr->fetch_calls.load() == 1);  // single-flight across all callers
+    CHECK(tr->get_calls.load() == 0);
+    CHECK(tr->place_calls.load() == 0);
+
+    // Release background fetch -> next cycle immediately reads today's contract & locks refetch_done_day_.
+    release_fetch.set_value();
+    std::optional<core::Px> ref;
+    for (int i = 0; i < 200 && !ref.has_value(); ++i) {
+        ref = tw.get_reference_price("0050");
+        if (!ref) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(ref.has_value());
+    CHECK(*ref == px("90.00"));
+    const auto lim = tw.get_price_limits("0050");
+    CHECK(lim.first == px("81.00"));
+    CHECK(lim.second == px("99.00"));
+    CHECK_FALSE(tw.get_disposition_info("0050").has_value());
+    CHECK(tr->info_calls.load() == 1);
+
+    // 4 minutes later: refetch_done_day_ already locked on today's update_date -> zero repeated contract.fetch!
+    clock.set_utc_ms(m4a::tpe("2026-12-21", 8, 4) + 5'000);
+    clock.advance_ms(240'000);
+    CHECK_FALSE(tw.get_disposition_info("0050").has_value());
+    CHECK(tw.get_reference_price("0050") == px("90.00"));
+    CHECK(tr->fetch_calls.load() == 1);
+}
+
+TEST_CASE("TW async contract.fetch failure backs off from completion, isolates reconnect gen, and joins on teardown") {
+    // 1) Failure backoff counts from RPC completion (prevents 0ms retry loop after slow timeout).
+    {
+        core::ManualClock clock(m4a::tpe("2026-12-21", 7, 55), 100'000);
+        m3test::MockHttp http;
+        market::QuoteBoard board;
+        market::TwseCalendarRegistry cal;
+        feeds::MarketDataProvider md(feeds::MdpOptions{core::Market::TW, 60'000, false, false}, http, clock, cal);
+        broker::SessionPool pool;
+        auto tr = std::make_shared<AsyncRefreshTransport>();
+
+        std::promise<void> retry_started;
+        auto retry_started_f = retry_started.get_future();
+        std::atomic<int> attempt{0};
+
+        tr->on_call = [&](const std::string& method, const FeedJson&) -> broker::RpcResult {
+            if (method == "contract.fetch") {
+                const int n = ++attempt;
+                if (n == 1) {
+                    clock.advance_ms(45'000);  // slow 45s timeout (> 30s backoff from start!)
+                    return tl::unexpected(broker::RpcError{-32000, "timeout", FeedJson(), true, false, "contract.fetch"});
+                }
+                if (n == 2) retry_started.set_value();
+                return FeedJson{{"ok", true}};
+            }
+            return FeedJson::object();
+        };
+        broker::ShioajiTWBroker tw(broker::ShioajiDeps{tr, md, board, clock, cal, pool}, live_tw_creds());
+        REQUIRE(tw.connect().connected);
+        clock.set_utc_ms(m4a::tpe("2026-12-21", 8, 0) + 5'000);
+        clock.advance_ms(305'000);
+        (void)tw.get_reference_price("0050");
+        // Wait until first failed worker clears inflight (contract.get would run once inflight clears).
+        for (int i = 0; i < 200 && tr->get_calls.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (attempt.load() >= 1) (void)tw.get_reference_price("0050");
+        }
+        CHECK(tr->fetch_calls.load() == 1);
+        clock.advance_ms(1'000);  // only 1s since completion -> must NOT re-trigger contract.fetch
+        (void)tw.get_reference_price("0050");
+        CHECK(tr->fetch_calls.load() == 1);
+        clock.advance_ms(30'000);  // 31s since completion -> retry launches cleanly
+        (void)tw.get_reference_price("0050");
+        REQUIRE(retry_started_f.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        CHECK(tr->fetch_calls.load() == 2);
+    }
+
+    // 2) Reconnect generation isolation + destructor clean join while worker is still running.
+    {
+        core::ManualClock clock(m4a::tpe("2026-12-21", 7, 55), 100'000);
+        m3test::MockHttp http;
+        market::QuoteBoard board;
+        market::TwseCalendarRegistry cal;
+        feeds::MarketDataProvider md(feeds::MdpOptions{core::Market::TW, 60'000, false, false}, http, clock, cal);
+        broker::SessionPool pool;
+        auto tr = std::make_shared<AsyncRefreshTransport>();
+
+        std::promise<void> old_entered;
+        auto old_entered_f = old_entered.get_future();
+        std::promise<void> old_release;
+        auto old_release_f = old_release.get_future().share();
+        std::atomic<bool> old_done{false};
+
+        tr->on_call = [&](const std::string& method, const FeedJson& p) -> broker::RpcResult {
+            if (method == "contract.fetch") {
+                old_entered.set_value();
+                old_release_f.wait();
+                old_done.store(true);
+                return FeedJson{{"ok", true}};
+            }
+            if (method == "contract.get") {
+                return FeedJson{{"contract", {{"code", p.at("code")}, {"exchange", "TSE"}, {"update_date", "2026-12-21"},
+                                              {"reference", "90.00"}, {"limit_down", "81.00"}, {"limit_up", "99.00"},
+                                              {"trading_suspended", false}}}};
+            }
+            return FeedJson::object();
+        };
+
+        std::thread releaser;
+        {
+            broker::ShioajiTWBroker tw(broker::ShioajiDeps{tr, md, board, clock, cal, pool}, live_tw_creds());
+            REQUIRE(tw.connect().connected);
+            clock.set_utc_ms(m4a::tpe("2026-12-21", 8, 0) + 5'000);
+            clock.advance_ms(305'000);
+            CHECK_FALSE(tw.get_reference_price("0050").has_value());
+            REQUIRE(old_entered_f.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+
+            // Reconnect bumps gen_: new session is NOT gated by old worker and immediately serves fresh contracts!
+            tw.disconnect();
+            REQUIRE(tw.connect().connected);
+            CHECK(tw.get_reference_price("0050") == px("90.00"));
+            CHECK(tr->get_calls.load() == 1);
+
+            // Release old worker shortly after destructor begins -> destructor must join cleanly with zero UB.
+            releaser = std::thread([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                old_release.set_value();
+            });
+        }
+        releaser.join();
+        CHECK(old_done.load());
+    }
+
+    // 3) Post-08:00 connect with stale update_date retries contract.fetch asynchronously after 3m window.
+    {
+        core::ManualClock clock(m4a::tpe("2026-12-21", 8, 1), 100'000);
+        m3test::MockHttp http;
+        market::QuoteBoard board;
+        market::TwseCalendarRegistry cal;
+        feeds::MarketDataProvider md(feeds::MdpOptions{core::Market::TW, 60'000, false, false}, http, clock, cal);
+        broker::SessionPool pool;
+        auto tr = std::make_shared<AsyncRefreshTransport>();
+        std::atomic<bool> updated{false};
+        tr->on_call = [&](const std::string& method, const FeedJson& p) -> broker::RpcResult {
+            if (method == "contract.fetch") {
+                updated.store(true);
+                return FeedJson{{"ok", true}};
+            }
+            if (method == "contract.get") {
+                return FeedJson{{"contract", {{"code", p.at("code")}, {"exchange", "TSE"},
+                                              {"update_date", updated.load() ? "2026-12-21" : "2026-12-18"},
+                                              {"reference", "90.00"}, {"limit_down", "81.00"}, {"limit_up", "99.00"},
+                                              {"trading_suspended", false}}}};
+            }
+            return FeedJson::object();
+        };
+        broker::ShioajiTWBroker tw(broker::ShioajiDeps{tr, md, board, clock, cal, pool}, live_tw_creds());
+        REQUIRE(tw.connect().connected);
+        CHECK_FALSE(tw.get_reference_price("0050").has_value());  // stale 2026-12-18 rejected fail-closed
+        CHECK(tr->fetch_calls.load() == 0);                       // throttled (< 3m since 08:01 session.open)
+        clock.advance_ms(181'000);                                // 08:04:01 CST -> > 3m post-08 retry window
+        (void)tw.get_reference_price("0050");                     // stale contract.get triggers async retry
+        std::optional<core::Px> ref;
+        for (int i = 0; i < 200 && !ref.has_value(); ++i) {
+            ref = tw.get_reference_price("0050");
+            if (!ref) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(ref.has_value());
+        CHECK(*ref == px("90.00"));
+        CHECK(tr->fetch_calls.load() == 1);
+    }
 }
 
 }  // namespace wave31

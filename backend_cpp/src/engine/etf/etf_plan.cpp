@@ -55,6 +55,9 @@ struct Ctx {
         if (ctx.profile().tw() && session.is_preopen_auction && !will_queue) {
             if (const auto pre = tw_preopen_lmt_reference(ctx, sym, q, session)) return r2(*pre);
         }
+        if (session.is_rth && !will_queue && !paper && !quote_tradable(ctx, q, true)) {
+            if (const auto fb = rth_lmt_fallback_reference(ctx, sym, q, session)) return r2(*fb);
+        }
         if (will_queue && !session.is_rth && !q.is_override && q.extended_price && q.extended_price->is_positive()) return r2(*q.extended_price);
         return r2(q.price);
     }
@@ -70,7 +73,9 @@ struct Ctx {
         const bool live_rth = session.is_rth && !will_queue;
         // CRO-P1-03: thin US RTH symbols with verified broker quote_liveness remain tradable up to 15 min between prints.
         if (live_rth && ctx.market() == core::Market::US && us_thin_rth_tradable(ctx, q, session)) return true;
-        return quote_tradable(ctx, q, live_rth) && (!live_rth || us_trigger_grade(ctx, q, session));
+        if (quote_tradable(ctx, q, live_rth) && (!live_rth || us_trigger_grade(ctx, q, session))) return true;
+        // D12-F2 (P1-4): RTH LMT legs accept live BBO or fresh TW contract+open proof (no 09:00 cliff / 20m disp lockout).
+        return live_rth && rth_lmt_fallback_reference(ctx, sym, q, session).has_value();
     }
     Px buy_limit(const std::string& sym) const {
         if (!ref(sym).is_positive()) return {};

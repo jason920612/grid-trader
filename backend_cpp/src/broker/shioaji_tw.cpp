@@ -19,12 +19,6 @@ struct ShioajiTWBroker::Guard {
 
 namespace {
 
-std::string norm_date(const std::string& raw) {
-    std::string s(core::text::py_strip(raw));
-    std::replace(s.begin(), s.end(), '/', '-');
-    return s.substr(0, 10);
-}
-
 std::optional<core::Px> positive(std::optional<core::Px> p) {
     return (p && p->is_positive()) ? p : std::nullopt;
 }
@@ -61,6 +55,7 @@ ShioajiTWBroker::~ShioajiTWBroker() {
         const std::lock_guard<std::mutex> lock(guard_->m);
         guard_->alive = false;
     }
+    stop_async_contract_refresh();  // join background contract.fetch worker before disconnect/base teardown
     stop_async_sync();  // P1-9: the async order-sync worker finishes before anything is torn down
     disconnect();
 }
@@ -185,7 +180,6 @@ void ShioajiTWBroker::on_connected(const FeedJson& r) {
     refetch_post08_day_ = hour >= 8 ? today : std::string();
     refetch_done_day_.clear();
     refetch_attempt_day_.clear();
-    refetch_inflight_ = false;
     refetch_attempts_ = 0;
     refetch_last_mono_ = deps_.clock.now_mono_ms();
     probe_last_mono_ = -1'000'000'000;
@@ -229,130 +223,6 @@ BrokerConnectionStatus ShioajiTWBroker::get_status() {
     st.quote_fallback_active = quote_fallback_;
     st.subscribed_count = tw_stream_count_locked();
     return st;
-}
-
-// ---------------------------------------------------------------------------------------------- contracts
-bool ShioajiTWBroker::contract_fresh(const TwContract& c) const {
-    const std::string today = today_tw();
-    if (c.update_date.size() == 10 && c.update_date[4] == '-' && c.update_date[7] == '-') return c.update_date == today;
-    const auto d = core::parse_iso_date(today);
-    if (d && !deps_.calendar.snapshot()->is_trading_day(*d)) return true;
-    // P1-20: on native HTTP transport during a trading day, an undated contract is never assumed fresh!
-    if (deps_.sidecar->kind() == ShioajiTransportKind::Http) return false;
-    return refetch_post08_day_ == today;
-}
-
-void ShioajiTWBroker::maybe_refresh_daily_contracts() {
-    const std::string today = today_tw();
-    FeedJson p;
-    std::int64_t g0 = 0;
-    {
-        const std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (contracts_day_ != today) {
-            contracts_.clear();
-            stock_info_cache_.clear();  // V-11: invalidate stale prior-day disposition cache on day rollover
-            contracts_day_ = today;
-            refetch_attempts_ = 0;
-            refetch_attempt_day_.clear();
-        }
-        if (refetch_done_day_ == today || !connected_ || refetch_inflight_) return;
-        const auto local = core::to_taipei(deps_.clock.now_utc_ms()).local;
-        const auto d = core::parse_iso_date(today);
-        if (d && !deps_.calendar.snapshot()->is_trading_day(*d)) {
-            refetch_done_day_ = today;
-            return;
-        }
-        const int hm = local.time.minute_of_day();
-        if (local.time.hour < 8) return;
-        if (hm > 13 * 60 + 30) {
-            refetch_done_day_ = today;
-            return;
-        }
-        const std::int64_t now = deps_.clock.now_mono_ms();
-        // D05-P1-4: throttle BOTH successful refreshes (3m/15m) AND failed attempts (30s/60s backoff) — never spin at
-        // 0ms after an 08:00 maintenance tail error and never permanently abandon the rest of the trading day.
-        if (refetch_post08_day_ == today) {
-            const std::int64_t interval = hm <= 9 * 60 + 15 ? 180'000 : 900'000;
-            if (now - refetch_last_mono_ < interval) return;
-        } else if (refetch_attempt_day_ == today) {
-            const std::int64_t fail_backoff = refetch_attempts_ >= 3 ? 60'000 : 30'000;
-            if (now - refetch_last_mono_ < fail_backoff) return;
-        }
-        refetch_inflight_ = true;
-        refetch_attempt_day_ = today;
-        refetch_last_mono_ = now;
-        ++refetch_attempts_;
-        p = session_params();
-        g0 = gen_.load();
-    }
-    // D05-P1-3: run 60s blocking contract.fetch strictly outside mutex_
-    const auto r = rpc("contract.fetch", std::move(p), 60'000);
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
-    refetch_inflight_ = false;
-    if (r && gen_.load() == g0) {
-        contracts_.clear();
-        stock_info_cache_.clear();  // V-11: discard pre-refresh StockInfo (disposition flags may change after 08:00)
-        refetch_post08_day_ = today;
-        refetch_last_mono_ = deps_.clock.now_mono_ms();
-    }
-}
-
-std::optional<TwContract> ShioajiTWBroker::contract(const std::string& code) {
-    maybe_refresh_daily_contracts();
-    FeedJson p;
-    std::int64_t g0 = 0;
-    {
-        const std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (const auto it = contracts_.find(code); it != contracts_.end()) {
-            if (contract_fresh(it->second)) return it->second;
-            contracts_.erase(it);
-        }
-        if (!connected_ || session_id_.empty()) return std::nullopt;
-        p = session_params();
-        g0 = gen_.load();
-    }
-    p["code"] = code;
-    auto r = rpc("contract.get", p);
-    if (!r) return std::nullopt;
-    FeedJson c = field(*r, "contract");
-    if (field(c, "limit_up").is_null()) {  // a v2 base contract without daily limits -> StockInfo
-        if (auto info = rpc("contract.info", p)) c = field(*info, "stock_info");
-    }
-    const std::string ret_code = normalize_code(wire_str(field(c, "code")));
-    if (!ret_code.empty() && ret_code != code) return std::nullopt;  // P0-04: refuse wrong-symbol contract
-    TwContract out;
-    out.code = code;
-    out.exchange = wire_str(field(c, "exchange"));
-    out.reference = positive(wire_px(field(c, "reference")));
-    out.limit_up = positive(wire_px(field(c, "limit_up")));
-    out.limit_down = positive(wire_px(field(c, "limit_down")));
-    out.update_date = norm_date(wire_str(field(c, "update_date")));
-    out.trading_suspended = wire_bool(field(c, "trading_suspended")).value_or(false);
-    const std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (gen_.load() == g0) {
-        const std::string today = today_tw();
-        if (out.update_date == today) {
-            contract_update_seen_day_ = out.update_date;
-            refetch_done_day_ = today;  // V-11: only lock daily refetch once a real today update_date is observed!
-        }
-        if (contract_fresh(out)) contracts_[code] = out;
-    }
-    return out;
-}
-
-std::optional<core::Px> ShioajiTWBroker::get_reference_price(const std::string& symbol) {
-    const auto c = contract(normalize_code(symbol));
-    if (!c || !contract_fresh(*c)) return std::nullopt;
-    return c->reference;
-}
-
-std::pair<std::optional<core::Px>, std::optional<core::Px>> ShioajiTWBroker::get_price_limits(const std::string& symbol) {
-    const auto c = contract(normalize_code(symbol));
-    // V-P1-05: distinguish unavailable/stale contract (throw -> gateway Fail-Closed) from genuine exchange no-limit.
-    if (!c || !contract_fresh(*c)) {
-        throw std::runtime_error("台股標的 " + symbol + " 今日合約漲跌停資料尚未就緒或查詢失敗");
-    }
-    return {c->limit_down, c->limit_up};
 }
 
 // ------------------------------------------------------------------------------------------------- quotes
@@ -424,7 +294,11 @@ std::optional<feeds::Quote> ShioajiTWBroker::parse_snapshot(const std::string& c
     q.drawdown_pct = feeds::pct_change(*close, hi);
     q.source = feeds::QuoteSource::ShioajiTw;
     q.high_52w_is_live = live;
-    q.rth_session_ready = has_open && !q.is_stale && !q.is_halted;
+    const auto rit = tw_resume_after_ts_.find(code);
+    const bool pre_resume = rit != tw_resume_after_ts_.end() && q.ts_utc_ms < rit->second &&
+                            core::to_iso(core::to_taipei(rit->second).local.date) == today;
+    q.tw_rth_open_observed = has_open && same_quote_day(q.ts_utc_ms, now, true) && !q.is_halted && !pre_resume;
+    q.rth_session_ready = q.tw_rth_open_observed && !q.is_stale;
     q.origin = feeds::QuoteOrigin::Snapshot;  // M4-Fix-2 P1-14
     if (out_book != nullptr) *out_book = parse_snapshot_book_hint(code, snap, q.ts_utc_ms, false, q.is_stale);
     return q;
@@ -687,7 +561,11 @@ std::optional<feeds::Quote> ShioajiTWBroker::on_tick(const FeedJson& params, std
     q.ts_utc_ms = t.ts_utc_ms;
     q.source = feeds::QuoteSource::ShioajiTw;
     q.high_52w_is_live = live;
-    q.rth_session_ready = t.open.is_positive() && !stale_tick && !halted;
+    const auto rit = tw_resume_after_ts_.find(code);
+    const bool pre_resume = rit != tw_resume_after_ts_.end() && t.ts_utc_ms < rit->second &&
+                            core::to_iso(core::to_taipei(rit->second).local.date) == today;
+    q.tw_rth_open_observed = t.open.is_positive() && !halted && !pre_resume;
+    q.rth_session_ready = q.tw_rth_open_observed && !stale_tick;
     q.is_stale = stale_tick;
     q.origin = feeds::QuoteOrigin::StreamTick;  // M4-Fix-2 P1-14 (simtrade ticks never get here: board-rejected)
     snap_cache_[code] = {mono, q};

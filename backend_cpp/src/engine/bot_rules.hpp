@@ -94,6 +94,12 @@ std::optional<feeds::Quote> safe_quote(EngineContext& ctx, const std::string& sy
 // contract reference price (matching comp_exec.cpp), instead of blocking on yesterday's Snapshot.ts.
 [[nodiscard]] std::optional<Px> tw_preopen_lmt_reference(EngineContext& ctx, const std::string& sym,
                                                          const feeds::Quote& q, const market::MarketSessionInfo& s);
+// D12-F2 (P1-4): TW disposition match-interval aware max quote age (>= 15m; e.g. 25m for 20m auction) and RTH LMT
+// reference decoupled from per-symbol last-print timestamp (live L1/L2 BBO or TW fresh contract + open channel proof).
+[[nodiscard]] std::int64_t tw_quote_max_age_ms(EngineContext& ctx, const std::string& sym,
+                                               const market::MarketSessionInfo& s);
+[[nodiscard]] std::optional<Px> rth_lmt_fallback_reference(EngineContext& ctx, const std::string& sym,
+                                                           const feeds::Quote& q, const market::MarketSessionInfo& s);
 
 // The leg description used in events ("B1" / "TP2").
 [[nodiscard]] std::string leg_name(storage::LegType t, std::int64_t index);

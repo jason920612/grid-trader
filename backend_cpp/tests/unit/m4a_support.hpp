@@ -217,6 +217,7 @@ public:
     std::optional<feeds::Quote> verify_live_snapshot_quote(const std::string& s) override {
         const std::lock_guard<std::mutex> lock(mu);
         ++verify_snapshot_calls;
+        if (on_snapshot_call) on_snapshot_call();
         const auto it = snapshot_quotes.find(s);
         if (it == snapshot_quotes.end()) return std::nullopt;
         feeds::Quote q = it->second;
@@ -288,6 +289,7 @@ public:
     std::map<std::string, feeds::Quote> full_quotes;
     std::map<std::string, feeds::Quote> snapshot_quotes;
     std::int64_t verify_snapshot_calls{0};
+    std::function<void()> on_snapshot_call;
     std::map<std::string, broker::BestBidAsk> best_bid_asks;
     std::map<std::string, broker::OddLotQuote> odd_quotes;
     std::map<std::string, Px> refs;

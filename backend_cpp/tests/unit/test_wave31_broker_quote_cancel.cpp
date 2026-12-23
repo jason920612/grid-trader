@@ -17,6 +17,7 @@ using m4a::px;
 struct Transport final : broker::IShioajiTransport {
     broker::SidecarRpc::EventHandler emit;
     FeedJson row;
+    FeedJson placed;
     bool suspended{false};
     int polls{0};
     int contracts{0};
@@ -43,6 +44,13 @@ struct Transport final : broker::IShioajiTransport {
         if (method == "quote.snapshots") {
             ++polls;
             return FeedJson{{"snapshots", row.is_null() ? FeedJson::array() : FeedJson::array({row})}};
+        }
+        if (method == "order.place") {
+            placed = params;
+            auto trade = native_test::us_trade_json("D12-F3", "Submitted", "10", "0", "0");
+            trade["order"]["action"] = "Sell";
+            trade["status"].erase("order_ts");
+            return FeedJson{{"order_id", "D12-F3"}, {"status", "Submitted"}, {"trade", trade}};
         }
         return FeedJson{{"trades", FeedJson::array()}};
     }
@@ -105,6 +113,92 @@ struct Quotes {
 
 using Tw = Quotes<broker::ShioajiTWBroker>;
 using Us = Quotes<broker::ShioajiUSBroker>;
+
+FeedJson live_us_book(std::int64_t ts) {
+    return {{"session_id", "fixture"}, {"login_id", 1}, {"region", "US"}, {"code", "AAPL"}, {"simtrade", false},
+            {"bidask", {{"exchange_datetime", core::format_iso_utc(ts)}, {"session", "Regular"}, {"tradable_status", 1},
+                        {"bid_price", FeedJson::array({"99.99"})}, {"ask_price", FeedJson::array({"100.01"})}}}};
+}
+
+TEST_CASE("D12-F3 US coverage resync requires current symbol and login evidence for a thin sell") {
+    for (const std::string mode : {"book", "boundary", "other", "dead", "expired", "missing", "halt", "delayed", "sim",
+                                   "extended", "old_login", "unknown_login", "old_book", "delayed_book", "crossed",
+                                   "other_code", "book_halt", "sim_book", "future_book", "wrong_session", "book_no_status"}) {
+        CAPTURE(mode);
+        Us h;
+        h.io->emit("evt.halt", {{"region", "US"}, {"scope", "coverage"}, {"halt_coverage_ok", false}});
+        REQUIRE_FALSE(h.api.is_halt_coverage_ok());
+        const auto age = mode == "expired" ? 900'001 : (mode == "book" ? 61'000 : 900'000);
+        h.snapshot(h.now() - age, "100", mode == "halt");
+        if (mode == "missing") h.io->row.erase("tradable_status");
+        if (mode == "delayed") h.io->row["freshness"] = {{"is_realtime", false}};
+        if (mode == "sim") h.io->row["simtrade"] = true;
+        if (mode == "extended") h.io->row["session"] = "AfterHours";
+        auto book = live_us_book(h.now() - (mode == "boundary" ? 60'000 : 0));
+        if (mode == "other") book["code"] = "MSFT";
+        if (mode == "other_code") book["bidask"]["code"] = "MSFT";
+        if (mode == "old_login") book["login_id"] = 2;
+        if (mode == "unknown_login") book.erase("login_id");
+        if (mode == "wrong_session") book["session_id"] = "other";
+        if (mode == "old_book") book = live_us_book(h.now() - 60'001);
+        if (mode == "future_book") book = live_us_book(h.now() + 1'000);
+        if (mode == "delayed_book") book["bidask"]["stale"] = true;
+        if (mode == "sim_book") book["simtrade"] = true;
+        if (mode == "crossed") book["bidask"]["bid_price"] = FeedJson::array({"102"});
+        if (mode == "book_halt") book["bidask"]["tradable_status"] = 2;
+        if (mode == "book_no_status") book["bidask"].erase("tradable_status");
+        if (mode != "dead") h.io->emit("evt.bidask", book);
+        const bool allowed = mode == "book" || mode == "boundary";
+        if (mode == "other_code" || mode == "sim_book" || mode == "book_halt" || mode == "wrong_session" ||
+            mode == "old_login" || mode == "future_book") {
+            CHECK_FALSE(h.api.get_best_bid_ask(h.sym));
+            CHECK_FALSE(h.api.quote_liveness(h.sym)->stream_age_ms.has_value());
+        }
+        if (allowed || mode == "book_no_status") CHECK(h.api.get_best_bid_ask(h.sym).has_value());
+        const auto q = h.api.verify_live_snapshot_quote(h.sym);
+        REQUIRE(q);
+        CHECK(q->is_stale);
+        CHECK(q->halt_status_verified == allowed);
+        auto req = native_broker_fixture::request(false);
+        CHECK(h.api.place_order(req).status == broker::OrderOutcome::Rejected);
+        CHECK(h.io->placed.is_null());
+        req.action = core::Action::Sell;
+        const auto result = h.api.place_order(req);
+        if (allowed) {
+            REQUIRE_FALSE(h.io->placed.is_null());
+            CHECK(h.io->placed.at("halt_snapshot_verified") == true);
+            CHECK(result.status == broker::OrderOutcome::Submitted);
+        } else {
+            CHECK(h.io->placed.is_null());
+            CHECK(result.status == broker::OrderOutcome::Rejected);
+        }
+    }
+}
+
+TEST_CASE("D12-F3 expired or previous-login book cannot certify a thin print during resync") {
+    Us h;
+    h.snapshot(h.now() - 120'000);
+    h.io->emit("evt.bidask", live_us_book(h.now()));
+    const auto before = h.api.verify_live_snapshot_quote(h.sym);
+    REQUIRE(before);
+    REQUIRE(before->halt_status_verified);
+    h.clock.advance_ms(60'001);
+    const auto aged = h.api.verify_live_snapshot_quote(h.sym);
+    REQUIRE(aged);
+    CHECK_FALSE(aged->halt_status_verified);
+    const auto old = live_us_book(h.now());
+    h.io->emit("evt.bidask", old);
+    REQUIRE(h.api.get_best_bid_ask(h.sym));
+    auto relogin = native_broker_fixture::opened(2);
+    relogin["kind"] = "relogin";
+    relogin["halt_coverage_ok"] = false;
+    h.io->emit("evt.session", relogin);
+    h.io->emit("evt.bidask", old);
+    CHECK_FALSE(h.api.get_best_bid_ask(h.sym));
+    CHECK_FALSE(h.api.quote_liveness(h.sym)->stream_age_ms.has_value());
+    const auto after = h.api.verify_live_snapshot_quote(h.sym);
+    CHECK_FALSE((after && after->halt_status_verified));
+}
 
 TEST_CASE("R29-S1-P1-04 TW pre-open limit substitution requires a one-sided book") {
     Tw h;

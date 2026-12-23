@@ -133,6 +133,7 @@ std::vector<FeedJson> ShioajiUSBroker::consume_attach_halts_locked(std::int64_t 
 
 void ShioajiUSBroker::on_streams_lost(const FeedJson& session_ev) {
     subscribed_.clear();
+    clear_quote_clocks_locked();
     // R6-RT-P1-02 + H10 + H11: drop previous login's live halts, preserve any live SSE halts already tagged with the
     // NEW login_id, and atomically re-apply the fresh halt snapshot when present. On Python relogin (no snapshot
     // endpoint), preserve active halts conservatively instead of clearing them blind!
@@ -259,8 +260,8 @@ void ShioajiUSBroker::on_connected(const FeedJson& r) {
         last_halt_resync_req_mono_ = deps_.clock.now_mono_ms();
         deps_.sidecar->request_halt_resync(session_id_);
     }
-    snap_book_.clear(); own_tick_ts_.clear(); own_book_ts_.clear(); last_book_.clear();
-    spike_candidate_.clear(); focus_active_sym_.clear(); focus_tick_extra_ = false; last_quote_rpc_mono_ = 0;
+    clear_quote_clocks_locked();
+    focus_active_sym_.clear(); focus_tick_extra_ = false;
 }
 
 void ShioajiUSBroker::on_disconnected() {
@@ -268,9 +269,9 @@ void ShioajiUSBroker::on_disconnected() {
     recent_live_halts_.clear(); recent_live_halts_overflowed_ = false; overflow_max_seq_ = -1;
     last_halt_resync_req_mono_ = 0; pending_attach_overflow_.clear(); last_halt_sid_.clear(); pending_attach_halts_.clear();
     halt_coverage_ok_ = (deps_.sidecar->kind() != ShioajiTransportKind::Http);
-    snap_cache_.clear(); snap_book_.clear(); own_tick_ts_.clear(); own_book_ts_.clear(); last_book_.clear();
+    snap_cache_.clear(); clear_quote_clocks_locked();
     resume_after_ms_.clear(); exchange_resume_after_ms_.clear(); market_resume_after_ms_ = 0;
-    spike_candidate_.clear(); focus_active_sym_.clear(); focus_tick_extra_ = false; last_quote_rpc_mono_ = 0;
+    focus_active_sym_.clear(); focus_tick_extra_ = false;
     deps_.market_data.clear_broker_quotes(feeds::QuoteSource::ShioajiUs);
     if (!session_id_.empty()) (void)deps_.pool.grant_streams(session_id_, "us", 0);
 }
@@ -743,18 +744,18 @@ BrokerOrderResult ShioajiUSBroker::place_order(const BrokerOrderRequest& request
                 return rejected("美股停牌覆蓋同步中且無法確認 " + sym + " 非停牌狀態，稍後自動重試。",
                                 BrokerErrorCode::BrokerUnhealthy);
             }
-            if (snap->is_stale || snap->is_halted || !snap->halt_status_verified) {
+            const std::lock_guard<std::recursive_mutex> lock(mutex_);
+            if (snap->is_halted || !snap->halt_status_verified ||
+                (snap->is_stale && login_id_ == verify_lid && !fresh_symbol_book_locked(sym, deps_.clock.now_utc_ms(), deps_.clock.now_mono_ms()))) {
                 return rejected("美股停牌覆蓋同步中且無法確認 " + sym + " 非停牌狀態，稍後自動重試。",
                                 BrokerErrorCode::BrokerUnhealthy);
             }
-            const std::lock_guard<std::recursive_mutex> lock(mutex_);
             if (!connected_ || session_id_.empty() || degraded_ || resync_pending_ || halted_locked(sym)) {
                 return rejected("永豐連線狀態變更或標的已停牌，稍後自動重試。", BrokerErrorCode::BrokerUnhealthy);
             }
             if (login_id_ == verify_lid) {
                 p = session_params();
-                gen0 = gen_.load();
-                sid0 = session_id_;
+                gen0 = gen_.load(); sid0 = session_id_;
                 p["halt_snapshot_verified"] = true;
                 verified_for_current_login = true;
             } else {

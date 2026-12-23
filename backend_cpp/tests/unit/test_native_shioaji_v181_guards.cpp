@@ -90,6 +90,76 @@ storage::OrderRecord mk_live_order(m4a::Env& e, const std::string& id, const std
 
 TEST_SUITE("native.shioaji.v181.guards") {
 
+TEST_CASE("D12-F4: isolate every duplicate in batch snapshots but reject foreign rows and ambiguous single reads") {
+    MockShioajiV181Server srv;
+    core::ManualClock clock(tpe("2026-12-15", 10, 0), 100'000);
+    auto session = std::make_shared<SessionSnapshot>();
+    session->endpoint.base_url = srv.base_url();
+    session->endpoint.auth_header = "Bearer mock";
+    session->instance_id = srv.instance_id();
+    const RequestFence fence{session, clock.now_mono_ms() + 10'000, nullptr, nullptr, nullptr};
+    NativeSessionState state;
+    for (const bool tw : {true, false}) {
+        const std::string region = tw ? "TW" : "US";
+        const std::string first = tw ? "2330" : "AAPL", second = tw ? "0050" : "MSFT", third = tw ? "2317" : "AMD";
+        const std::string absent = tw ? "9999" : "ZZZZ";
+        for (const auto& code : {first, second, third, absent}) {
+            state.contracts[{region, code}] = {region, code, tw ? "TSE" : "NASDAQ", "STK", "2026-12-15", FeedJson::object()};
+        }
+        const auto fetch = [&](const FeedJson& codes, const FeedJson& rows) {
+            srv.set_handler([body = rows.dump()](const RecordedRequest& req) -> MockResponse {
+                if (req.method == "POST" && req.path == "/api/v1/data/snapshots") return {200, body};
+                return {404, "{}"};
+            });
+            const FeedJson params{{"region", region}, {"codes", codes}, {"skip_missing", true}};
+            return handle_quote_snapshots(state, fence, clock, params, {});
+        };
+        const auto batch = FeedJson::array({first, second, third, absent, "MISS"});
+        const FeedJson row{{"code", first}}, alias{{"code", tw ? " 2330.tw " : " aapl "}};
+        const FeedJson blank{{"code", " "}};
+        FeedJson mixed = FeedJson::array({row, FeedJson{{"code", third}}, blank, FeedJson::object(), "bad row",
+                                          FeedJson{{"code", nullptr}}, alias, FeedJson{{"code", 2330}}, FeedJson{{"code", second}}});
+        for (int count = 2; count <= 3; ++count) {
+            const auto result = fetch(batch, mixed);
+            REQUIRE(result.has_value());
+            const auto& clean = result->at("snapshots");
+            REQUIRE(clean.size() == 2);
+            CHECK(clean.at(0).at("code") == third);
+            CHECK(clean.at(1).at("code") == second);
+            CHECK(result->at("missing") == FeedJson::array({"MISS"}));
+            const auto& issues = result->at("snapshot_issues");
+            CHECK(issues.at("missing_codes") == FeedJson::array({first, absent}));
+            CHECK(issues.at("missing_count") == 2);
+            CHECK(issues.at("duplicate_codes") == FeedJson::array({first}));
+            CHECK(issues.at("duplicate_count") == 1);
+            CHECK(issues.at("malformed_count") == 5);
+            mixed.push_back(row);
+        }
+        const auto recovered = fetch(FeedJson::array({first, second}), FeedJson::array({row, FeedJson{{"code", second}}}));
+        REQUIRE(recovered.has_value());
+        CHECK(recovered->at("snapshots").size() == 2);
+        CHECK(recovered->at("snapshot_issues").at("missing_codes").empty());
+        CHECK(recovered->at("snapshot_issues").at("duplicate_codes").empty());
+        CHECK(recovered->at("snapshot_issues").at("malformed_count") == 0);
+        const auto unknown = fetch(FeedJson::array({"MISS"}), FeedJson::array());
+        REQUIRE(unknown.has_value());
+        CHECK(unknown->at("missing") == FeedJson::array({"MISS"}));
+        CHECK(unknown->at("snapshot_issues") == recovered->at("snapshot_issues"));
+        mixed.push_back(FeedJson{{"code", "OTHER"}});
+        CHECK_FALSE(fetch(batch, mixed).has_value());
+        CHECK_FALSE(fetch(batch, FeedJson::array({row, FeedJson{{"code", "MISS"}}})).has_value());
+        CHECK_FALSE(fetch(batch, FeedJson::object()).has_value());
+        const auto no_quote = fetch(FeedJson::array({first}), FeedJson::array());
+        REQUIRE(no_quote.has_value());
+        CHECK(no_quote->at("snapshots").empty());
+        CHECK(no_quote->at("missing").empty());
+        CHECK(no_quote->at("snapshot_issues").at("missing_codes") == FeedJson::array({first}));
+        CHECK_FALSE(fetch(FeedJson::array({first}), FeedJson::array({"bad row"})).has_value());
+        CHECK_FALSE(fetch(FeedJson::array({first}), FeedJson::array({row, alias})).has_value());
+        CHECK_FALSE(fetch(FeedJson::array({first}), FeedJson::array({blank})).has_value());
+    }
+}
+
 TEST_CASE("G1: Real v1.8.1 TW 22-field Snapshot ts, nullable StockInfo/OrderResult, empty us_halts & protective Sell") {
     MockShioajiV181Server srv;
     // 2026-12-15 10:00:00 CST (UTC+8) = 2026-12-15 02:00:00 UTC

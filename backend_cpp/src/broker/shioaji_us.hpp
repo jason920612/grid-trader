@@ -154,7 +154,46 @@ private:
     std::vector<std::string> desired_;
     std::map<std::string, LiveBookEvent> snap_book_;
     std::map<std::string, std::int64_t> own_book_ts_;
-    std::map<std::string, BestBidAsk> last_book_;
+    // Polled hints can support price checks but never corroborate their own tradability status.
+    struct UsBook : BestBidAsk {
+        std::int64_t live_login{0};
+        std::int64_t source_utc_ms{0};
+    };
+    std::map<std::string, UsBook> last_book_;
+    void clear_quote_clocks_locked() {
+        last_stream_mono_ = last_quote_rpc_mono_ = 0;
+        last_book_.clear();
+        snap_book_.clear();
+        own_book_ts_.clear();
+        own_tick_ts_.clear();
+        spike_candidate_.clear();
+    }
+    bool fresh_symbol_book_locked(const std::string& sym, std::int64_t now, std::int64_t mono) const {
+        const auto it = last_book_.find(sym);
+        if (it == last_book_.end() || login_id_ <= 0) return false;
+        const auto& b = it->second;
+        return b.live_login == login_id_ && b.source_utc_ms > 0 && b.source_utc_ms <= now &&
+               now - b.source_utc_ms <= kUsSnapshotFreshMs && b.book_age_ms && *b.book_age_ms <= mono &&
+               mono - *b.book_age_ms <= kUsSnapshotFreshMs && trading_mid(b.bid1, b.ask1).is_positive();
+    }
+    bool valid_book_identity(const std::string& sym, const FeedJson& params, const FeedJson& ba) const {
+        const auto& status = field(ba, "tradable_status");
+        const auto& code = field(ba, "code");
+        return ba.is_object() && !sym.empty() &&
+               (!params.contains("session_id") || wire_str(field(params, "session_id")) == session_id_) &&
+               (!params.contains("login_id") || wire_int(field(params, "login_id")) == login_id_) &&
+               (code.is_null() || (code.is_string() && norm(wire_str(code)) == sym)) &&
+               field(params, "simtrade") == false && (!ba.contains("simtrade") || field(ba, "simtrade") == false) &&
+               (status.is_null() || wire_int(status) == 1);
+    }
+    void store_live_book_locked(const std::string& sym, const FeedJson& params, const FeedJson& ba,
+                                const BestBidAsk& book, std::int64_t ts, std::int64_t now) {
+        // Prices alone never certify a trading status, even on a healthy stream.
+        const bool confirmed = !session_id_.empty() && wire_str(field(params, "session_id")) == session_id_ &&
+                               wire_int(field(params, "login_id")) == login_id_ && ts <= now &&
+                               wire_int(field(ba, "tradable_status")) == 1;
+        last_book_[sym] = UsBook{book, confirmed ? login_id_ : 0, ts};
+    }
     std::map<std::string, SpikeCandidate> spike_candidate_;
     std::map<std::string, std::int64_t> resume_after_ms_;
     std::map<std::string, std::int64_t> exchange_resume_after_ms_;

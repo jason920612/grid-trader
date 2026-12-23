@@ -382,7 +382,13 @@ void NativeShioajiTransport::start_sse_for(const std::shared_ptr<const SessionSn
             state_.s_health_ok = false;
             state_.h_health_ok = false;
         }
-        emit_event(ev.method, ev.params);
+        if (ev.method == "evt.bidask" && wire_str(field(ev.params, "region")) == "US") {
+            FeedJson book = ev.params;
+            book["login_id"] = snap->login_id;
+            emit_event(ev.method, std::move(book));
+        } else {
+            emit_event(ev.method, ev.params);
+        }
     };
     cbs.on_connected = [this, snap](bool is_reconnect) {
         if (snap->invalidated->load(std::memory_order_acquire)) return;

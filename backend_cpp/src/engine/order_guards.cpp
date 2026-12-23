@@ -6,6 +6,7 @@
 #include "engine/bot_rules.hpp"
 #include "market/lot.hpp"
 #include "market/odd_lot_pricing.hpp"
+#include "market/session_us.hpp"
 #include "market/tick_size.hpp"
 
 namespace gt::engine {
@@ -254,10 +255,11 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
         const bool ts_fresh = q.ts_utc_ms > 0 &&
                               (us_shioaji ? (now_utc - q.ts_utc_ms <= 60'000 && q.ts_utc_ms - now_utc <= 60'000)
                                           : (now_utc - q.ts_utc_ms <= 900'000 && q.ts_utc_ms - now_utc <= 60'000));
-        const auto fresh_mid = [&]() -> Px {
+        const auto fresh_mid = [&](bool require_age = false) -> Px {
             try {
                 const auto book = ctx.broker().get_best_bid_ask(req.symbol);
-                if (book && book->book_age_ms.value_or(0) <= 60'000 && book->book_age_ms.value_or(0) >= 0)
+                if (book && (!require_age || book->book_age_ms.has_value()) &&
+                    book->book_age_ms.value_or(0) <= 60'000 && book->book_age_ms.value_or(0) >= 0)
                     return broker::trading_mid(book->bid1, book->ask1);
             } catch (const std::exception&) {}
             return {};
@@ -314,7 +316,7 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
                 if (snap->is_halted) {
                     refuse(BlockCode::InvalidOrder, req.symbol + " 目前暫停交易，下單閘道已攔截委託（待恢復交易後自動解除）");
                 }
-                if (!snap->price.is_positive() || snap->is_stale || snap->display_only || snap->is_simtrade ||
+                if (!snap->price.is_positive() || snap->display_only || snap->is_simtrade ||
                     (us_shioaji && session.is_rth && !snap->rth_session_ready)) return false;
                 const bool snap_yahoo_ok =
                     snap->source != feeds::QuoteSource::Yahoo || !session.is_rth ||
@@ -323,16 +325,36 @@ void check_order_guards(EngineContext& ctx, const GuardRequest& req, const stora
                 const bool snap_src_ok = us_shioaji ? (snap->source == feeds::QuoteSource::ShioajiUs &&
                                                        snap->extended_session == feeds::ExtendedSession::None)
                                                     : (feeds::is_tradable_source(snap->source) && snap_yahoo_ok);
-                const bool snap_ts_ok =
-                    snap->ts_utc_ms > 0 &&
-                    (us_shioaji ? (now_utc - snap->ts_utc_ms <= 60'000 && snap->ts_utc_ms - now_utc <= 60'000)
-                                : (now_utc - snap->ts_utc_ms <= 900'000 && snap->ts_utc_ms - now_utc <= 60'000));
-                if (!snap_src_ok || !snap_ts_ok) return false;
+                const auto checked_at = ctx.now_ms();
+                if (!snap_src_ok || !broker::quote_source_time_valid(snap->ts_utc_ms, checked_at)) return false;
+                const bool aged_us = us_shioaji && checked_at - snap->ts_utc_ms > core::kMsPerMinute;
+                Px verified_mid{};
+                if (aged_us) {
+                    if (!us_thin_live || snap->symbol != req.symbol || snap->ts_utc_ms <= q.ts_utc_ms ||
+                        snap->origin != feeds::QuoteOrigin::Snapshot ||
+                        snap->is_override || q.is_override || !broker::valid_rth_today(&q, checked_at, false) ||
+                        !broker::valid_rth_today(&*snap, checked_at, false) ||
+                        !market::us_market_session(checked_at).is_rth) return false;
+                    // Recheck after the RPC. Replaying the same print over HTTP cannot confirm a gap.
+                    verified_mid = fresh_mid(true);
+                    if (!verified_mid.is_positive()) {
+                        const auto live = ctx.broker().quote_liveness(req.symbol);
+                        if (!live || !live->stream_alive || !live->symbol_session_today) return false;
+                    } else {
+                        const auto d = q.price.raw() >= verified_mid.raw() ? q.price.raw() - verified_mid.raw()
+                                                                          : verified_mid.raw() - q.price.raw();
+                        if (core::checked_mul(d, 100) > core::checked_mul(verified_mid.raw(), 8)) return false;
+                    }
+                } else if (snap->is_stale) {
+                    return false;
+                }
                 const std::int64_t sd =
                     q.price.raw() >= snap->price.raw() ? q.price.raw() - snap->price.raw() : snap->price.raw() - q.price.raw();
+                const bool agrees = core::checked_mul(sd, 100) <= core::checked_mul(snap->price.raw(), 8);
+                if (aged_us && !agrees) return false;
                 indep_ref = snap->price;
-                bbo_mid = fresh_mid();
-                return core::checked_mul(sd, 100) <= core::checked_mul(snap->price.raw(), 8);
+                bbo_mid = aged_us ? verified_mid : fresh_mid();
+                return agrees;
             } catch (const GateBlocked&) {
                 throw;
             } catch (const std::exception&) {

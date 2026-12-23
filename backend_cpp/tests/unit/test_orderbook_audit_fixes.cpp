@@ -48,6 +48,53 @@ std::string yahoo_chart_json(const char* price, std::int64_t rmt_sec, std::int64
 }  // namespace
 
 TEST_SUITE("orderbook_audit_fixes") {
+    TEST_CASE("D12-F3 US gap checks require live quotes, a 15-minute ceiling and 8 percent agreement") {
+        m4a::Env e(core::BrokerType::ShioajiLive, m4a::ny("2026-12-15", 11), false);
+        const auto now = e.clock.now_utc_ms();
+        auto q = m4b::live_quote("META", "69", core::Market::US, true, now - 120'000);
+        q.prev_close = px("100");
+        q.is_stale = true;
+        e.mock->full_quotes[q.symbol] = q;
+        auto& snap = e.mock->snapshot_quotes[q.symbol];
+        snap = q;
+        snap.origin = feeds::QuoteOrigin::Snapshot;
+        snap.price = px("75");  // 69 is exactly 8% below 75.
+        snap.ts_utc_ms = now - 90'000;
+        e.mock->liveness_override = broker::QuoteLiveness{true, 500, true, ""};
+        engine::GuardRequest req{q.symbol, core::Action::Sell, core::Shares::of(1), storage::OrderKind::Mkt,
+                                 storage::TifType::Day, {}, false};
+        const auto check = [&] { engine::check_order_guards(*e.ctx, req, e.settings, e.ctx->session()); };
+        CHECK_NOTHROW(check());
+        CHECK(e.mock->verify_snapshot_calls == 1);
+        snap.price = px("75.01");
+        CHECK_THROWS_AS(check(), engine::GateBlocked);
+        snap.price = q.price;
+        snap.ts_utc_ms = q.ts_utc_ms;
+        CHECK_THROWS_AS(check(), engine::GateBlocked);
+        snap.ts_utc_ms = now - 900'001;
+        CHECK_THROWS_AS(check(), engine::GateBlocked);
+        snap.ts_utc_ms = now - 60'001;
+        e.mock->on_snapshot_call = [&] { e.mock->liveness_override.reset(); };
+        CHECK_THROWS_AS(check(), engine::GateBlocked);
+        e.mock->on_snapshot_call = {};
+        e.mock->liveness_override = broker::QuoteLiveness{true, 500, true, ""};
+        snap.display_only = true;
+        CHECK_THROWS_AS(check(), engine::GateBlocked);
+        snap.display_only = false;
+        req.order_type = storage::OrderKind::Lmt;
+        req.limit_price = px("68");
+        CHECK_NOTHROW(check());
+        snap.ts_utc_ms = q.ts_utc_ms;
+        CHECK_THROWS_AS(check(), engine::GateBlocked);
+        snap.ts_utc_ms += 1000;
+        CHECK_NOTHROW(check());
+        snap.is_halted = true;
+        CHECK_THROWS_AS(check(), engine::GateBlocked);
+        snap.is_halted = false;
+        e.mock->liveness_override = broker::QuoteLiveness{false, std::nullopt, false, ""};
+        CHECK_THROWS_AS(check(), engine::GateBlocked);
+    }
+
     TEST_CASE("P1-01: ShioajiUSBroker concurrent get_quote + snapshot_book_hint + prefetch_quotes is thread-safe") {
         m3test::MockHttp http;
         core::SystemClock clock;

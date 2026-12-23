@@ -2220,7 +2220,8 @@ class ShioajiBroker:
                         if s and s != "realtime":
                             stale = True
                     wire["stale"] = stale
-                sc.emit("evt.bidask", {"session_id": sid, "region": "US", "code": getattr(ba, "code", None),
+                sc.emit("evt.bidask", {"session_id": sid, "login_id": sess.login_id,
+                                       "region": "US", "code": getattr(ba, "code", None),
                                        "intraday_odd": False, "simtrade": False, "bidask": wire, "recv_ns": time.time_ns()},
                         droppable=True)
             except Exception as exc:
@@ -2485,8 +2486,8 @@ class ShioajiBroker:
         return self._subscribe(params, False)
 
     def quote_snapshots(self, params):
-        """`skip_missing: true` (batched prefetch): an unknown contract is listed in `missing` instead of failing
-        the whole batch (backend shioaji_us.py prefetch_quotes skips per symbol)."""
+        """`missing` only lists unknown contracts. snapshot_issues describes resolved symbols without
+        a unique snapshot, including the duplicate subset. malformed_count counts unidentifiable rows."""
         sess = self._session(params)
         region = p_region(params)
         skip_missing = p_bool(params, "skip_missing", False)
@@ -2502,22 +2503,36 @@ class ShioajiBroker:
                     raise
                 missing.append(code)
         extra = {"missing": missing} if skip_missing else {}
-        if not contracts:
-            return dict(extra, snapshots=[])
-        snaps = self._call(sess.api.snapshots, contracts,
-                           timeout=p_int(params, "timeout_ms", required=False, minimum=1, maximum=120000,
-                                         default=30000))
-        if region == "US":  # US snapshots already carry a true epoch
-            rows = to_wire(self._call(list, snaps or []), naive_suffix=US_NAIVE_TZ_SUFFIX)
-        else:
-            rows = self._call(snapshots_to_wire, snaps)
+        rows = []
+        if contracts:
+            snaps = self._call(sess.api.snapshots, contracts,
+                               timeout=p_int(params, "timeout_ms", required=False, minimum=1, maximum=120000,
+                                             default=30000))
+            if isinstance(snaps, (dict, str, bytes, bytearray)):
+                raise RpcError(SDK_ERROR, "snapshots response is not an array")
+            if region == "US":  # US snapshots already carry a true epoch
+                rows = to_wire(self._call(list, snaps or []), naive_suffix=US_NAIVE_TZ_SUFFIX)
+            else:
+                rows = self._call(snapshots_to_wire, snaps)
+        # D12-F4: quarantine every copy of an ambiguous symbol, preserving clean rows in wire order.
+        if len(requested) == 1 and len(rows) > 1:
+            raise RpcError(SDK_ERROR, "multiple snapshots for single code")
+        unique = {}
+        malformed = 0
         for row in rows:
             code = row.get("code") if isinstance(row, dict) else None
             key = norm_code(code) if isinstance(code, str) else ""
+            if not key and len(requested) > 1:
+                malformed += 1
+                continue
             if not key or key not in requested:
-                raise RpcError(SDK_ERROR, "snapshot code missing, unexpected or duplicated")
-            requested.remove(key)
-        return dict(extra, snapshots=rows)
+                raise RpcError(SDK_ERROR, "missing or foreign snapshot code")
+            unique[key] = None if key in unique else row
+        absent = sorted(key for key in requested if unique.get(key) is None)
+        duplicates = sorted(key for key, row in unique.items() if row is None)
+        issues = dict(missing_count=len(absent), duplicate_count=len(duplicates), malformed_count=malformed,
+                      missing_codes=absent, duplicate_codes=duplicates)
+        return dict(extra, snapshots=[row for row in unique.values() if row is not None], snapshot_issues=issues)
 
     # ---- order.* ----
     def _mutate_session(self, sess, fn, *args, **kwargs):

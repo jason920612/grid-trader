@@ -6,6 +6,7 @@
 #include "core/civil_time.hpp"
 #include "core/text.hpp"
 #include "market/feeds/feed_json_parse.hpp"
+#include "market/session_us.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -135,7 +136,7 @@ UsSnapshotFlags us_snapshot_flags(const FeedJson& snap, std::int64_t now_utc_ms)
             f.ts_valid = true;
         }
     }
-    f.non_realtime = non_realtime_feed(snap);
+    f.non_realtime = non_realtime_feed(snap) || field(snap, "simtrade") == true;
     f.is_stale = f.non_realtime || !f.ts_valid || now_utc_ms - f.ts_utc_ms > kUsSnapshotFreshMs ||
                  f.ts_utc_ms - now_utc_ms > kUsSnapshotFreshMs;
     const auto session = us_session_at(snap, f.ts_utc_ms);
@@ -529,23 +530,23 @@ std::optional<feeds::Quote> ShioajiUSBroker::verify_live_snapshot_quote(const st
     if (newer_same_day_quote(prior == snap_cache_.end() ? nullptr : &prior->second.second,
                              quote_halts_, sym, q->ts_utc_ms, deps_.clock.now_utc_ms(), false) ||
         !apply_snapshot_status_locked(sym, *q, row)) return std::nullopt;
-    const auto price_trusted = verify_us_snapshot_price_locked(sym, *q, deps_.clock.now_mono_ms());
+    const auto mono = deps_.clock.now_mono_ms();
+    const auto now_utc = deps_.clock.now_utc_ms();
+    const auto price_trusted = verify_us_snapshot_price_locked(sym, *q, mono);
     if (!price_trusted) return std::nullopt;
-    if (*price_trusted && q->ts_utc_ms > 0 && !q->is_stale && !q->display_only && !q->is_halted) {
-        last_quote_rpc_mono_ = deps_.clock.now_mono_ms();
+    // A thin print needs BOTH a fresh, same-login streamed book for this symbol and an explicit live status.
+    if (*price_trusted && q->is_stale && valid_rth_today(&*q, now_utc, false) &&
+        wire_int(field(row, "tradable_status")) == 1 && market::us_market_session(now_utc).is_rth) {
+        q->halt_status_verified = fresh_symbol_book_locked(sym, now_utc, mono);
     }
+    if (*price_trusted && q->ts_utc_ms > 0 && !q->is_stale && !q->display_only && !q->is_halted) last_quote_rpc_mono_ = mono;
     if (*price_trusted && book_hint) snap_book_[sym] = *book_hint;
     // H10: ONLY regular-session, non-stale, non-halted snapshots with valid ts may update trading last_book_ (source-aged)!
     if (!q->is_stale && q->rth_session_ready && !q->is_halted && q->ts_utc_ms > 0 && book_hint &&
         !book_hint->bids.empty() && !book_hint->asks.empty() &&
         trading_mid(book_hint->bids.front().price, book_hint->asks.front().price).is_positive()) {
-        const std::int64_t now_utc = deps_.clock.now_utc_ms();
         const std::int64_t src_age_ms = std::max<std::int64_t>(0, now_utc - q->ts_utc_ms);
-        BestBidAsk bbo;
-        bbo.bid1 = book_hint->bids.front().price;
-        bbo.ask1 = book_hint->asks.front().price;
-        bbo.book_age_ms = deps_.clock.now_mono_ms() - src_age_ms;
-        last_book_[sym] = bbo;
+        last_book_[sym] = UsBook{{book_hint->bids.front().price, book_hint->asks.front().price, mono - src_age_ms}, 0, 0};
     }
     return q;
 }
@@ -697,19 +698,21 @@ std::optional<feeds::Quote> ShioajiUSBroker::on_tick(const FeedJson& params, std
 
 std::optional<LiveBookEvent> ShioajiUSBroker::on_bidask(const FeedJson& params) {
     const std::string sym = norm(wire_str(field(params, "code")));
-    if (sym.empty()) return std::nullopt;
     const FeedJson& ba = field(params, "bidask");
-    if (!ba.is_object()) return std::nullopt;
+    if (!valid_book_identity(sym, params, ba)) {
+        last_book_.erase(sym);
+        return std::nullopt;
+    }
     const std::int64_t now_utc = deps_.clock.now_utc_ms();
     const UsEventTs ets = parse_us_event_ts(ba, now_utc);
-    if (ets.future_reject) return std::nullopt;
+    if (ets.future_reject || ets.primary_ms.value_or(0) > now_utc) return std::nullopt;
     const std::int64_t ts_ms = ets.primary_ms.value_or(0);  // P0-11: NEVER fabricate now_utc!
     if (ts_ms > 0) {
         std::int64_t& last_ts = own_book_ts_[sym];
         if (ts_ms < last_ts) return std::nullopt;
         if (!ets.stale) last_ts = ts_ms;
     }
-
+    if (const auto old = last_book_.find(sym); old != last_book_.end()) old->second.live_login = 0;
     LiveBookEvent ev;
     ev.symbol = sym;
     ev.intraday_odd = false;
@@ -749,11 +752,7 @@ std::optional<LiveBookEvent> ShioajiUSBroker::on_bidask(const FeedJson& params) 
         const std::int64_t src_age_ms = std::max<std::int64_t>(0, now_utc - ts_ms);
         const std::int64_t eff_mono = mono - src_age_ms;
         last_stream_mono_ = eff_mono;
-        BestBidAsk bbo;
-        bbo.bid1 = ev.bids.front().price;
-        bbo.ask1 = ev.asks.front().price;
-        bbo.book_age_ms = eff_mono;
-        last_book_[sym] = bbo;
+        store_live_book_locked(sym, params, ba, BestBidAsk{ev.bids.front().price, ev.asks.front().price, eff_mono}, ts_ms, now_utc);
     }
     return ev;
 }

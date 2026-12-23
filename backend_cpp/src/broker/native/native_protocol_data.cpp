@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <set>
 
 namespace gt::broker::native {
@@ -456,57 +457,59 @@ RpcResult handle_quote_snapshots(NativeSessionState& st, const RequestFence& fen
     if (!region) return tl::unexpected(make_unsent_error("quote.snapshots", -32602, "invalid region", "ValueError"));
     const bool skip_missing = field(params, "skip_missing").is_boolean() && field(params, "skip_missing").get<bool>();
     const FeedJson& codes_v = field(params, "codes");
-    if (!codes_v.is_array() || codes_v.empty()) {
+    if (!codes_v.is_array() || codes_v.empty())
         return tl::unexpected(make_unsent_error("quote.snapshots", -32602, "codes must be a non-empty array", "ValueError"));
-    }
-    FeedJson contracts_arr = FeedJson::array();
-    FeedJson missing_arr = FeedJson::array();
-    std::set<std::string> requested_codes;
+    FeedJson contracts = FeedJson::array(), missing = FeedJson::array();
+    std::map<std::string, std::size_t> counts;
     for (const FeedJson& item : codes_v) {
         const std::string code = norm_code(wire_str(item), *region);
-        if (code.empty() || requested_codes.count(code) != 0) continue;
+        if (code.empty() || counts.contains(code)) continue;
         const auto cc = resolve_contract(st, fence, clock, "quote.snapshots", *region, code, on_inst);
         if (!cc) {
-            if (skip_missing && cc.error().code == -32020) {
-                missing_arr.push_back(code);
-                continue;
-            }
-            return tl::unexpected(cc.error());
+            if (!skip_missing || cc.error().code != -32020) return tl::unexpected(cc.error());
+            missing.push_back(code);
+            continue;
         }
-        requested_codes.insert(cc->code);
-        contracts_arr.push_back(FeedJson{
-            {"security_type", cc->security_type},
-            {"region", cc->region},
-            {"exchange", cc->exchange},
-            {"code", cc->code},
-        });
+        counts.emplace(cc->code, 0);
+        contracts.push_back(FeedJson{{"security_type", cc->security_type}, {"region", cc->region},
+                                     {"exchange", cc->exchange}, {"code", cc->code}});
     }
-    if (contracts_arr.empty()) {
-        FeedJson empty_out = {{"snapshots", FeedJson::array()}};
-        if (!missing_arr.empty()) empty_out["missing"] = std::move(missing_arr);
-        return empty_out;
+    FeedJson rows = FeedJson::array();
+    if (!contracts.empty()) {
+        auto r = native_json_rpc(fence, clock, "quote.snapshots", "POST", "/api/v1/data/snapshots",
+                                 FeedJson{{"contracts", std::move(contracts)}}, false, std::move(on_inst));
+        if (!r) return tl::unexpected(r.error());
+        if (!r->is_array()) return tl::unexpected(make_unsent_error("quote.snapshots", -32000, "snapshots response is not an array"));
+        rows = std::move(*r);
     }
-    const auto r = native_json_rpc(fence, clock, "quote.snapshots", "POST", "/api/v1/data/snapshots",
-                                   FeedJson{{"contracts", std::move(contracts_arr)}}, false, std::move(on_inst));
-    if (!r) return tl::unexpected(r.error());
-    if (!r->is_array()) return tl::unexpected(make_unsent_error("quote.snapshots", -32000, "snapshots response is not an array"));
-
-    // P0-04: fail closed if response contains malformed, foreign, or duplicate snapshot rows!
-    FeedJson snaps = FeedJson::array();
-    std::set<std::string> seen_codes;
-    for (const FeedJson& row : *r) {
-        if (!row.is_object()) {
-            return tl::unexpected(make_unsent_error("quote.snapshots", -32000, "malformed non-object row in snapshots"));
-        }
-        const std::string rcode = norm_code(wire_str(field(row, "code")), *region);
-        if (rcode.empty() || requested_codes.count(rcode) == 0 || !seen_codes.insert(rcode).second) {
-            return tl::unexpected(
-                make_unsent_error("quote.snapshots", -32000, "foreign or duplicate snapshot row: " + rcode));
-        }
-        snaps.push_back(normalize_snapshot_wire(row, *region));
+    // Quarantine unidentifiable batch rows. Never accept a foreign code or any copy of a duplicate.
+    const auto key = [&](const FeedJson& row) {
+        const auto& value = field(row, "code");
+        return value.is_string() ? norm_code(wire_str(value), *region) : std::string{};
+    };
+    std::size_t malformed = 0;
+    for (const auto& row : rows) {
+        const auto code = key(row);
+        if (code.empty() && counts.size() > 1) { ++malformed; continue; }
+        const auto it = counts.find(code);
+        if (it == counts.end()) return tl::unexpected(make_unsent_error("quote.snapshots", -32000, "missing or foreign snapshot code"));
+        ++it->second;
     }
-    FeedJson out = {{"snapshots", std::move(snaps)}};
-    if (!missing_arr.empty()) out["missing"] = std::move(missing_arr);
+    if (counts.size() == 1 && rows.size() > 1)
+        return tl::unexpected(make_unsent_error("quote.snapshots", -32000, "duplicate snapshot for single code"));
+    FeedJson snaps = FeedJson::array(), absent = FeedJson::array(), duplicates = FeedJson::array();
+    for (const auto& row : rows) {
+        const auto code = key(row);
+        if (!code.empty() && counts.at(code) == 1) snaps.push_back(normalize_snapshot_wire(row, *region));
+    }
+    for (const auto& [code, count] : counts) {
+        if (count != 1) absent.push_back(code);
+        if (count > 1) duplicates.push_back(code);
+    }
+    FeedJson issues{{"missing_count", absent.size()}, {"duplicate_count", duplicates.size()}, {"malformed_count", malformed},
+                    {"missing_codes", std::move(absent)}, {"duplicate_codes", std::move(duplicates)}};
+    FeedJson out{{"snapshots", std::move(snaps)}, {"snapshot_issues", std::move(issues)}};
+    if (skip_missing) out["missing"] = std::move(missing);
     return out;
 }
 

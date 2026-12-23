@@ -1340,8 +1340,42 @@ class ShioajiBrokerUnitTest(unittest.TestCase):
             self.api.snapshots = lambda *args, **kw: [{"code": symbol}, {"code": symbol}]
             with self.assertRaises(sc_mod.RpcError):
                 self.broker.quote_snapshots(params)
+            self.api.snapshots = lambda *args, **kw: []
+            no_quote = self.broker.quote_snapshots(params)
+            self.assertEqual(no_quote["snapshots"], [])
+            self.assertNotIn("missing", no_quote)
+            self.assertEqual(no_quote["snapshot_issues"]["missing_codes"], [symbol])
             self.api.snapshots = lambda *args, **kw: [{"code": symbol}]
             self.assertEqual(self.broker.quote_snapshots(params)["snapshots"], [{"code": symbol}])
+
+    def test_d12_f4_batch_keeps_only_unambiguous_requested_snapshots(self):
+        self.api.contracts = FakeOrderObj(get=lambda code, **kw: None if code == "MISS" else FakeContract(code))
+        for region, symbol, alias, good, other in (("TW", "2330", " 2330.tw ", "0050", "2317"),
+                                                   ("US", "AAPL", " aapl ", "MSFT", "AMD")):
+            with self.subTest(region=region):
+                absent = "9999" if region == "TW" else "ZZZZ"
+                params = dict(session_id=self.sid, region=region, codes=[symbol, good, other, absent, "MISS"], skip_missing=True)
+                clean = [{"code": other, "close": "100"}, {"code": good, "close": "101"}]
+                rows = [{"code": symbol}, clean[0], {}, {"code": " "}, {"code": None}, "bad row",
+                        {"code": alias}, {"code": 2330}, clean[1]]
+                self.api.snapshots = lambda *args, **kw: rows
+                issues = dict(missing_codes=[symbol, absent], duplicate_codes=[symbol],
+                              missing_count=2, duplicate_count=1, malformed_count=5)
+                expected = {"snapshots": clean, "missing": ["MISS"], "snapshot_issues": issues}
+                self.assertEqual(self.broker.quote_snapshots(params), expected)
+                rows.append({"code": symbol})  # A third occurrence must not reinstate the first.
+                self.assertEqual(self.broker.quote_snapshots(params), expected)
+                for invalid in (rows + [{"code": "OTHER"}], rows + [{"code": "MISS"}], {"code": symbol}):
+                    self.api.snapshots = lambda *args, **kw: invalid
+                    with self.assertRaises(sc_mod.RpcError) as error:
+                        self.broker.quote_snapshots(params)
+                    self.assertEqual(error.exception.code, sc_mod.SDK_ERROR)
+                self.api.snapshots = lambda *args, **kw: clean
+                empty = dict(missing_codes=[], duplicate_codes=[], missing_count=0, duplicate_count=0, malformed_count=0)
+                recovered = self.broker.quote_snapshots(dict(params, codes=[good, other], skip_missing=False))
+                self.assertEqual(recovered, {"snapshots": clean, "snapshot_issues": empty})
+                unknown = self.broker.quote_snapshots(dict(params, codes=["MISS"]))
+                self.assertEqual(unknown, {"snapshots": [], "missing": ["MISS"], "snapshot_issues": empty})
 
     def test_r30_tw_autocancel_requires_explicit_zero_fill_evidence(self):
         missing = object()
